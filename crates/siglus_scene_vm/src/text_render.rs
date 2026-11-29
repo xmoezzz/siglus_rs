@@ -201,10 +201,32 @@ impl<'a> ResolvedFonts<'a> {
             .map_or(self.primary, |cache| cache.font_for_char(self.primary, ch))
     }
 
-    fn advance(self, ch: char, scale: PxScale) -> f32 {
+    fn advance(self, ch: char, em_px: f32) -> f32 {
         let font = self.for_char(ch);
-        let scaled = font.as_scaled(scale);
+        let scaled = font.as_scaled(em_px_scale(font, em_px));
         scaled.h_advance(scaled.glyph_id(ch)).max(0.0)
+    }
+}
+
+/// Convert a Siglus/GDI font size (the em height of a negative `lfHeight`) to
+/// the pixel scale `ab_glyph` expects.
+///
+/// `ab_glyph::PxScale` is a line-height scale: `as_scaled(PxScale::from(n))`
+/// makes `ascent - descent` equal `n`. GDI's negative `lfHeight`, and therefore
+/// Siglus's `MOJI_SIZE`, specifies the em height instead. The two agree only
+/// when a font declares `ascent - descent == unitsPerEm` (MS Gothic, Motoya and
+/// the Summer Pockets faces do). Modern CJK faces such as Noto Sans CJK declare
+/// a much larger line box (`1.448x`), so rasterizing them with the size used
+/// directly drew every glyph at ~69% while the layout still advanced by the full
+/// em, producing small text with wide gaps.
+fn em_px_scale<F: Font>(font: &F, em_px: f32) -> PxScale {
+    let em_px = em_px.max(1.0);
+    let units_per_em = font.units_per_em().unwrap_or(0.0);
+    let line_height = font.ascent_unscaled() - font.descent_unscaled();
+    if units_per_em > 0.0 && line_height > 0.0 {
+        PxScale::from(em_px * line_height / units_per_em)
+    } else {
+        PxScale::from(em_px)
     }
 }
 
@@ -959,7 +981,7 @@ fn render_editbox_rgba(
     let mut rgba = vec![255u8; (max_w * max_h * 4) as usize];
     let font_cell = font_px.round().max(1.0) as i32;
     let (baseline_y, glyph_top, glyph_bottom) = if let Some(font) = font {
-        let scaled = font.as_scaled(PxScale::from(font_px.max(1.0)));
+        let scaled = font.as_scaled(em_px_scale(&*font, font_px.max(1.0)));
         let line_h = (scaled.height() + scaled.line_gap()).ceil().max(1.0) as i32;
         let top = ((max_h as i32 - line_h) / 2).max(0);
         let baseline = top + scaled.ascent().ceil() as i32;
@@ -1412,7 +1434,7 @@ fn render_positioned_glyphs_rgba(
     if let Some(font) = font {
         for placed in glyphs {
             let size = placed.size.max(1.0);
-            let scaled = font.as_scaled(PxScale::from(size));
+            let scaled = font.as_scaled(em_px_scale(&*font, placed.size.max(1.0)));
             let baseline = scaled.ascent().ceil().max(1.0) as i32;
             let glyph = rasterize_ab_glyph_oriented(font, placed.ch, size, placed.vertical);
             let pad = text_effect_padding(size.round().max(1.0) as i32, placed.style);
@@ -1453,7 +1475,7 @@ fn render_positioned_glyphs_rgba(
     if let Some(font) = font {
         for placed in glyphs {
             let size = placed.size.max(1.0);
-            let scaled = font.as_scaled(PxScale::from(size));
+            let scaled = font.as_scaled(em_px_scale(&*font, size));
             let baseline = scaled.ascent().ceil().max(1.0) as i32;
             let glyph = rasterize_ab_glyph_oriented(font, placed.ch, size, placed.vertical);
             if glyph.width == 0 || glyph.height == 0 {
@@ -1713,7 +1735,7 @@ fn rotate_raster_glyph_clockwise(src: RasterGlyph) -> RasterGlyph {
 
 fn rasterize_ab_glyph(font: ResolvedFonts<'_>, ch: char, font_px: f32) -> RasterGlyph {
     let font = font.for_char(ch);
-    let scale = PxScale::from(font_px.max(1.0));
+    let scale = em_px_scale(font, font_px);
     let scaled = font.as_scaled(scale);
     let glyph_id = scaled.glyph_id(ch);
     let glyph = glyph_id.with_scale_and_position(scale, point(0.0, 0.0));
@@ -1813,7 +1835,7 @@ fn render_mwnd_text_ab_glyph_rgba_styled(
     let (space_x, space_y) = moji_space.unwrap_or((-1, 10));
     let font_cell = font_px.round().max(1.0) as i32;
     let line_h = (font_cell + space_y as i32).max(font_cell).max(1);
-    let scaled = font.as_scaled(PxScale::from(font_px.max(1.0)));
+    let scaled = font.as_scaled(em_px_scale(&*font, font_px.max(1.0)));
     let baseline_y = scaled.ascent().ceil().max(1.0) as i32;
     let effect_pad = text_effect_padding(font_cell, style);
     let render_w = max_w.saturating_add(effect_pad.max(0) as u32 + 2);
@@ -2357,7 +2379,7 @@ fn text_line_metrics_resolved(
     max_w: u32,
     max_h: u32,
 ) -> (usize, f32) {
-    let scaled = font.as_scaled(PxScale::from(font_px.max(1.0)));
+    let scaled = font.as_scaled(em_px_scale(&*font, font_px.max(1.0)));
     let ascent = scaled.ascent().max(1.0);
     let line_height = (scaled.height() + scaled.line_gap()).max(1.0);
     if text.is_empty() || max_w == 0 || max_h == 0 {
@@ -2392,7 +2414,7 @@ fn text_line_metrics_resolved(
             _ => {}
         }
 
-        let advance = font.advance(ch, PxScale::from(font_px.max(1.0)));
+        let advance = font.advance(ch, font_px);
         if x > 0.0 && x + advance > max_w as f32 {
             x = 0.0;
             baseline_y += line_height;
@@ -2418,7 +2440,7 @@ fn render_text_ab_glyph_rgba(
     }
     let mut rgba = vec![0u8; (max_w * max_h * 4) as usize];
 
-    let scaled = font.as_scaled(PxScale::from(font_px.max(1.0)));
+    let scaled = font.as_scaled(em_px_scale(&*font, font_px.max(1.0)));
     let ascent = scaled.ascent().max(1.0);
     let line_height = (scaled.height() + scaled.line_gap()).max(1.0);
 
@@ -2449,7 +2471,7 @@ fn render_text_ab_glyph_rgba(
             _ => {}
         }
 
-        let advance = font.advance(ch, PxScale::from(font_px.max(1.0)));
+        let advance = font.advance(ch, font_px);
         if x > 0.0 && x + advance > max_w as f32 {
             x = 0.0;
             baseline_y += line_height;
