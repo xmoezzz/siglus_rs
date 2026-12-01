@@ -4088,7 +4088,12 @@ impl CommandContext {
         if self.excall_state.ex_call_flag {
             return false;
         }
-        if self.movie.current().is_some() {
+        // Matches C_tnm_eng::cancel_call_proc()'s `m_sound.m_mov.is_playing()`,
+        // i.e. only the global MOV element (Gp_sound->m_mov). MovieManager's
+        // `current` also tracks OBJECT movies and is not cleared when an object
+        // movie ends, so using it here permanently disabled right-click after
+        // any scene that played one.
+        if self.globals.mov.playing {
             return false;
         }
         self.globals.syscom.read_skip.onoff = false;
@@ -17454,6 +17459,40 @@ mod movie_menu_wait_tests {
         ctx.wait.wait_object_movie(form, 1, 0, true, true);
         assert!(!ctx.wait_poll());
         assert_eq!(ctx.stack.pop().and_then(|v| v.as_i64()), Some(0));
+    }
+
+    #[test]
+    fn system_menu_opens_when_only_a_stale_object_movie_is_current() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        // OBJECT.CREATE_MOVIE also populates MovieManager::current, and it is
+        // not cleared when the object movie finishes. The reference engine's
+        // cancel_call_proc() only looks at Gp_sound->m_mov (the global MOV
+        // element), so a stale object movie must not disable right-click.
+        ctx.movie
+            .set_current_for_test(crate::movie::MovieInfo {
+                path: PathBuf::from("dummy.omv"),
+                width: None,
+                height: None,
+                fps: None,
+                decoded_frames: None,
+                audio_duration_ms: None,
+            });
+        assert!(ctx.movie.current().is_some());
+        assert!(!ctx.globals.mov.playing);
+
+        assert!(ctx.open_syscom_menu_from_cancel_key());
+        assert!(matches!(
+            ctx.globals.syscom.pending_proc.as_ref().map(|p| p.kind),
+            Some(globals::SyscomPendingProcKind::OpenSyscomMenu)
+        ));
+    }
+
+    #[test]
+    fn system_menu_stays_blocked_while_the_global_movie_plays() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.globals.mov.playing = true;
+        assert!(!ctx.open_syscom_menu_from_cancel_key());
+        assert!(ctx.globals.syscom.pending_proc.is_none());
     }
 }
 
