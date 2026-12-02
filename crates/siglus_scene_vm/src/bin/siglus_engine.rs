@@ -2298,7 +2298,7 @@ impl App {
         }
     }
 
-    fn ensure_requested_script_proc(&mut self) {
+    fn ensure_requested_script_proc(&mut self) -> bool {
         let requested = self
             .vm
             .as_mut()
@@ -2332,6 +2332,7 @@ impl App {
                 );
             }
         }
+        requested
     }
 
     fn begin_syscom_warning(&mut self, mut proc: SyscomPendingProc) {
@@ -2679,6 +2680,15 @@ impl App {
 
         if let Some(vm) = self.vm.as_mut() {
             vm.process_pending_button_actions()?;
+        }
+        // A button action that farcalls a scene (for example the syscom
+        // Title/Exit confirmation) runs while the caller's message/key wait is
+        // still installed.  The callee would otherwise see `is_blocked()` and
+        // refuse to execute until the player clicks again.  Push the callee's
+        // SCRIPT proc first, then move the caller's wait aside so it can be
+        // restored when the dialog scene returns.
+        if self.ensure_requested_script_proc() {
+            self.suspend_wait_for_syscom_excall("BUTTON_SCENE");
         }
         if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             let scene = self
