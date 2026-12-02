@@ -2175,6 +2175,44 @@ impl App {
                     Ok(false)
                 }
             }
+            SyscomPendingProcKind::BacklogLoadCall => {
+                let Some(tid) = proc.save_tid else {
+                    if let Some(vm) = self.vm.as_mut() {
+                        vm.ctx.unknown.record_note(
+                            "MSGBK.LOAD_CALL did not carry the original seven-WORD backlog target",
+                        );
+                    }
+                    return Ok(false);
+                };
+                let started = {
+                    let Some(vm) = self.vm.as_mut() else {
+                        return Ok(false);
+                    };
+                    vm.ctx.globals.syscom.msg_back_load_tid = tid;
+                    vm.start_msg_back_load_call()
+                };
+                match started {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        if let Some(vm) = self.vm.as_mut() {
+                            vm.ctx.unknown.record_note(&format!(
+                                "MSGBK.LOAD_CALL did not resolve a callable user command for target {:?}",
+                                tid
+                            ));
+                        }
+                        Ok(false)
+                    }
+                    Err(error) => {
+                        if let Some(vm) = self.vm.as_mut() {
+                            vm.ctx.unknown.record_note(&format!(
+                                "MSGBK.LOAD_CALL target {:?} could not be entered: {error:#}",
+                                tid
+                            ));
+                        }
+                        Ok(false)
+                    }
+                }
+            }
             SyscomPendingProcKind::BacklogLoad => {
                 if proc.warning {
                     self.begin_syscom_warning(proc);

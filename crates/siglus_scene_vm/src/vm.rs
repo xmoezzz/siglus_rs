@@ -1111,6 +1111,23 @@ impl<'a> SceneVm<'a> {
         self.ctx.take_runtime_load_completed()
     }
 
+    /// Enter the project's `#MSGBK.LOAD_CALL` user command. The command shows
+    /// the game-authored confirmation UI and calls `SYSCOM.MSG_BACK_LOAD` if
+    /// the player accepts.
+    pub fn start_msg_back_load_call(&mut self) -> Result<bool> {
+        let Some((scene_name, cmd_name)) = self.ctx.msg_back_load_call_target() else {
+            return Ok(false);
+        };
+        self.ctx.input.use_current();
+        self.script_input_synced_this_frame = false;
+        let depth = self.call_stack.len();
+        let started = self.enter_scene_user_cmd_call(Some(&scene_name), &cmd_name, &[])?;
+        if started {
+            self.capture_button_wait_for_new_excall(depth);
+        }
+        Ok(started)
+    }
+
     pub fn call_syscom_configured_scene(&mut self, key: &str) -> Result<bool> {
         // Match the original C++ Gp_ini fields: SAVE_SCENE, LOAD_SCENE and
         // CONFIG_SCENE store both scene name and z label number.  GameexeConfig
@@ -3389,13 +3406,7 @@ impl<'a> SceneVm<'a> {
                 }
                 // Only a newly pushed EXCALL owns the interruption. Ordinary
                 // calls and the host's explicit SAVE/LOAD scenes keep their path.
-                if self.call_stack.len() > depth
-                    && let Some(frame) = self.call_stack.last_mut()
-                    && frame.excall_proc
-                {
-                    frame.button_wait = Some(Box::new(std::mem::take(&mut self.ctx.wait)));
-                    self.ctx.script_input.use_current();
-                }
+                self.capture_button_wait_for_new_excall(depth);
             }
             PendingButtonActionKind::Syscom {
                 sys_type,
@@ -3406,6 +3417,18 @@ impl<'a> SceneVm<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Only a newly pushed EXCALL owns the interruption. Ordinary calls and the
+    /// host's explicit SAVE/LOAD scenes keep their path.
+    fn capture_button_wait_for_new_excall(&mut self, depth: usize) {
+        if self.call_stack.len() > depth
+            && let Some(frame) = self.call_stack.last_mut()
+            && frame.excall_proc
+        {
+            frame.button_wait = Some(Box::new(std::mem::take(&mut self.ctx.wait)));
+            self.ctx.script_input.use_current();
+        }
     }
 
     #[inline(always)]

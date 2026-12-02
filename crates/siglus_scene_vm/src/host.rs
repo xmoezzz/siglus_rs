@@ -973,6 +973,32 @@ impl SiglusHost {
                 }
                 Ok(true)
             }
+            SyscomPendingProcKind::BacklogLoadCall => {
+                let Some(tid) = proc.save_tid else {
+                    self.vm.ctx.unknown.record_note(
+                        "MSGBK.LOAD_CALL did not carry the original seven-WORD backlog target",
+                    );
+                    return Ok(false);
+                };
+                self.vm.ctx.globals.syscom.msg_back_load_tid = tid;
+                match self.vm.start_msg_back_load_call() {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        self.vm.ctx.unknown.record_note(&format!(
+                            "MSGBK.LOAD_CALL did not resolve a callable user command for target {:?}",
+                            tid
+                        ));
+                        Ok(false)
+                    }
+                    Err(error) => {
+                        self.vm.ctx.unknown.record_note(&format!(
+                            "MSGBK.LOAD_CALL target {:?} could not be entered: {error:#}",
+                            tid
+                        ));
+                        Ok(false)
+                    }
+                }
+            }
             SyscomPendingProcKind::BacklogLoad => {
                 if proc.warning {
                     self.begin_syscom_warning(proc);

@@ -5727,6 +5727,19 @@ impl CommandContext {
         self.globals.syscom.msg_back.check_enabled() != 0 && !self.globals.script.msg_back_disable
     }
 
+    /// Resolve `#MSGBK.LOAD_CALL = "<scene>", "<command>"`. The original
+    /// engine enters this user command instead of showing its built-in warning
+    /// whenever the project configures one.
+    pub(crate) fn msg_back_load_call_target(&self) -> Option<(String, String)> {
+        let entry = self.tables.gameexe.as_ref()?.get_entry("MSGBK.LOAD_CALL")?;
+        let scene = entry.item_unquoted(0)?.trim();
+        let command = entry.item_unquoted(1)?.trim();
+        if scene.is_empty() || command.is_empty() {
+            return None;
+        }
+        Some((scene.to_string(), command.to_string()))
+    }
+
     fn msg_back_line_step(&self) -> i32 {
         let moji_size = self.gameexe_i64_default("MSGBK.MOJI_SIZE", 24).max(1) as i32;
         let moji_space = self.gameexe_pair_default("MSGBK.MOJI_SPACE", (-1, 10));
@@ -6422,12 +6435,19 @@ impl CommandContext {
                             .map(|entry| entry.save_id);
                         if let Some(tid) = tid {
                             // C_elm_msg_back::load_call() hands the selected
-                            // seven-WORD S_tid to the confirmation/load proc.
+                            // seven-WORD S_tid to MSGBK.LOAD_CALL when it is
+                            // configured; otherwise the original engine runs
+                            // its built-in confirmation/load directly.
                             self.globals.syscom.msg_back_load_tid = tid;
+                            let kind = if self.msg_back_load_call_target().is_some() {
+                                globals::SyscomPendingProcKind::BacklogLoadCall
+                            } else {
+                                globals::SyscomPendingProcKind::BacklogLoad
+                            };
                             self.globals.syscom.pending_proc =
                                 Some(globals::SyscomPendingProc {
-                                    kind: globals::SyscomPendingProcKind::BacklogLoad,
-                                    warning: true,
+                                    kind,
+                                    warning: kind == globals::SyscomPendingProcKind::BacklogLoad,
                                     se_play: true,
                                     fade_out: true,
                                     leave_msgbk: false,
@@ -17747,6 +17767,77 @@ mod msg_back_voice_tests {
         let proc = ctx.globals.syscom.pending_proc.as_ref().unwrap();
         assert_eq!(proc.kind, globals::SyscomPendingProcKind::BacklogLoad);
         assert!(proc.warning);
+        assert_eq!(proc.save_tid, Some(tid));
+        assert_eq!(ctx.globals.syscom.msg_back_load_tid, tid);
+    }
+
+    #[test]
+    fn backlog_load_call_reads_the_configured_scene_and_command() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-call"));
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MSGBK.LOAD_CALL = \"__sys_dialog\", \"$$call_backlog_jump_dialog\"\n",
+        ));
+        assert_eq!(
+            ctx.msg_back_load_call_target(),
+            Some((
+                "__sys_dialog".to_string(),
+                "$$call_backlog_jump_dialog".to_string()
+            ))
+        );
+
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MSGBK.LOAD_CALL = \"\", \"\"\n",
+        ));
+        assert_eq!(ctx.msg_back_load_call_target(), None);
+    }
+
+    #[test]
+    fn backlog_load_button_queues_the_configured_load_call() {
+        let mut ctx =
+            CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-call-click"));
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MSGBK.LOAD_CALL = \"__sys_dialog\", \"$$call_backlog_jump_dialog\"\n",
+        ));
+        let form = ctx.ids.form_global_msgbk;
+        let tid = [2026, 12, 2, 13, 45, 6, 791];
+        let mut history = globals::MsgBackState::default();
+        history.add_msg("Backlog load", "", 0, 0);
+        history.history[0].save_id = tid;
+        history.history[0].save_id_check_flag = true;
+        history.history[0].save_available = true;
+        ctx.globals.msgbk_forms.insert(form, history);
+        ctx.globals.syscom.msg_back_open = true;
+
+        let mut projection = ctx.build_msg_back_projection().unwrap();
+        projection.window_x = 100;
+        projection.window_y = 50;
+        projection.window_w = 320;
+        projection.window_h = 200;
+        projection.disp_margin = (10, 10, 10, 10);
+        projection.load_buttons = vec![ui::MsgBackEntryButtonProjection {
+            history_index: 0,
+            file: None,
+            x: 30,
+            y: 5,
+        }];
+        ctx.ui.set_msg_back_projection(Some(projection));
+        let image = ctx.images.solid_rgba((255, 255, 255, 255));
+        ctx.ui.msg_back.load_buttons = vec![ui::MsgBackButtonRuntime {
+            image: Some(image),
+            size: Some((20, 20)),
+            center: Some((4, 3)),
+            ..Default::default()
+        }];
+
+        ctx.on_mouse_move(128, 62);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        let proc = ctx.globals.syscom.pending_proc.as_ref().unwrap();
+        assert_eq!(
+            proc.kind,
+            globals::SyscomPendingProcKind::BacklogLoadCall
+        );
+        assert!(!proc.warning);
         assert_eq!(proc.save_tid, Some(tid));
         assert_eq!(ctx.globals.syscom.msg_back_load_tid, tid);
     }

@@ -429,6 +429,9 @@ pub enum SyscomPendingProcKind {
     Load,
     QuickSave,
     QuickLoad,
+    /// Enter the game's configured `MSGBK.LOAD_CALL` user command so the
+    /// script can draw its own confirmation dialog.
+    BacklogLoadCall,
     BacklogLoad,
     MsgBack,
     OpenSyscomMenu,
