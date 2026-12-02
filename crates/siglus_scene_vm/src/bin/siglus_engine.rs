@@ -2335,12 +2335,9 @@ impl App {
     /// the caller's wait until that proc pops.  Use this instead of
     /// `ensure_requested_script_proc()` whenever a button, menu or close
     /// action opens a modal scene on top of the running script.
-    fn begin_excall_scene(&mut self, key: &str) -> bool {
+    fn begin_excall_scene(&mut self, key: &str) {
         if self.ensure_requested_script_proc() {
             self.suspend_wait_for_syscom_excall(key);
-            true
-        } else {
-            false
         }
     }
 
