@@ -273,15 +273,41 @@ pub struct MsgBackImageProjection {
     pub y: i32,
 }
 
-#[derive(Debug, Clone)]
+/// Resolved `#BUTTON.ACTION` state for one message-back control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsgBackButtonVisual {
+    /// Cut index inside the button's G00/BG resource.
+    pub pattern: u32,
+    pub dx: i32,
+    pub dy: i32,
+    pub tr: u8,
+    pub bright: u8,
+    pub dark: u8,
+}
+
+impl Default for MsgBackButtonVisual {
+    fn default() -> Self {
+        Self {
+            pattern: 0,
+            dx: 0,
+            dy: 0,
+            tr: 255,
+            bright: 0,
+            dark: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct MsgBackEntryButtonProjection {
     pub history_index: usize,
     pub file: Option<String>,
     pub x: i32,
     pub y: i32,
+    pub visual: MsgBackButtonVisual,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MsgBackUiProjection {
     pub window_x: i32,
     pub window_y: i32,
@@ -308,15 +334,20 @@ pub struct MsgBackUiProjection {
     pub load_buttons: Vec<MsgBackEntryButtonProjection>,
     pub close_btn_file: Option<String>,
     pub close_btn_pos: (i32, i32),
+    pub close_btn_visual: MsgBackButtonVisual,
     pub msg_up_btn_file: Option<String>,
     pub msg_up_btn_pos: (i32, i32),
+    pub msg_up_btn_visual: MsgBackButtonVisual,
     pub msg_down_btn_file: Option<String>,
     pub msg_down_btn_pos: (i32, i32),
+    pub msg_down_btn_visual: MsgBackButtonVisual,
     pub slider_file: Option<String>,
     pub slider_rect: (i32, i32, i32, i32),
     pub slider_pos: (i32, i32),
+    pub slider_visual: MsgBackButtonVisual,
     pub ex_btn_files: [Option<String>; 4],
     pub ex_btn_pos: [(i32, i32); 4],
+    pub ex_btn_visuals: [MsgBackButtonVisual; 4],
 }
 
 fn msg_back_packed_sorter_key(order: i32, layer: i32) -> i32 {
@@ -343,6 +374,7 @@ pub struct MsgBackButtonRuntime {
     pub sprite: Option<SpriteId>,
     pub image: Option<ImageHandle>,
     pub cached_file: Option<String>,
+    pub cached_pattern: u32,
     pub size: Option<(u32, u32)>,
     pub center: Option<(i32, i32)>,
 }
@@ -4197,17 +4229,18 @@ impl UiRuntime {
         images: &mut crate::image_manager::ImageManager,
         project_dir: &Path,
         file: Option<&String>,
+        pattern: u32,
     ) -> Option<ImageHandle> {
         let raw = file.map(|s| s.trim()).filter(|s| !s.is_empty())?;
-        if let Ok(id) = images.load_g00(raw, 0) {
+        if let Ok(id) = images.load_g00(raw, pattern) {
             return Some(id);
         }
-        if let Ok(id) = images.load_bg_frame(raw, 0) {
+        if let Ok(id) = images.load_bg_frame(raw, pattern as usize) {
             return Some(id);
         }
         let path = project_dir.join(raw);
         if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten()
-            && let Ok(id) = images.load_file(&path, 0)
+            && let Ok(id) = images.load_file(&path, pattern as usize)
         {
             return Some(id);
         }
@@ -4219,11 +4252,12 @@ impl UiRuntime {
         images: &mut crate::image_manager::ImageManager,
         project_dir: &Path,
         file: Option<&String>,
+        pattern: u32,
     ) {
-        if button.cached_file.as_ref() == file {
+        if button.cached_file.as_ref() == file && button.cached_pattern == pattern {
             return;
         }
-        button.image = Self::load_msg_back_image(images, project_dir, file);
+        button.image = Self::load_msg_back_image(images, project_dir, file, pattern);
         button.size = button
             .image
             .as_ref()
@@ -4233,6 +4267,7 @@ impl UiRuntime {
             .as_ref()
             .and_then(|id| images.get(id).map(|img| (img.center_x, img.center_y)));
         button.cached_file = file.cloned();
+        button.cached_pattern = pattern;
     }
 
     fn apply_msg_back_pct_anchor(
@@ -4259,6 +4294,7 @@ impl UiRuntime {
         projection: &MsgBackUiProjection,
         pos: (i32, i32),
         order: i32,
+        visual: MsgBackButtonVisual,
     ) {
         let sprite_id = Self::ensure_msg_back_button_sprite(layers, ui_layer, button);
         if let Some(s) = layers
@@ -4269,11 +4305,13 @@ impl UiRuntime {
             s.image_id = button.image.clone();
             s.fit = SpriteFit::PixelRect;
             s.size_mode = SpriteSizeMode::Intrinsic;
-            s.x = projection.window_x + pos.0;
-            s.y = projection.window_y + pos.1;
+            s.x = projection.window_x + pos.0 + visual.dx;
+            s.y = projection.window_y + pos.1 + visual.dy;
             s.order = order;
             s.alpha = 255;
-            s.tr = 255;
+            s.tr = visual.tr;
+            s.bright = visual.bright;
+            s.dark = visual.dark;
             s.alpha_test = true;
             s.alpha_blend = true;
             s.color_rate = 0;
@@ -4312,6 +4350,7 @@ impl UiRuntime {
         pos: (i32, i32),
         order: i32,
         clip: Option<crate::layer::ClipRect>,
+        visual: MsgBackButtonVisual,
     ) {
         let sprite_id = Self::ensure_msg_back_button_sprite(layers, ui_layer, button);
         if let Some(s) = layers
@@ -4322,11 +4361,13 @@ impl UiRuntime {
             s.image_id = button.image.clone();
             s.fit = SpriteFit::PixelRect;
             s.size_mode = SpriteSizeMode::Intrinsic;
-            s.x = pos.0;
-            s.y = pos.1;
+            s.x = pos.0 + visual.dx;
+            s.y = pos.1 + visual.dy;
             s.order = order;
             s.alpha = 255;
-            s.tr = 255;
+            s.tr = visual.tr;
+            s.bright = visual.bright;
+            s.dark = visual.dark;
             s.alpha_test = true;
             s.alpha_blend = true;
             s.color_rate = 0;
@@ -4370,12 +4411,12 @@ impl UiRuntime {
 
         if self.msg_back.cached_waku_file.as_ref() != projection.waku_file.as_ref() {
             self.msg_back.waku_image =
-                Self::load_msg_back_image(images, project_dir, projection.waku_file.as_ref());
+                Self::load_msg_back_image(images, project_dir, projection.waku_file.as_ref(), 0);
             self.msg_back.cached_waku_file = projection.waku_file.clone();
         }
         if self.msg_back.cached_filter_file.as_ref() != projection.filter_file.as_ref() {
             self.msg_back.filter_image =
-                Self::load_msg_back_image(images, project_dir, projection.filter_file.as_ref());
+                Self::load_msg_back_image(images, project_dir, projection.filter_file.as_ref(), 0);
             self.msg_back.cached_filter_file = projection.filter_file.clone();
         }
         if self.msg_back.solid_filter_color != Some(projection.filter_rgba) {
@@ -4388,24 +4429,28 @@ impl UiRuntime {
             images,
             project_dir,
             projection.close_btn_file.as_ref(),
+            projection.close_btn_visual.pattern,
         );
         Self::refresh_msg_back_button_image(
             &mut self.msg_back.msg_up_btn,
             images,
             project_dir,
             projection.msg_up_btn_file.as_ref(),
+            projection.msg_up_btn_visual.pattern,
         );
         Self::refresh_msg_back_button_image(
             &mut self.msg_back.msg_down_btn,
             images,
             project_dir,
             projection.msg_down_btn_file.as_ref(),
+            projection.msg_down_btn_visual.pattern,
         );
         Self::refresh_msg_back_button_image(
             &mut self.msg_back.slider,
             images,
             project_dir,
             projection.slider_file.as_ref(),
+            projection.slider_visual.pattern,
         );
         if self.msg_back.ex_buttons.len() < 4 {
             self.msg_back
@@ -4418,6 +4463,7 @@ impl UiRuntime {
                 images,
                 project_dir,
                 projection.ex_btn_files[i].as_ref(),
+                projection.ex_btn_visuals[i].pattern,
             );
         }
 
@@ -4526,6 +4572,7 @@ impl UiRuntime {
                 images,
                 project_dir,
                 sep.file.as_ref(),
+                0,
             );
             Self::sync_msg_back_abs_button_sprite(
                 layers,
@@ -4535,6 +4582,7 @@ impl UiRuntime {
                 (projection.window_x + sep.x, projection.window_y + sep.y),
                 msg_back_packed_sorter_key(projection.order, projection.waku_layer_rep),
                 Some(clip),
+                MsgBackButtonVisual::default(),
             );
         }
         for i in projection.separators.len()..self.msg_back.separators.len() {
@@ -4622,6 +4670,7 @@ impl UiRuntime {
                 images,
                 project_dir,
                 btn.file.as_ref(),
+                btn.visual.pattern,
             );
             Self::sync_msg_back_abs_button_sprite(
                 layers,
@@ -4631,6 +4680,7 @@ impl UiRuntime {
                 (projection.window_x + btn.x, projection.window_y + btn.y),
                 msg_back_packed_sorter_key(projection.order, projection.moji_layer_rep),
                 Some(clip),
+                btn.visual,
             );
         }
         for i in projection.koe_buttons.len()..self.msg_back.koe_buttons.len() {
@@ -4649,6 +4699,7 @@ impl UiRuntime {
                 images,
                 project_dir,
                 btn.file.as_ref(),
+                btn.visual.pattern,
             );
             Self::sync_msg_back_abs_button_sprite(
                 layers,
@@ -4658,6 +4709,7 @@ impl UiRuntime {
                 (projection.window_x + btn.x, projection.window_y + btn.y),
                 msg_back_packed_sorter_key(projection.order, projection.moji_layer_rep),
                 Some(clip),
+                btn.visual,
             );
         }
         for i in projection.load_buttons.len()..self.msg_back.load_buttons.len() {
@@ -4672,6 +4724,7 @@ impl UiRuntime {
             &projection,
             projection.close_btn_pos,
             msg_back_packed_sorter_key(projection.order, projection.moji_layer_rep),
+            projection.close_btn_visual,
         );
         Self::sync_msg_back_button_sprite(
             layers,
@@ -4681,6 +4734,7 @@ impl UiRuntime {
             &projection,
             projection.msg_up_btn_pos,
             msg_back_packed_sorter_key(projection.order, projection.moji_layer_rep),
+            projection.msg_up_btn_visual,
         );
         Self::sync_msg_back_button_sprite(
             layers,
@@ -4690,6 +4744,7 @@ impl UiRuntime {
             &projection,
             projection.msg_down_btn_pos,
             msg_back_packed_sorter_key(projection.order, projection.moji_layer_rep),
+            projection.msg_down_btn_visual,
         );
         Self::sync_msg_back_button_sprite(
             layers,
@@ -4699,6 +4754,7 @@ impl UiRuntime {
             &projection,
             projection.slider_pos,
             msg_back_packed_sorter_key(projection.order, projection.moji_layer_rep),
+            projection.slider_visual,
         );
         for i in 0..4 {
             let button = &mut self.msg_back.ex_buttons[i];
@@ -4710,6 +4766,7 @@ impl UiRuntime {
                 &projection,
                 projection.ex_btn_pos[i],
                 msg_back_packed_sorter_key(projection.order, projection.moji_layer_rep),
+                projection.ex_btn_visuals[i],
             );
         }
     }
@@ -5206,6 +5263,7 @@ mod projection_dirty_tests {
             slider_pos: (0, 0),
             ex_btn_files: [None, None, None, None],
             ex_btn_pos: [(0, 0); 4],
+            ..Default::default()
         }));
         ui.sync_msg_back_ui(&mut layers, &mut images, Path::new("."));
 

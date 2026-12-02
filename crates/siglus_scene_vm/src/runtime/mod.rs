@@ -590,6 +590,9 @@ pub struct CommandContext {
     /// frame would otherwise make START_REAL counters stop advancing.
     frame_clock_sub_ms_ns: u32,
     last_button_hover_sound_pos: Option<(i32, i32)>,
+    /// Last message-back control under the mouse. `#BUTTON.SE.*.HIT` must only
+    /// play when the pointer enters a different control.
+    msg_back_hovered: Option<ui::MsgBackHitAction>,
     stage_button_focus: Option<button_navigation::StageButton>,
     suppress_next_right_syscom_open: bool,
 }
@@ -880,6 +883,7 @@ impl CommandContext {
         self.disp_because_msg_wait_cnt = 0;
         self.disp_because_msg_wait_cnt_max = 0;
         self.last_button_hover_sound_pos = None;
+        self.msg_back_hovered = None;
         self.stage_button_focus = None;
         // The save/load menu runs as an EXCALL scene. Loading replaces that
         // script context without executing EXCALL.FREE, so its ready flag must
@@ -1719,6 +1723,7 @@ impl CommandContext {
             frame_clock_last: None,
             frame_clock_sub_ms_ns: 0,
             last_button_hover_sound_pos: None,
+            msg_back_hovered: None,
             stage_button_focus: None,
             suppress_next_right_syscom_open: false,
         };
@@ -2578,6 +2583,7 @@ impl CommandContext {
         self.frame_clock_last = None;
         self.frame_clock_sub_ms_ns = 0;
         self.last_button_hover_sound_pos = None;
+        self.msg_back_hovered = None;
         self.stage_button_focus = None;
 
         self.set_active_append(append_dir, append_name);
@@ -5740,6 +5746,59 @@ impl CommandContext {
         Some((scene.to_string(), command.to_string()))
     }
 
+    /// Resolve one message-back control through `#BUTTON.ACTION.<no>.<state>`.
+    /// The original C_elm_object applies HIT/PUSH patterns to the button's G00
+    /// cut, including the action's position/transparency/brightness deltas.
+    fn msg_back_button_visual(
+        &self,
+        key: &str,
+        hovered: bool,
+        pushed: bool,
+    ) -> ui::MsgBackButtonVisual {
+        let action_no = self.gameexe_i64_default(&format!("{key}.ACTION"), 0);
+        let state = if hovered && pushed {
+            TNM_BTN_STATE_PUSH
+        } else if hovered {
+            TNM_BTN_STATE_HIT
+        } else {
+            TNM_BTN_STATE_NORMAL
+        };
+        let pat = button_action_pattern(&self.tables, action_no, state);
+        ui::MsgBackButtonVisual {
+            pattern: pat.rep_pat_no.max(0) as u32,
+            dx: pat.rep_pos_x as i32,
+            dy: pat.rep_pos_y as i32,
+            tr: pat.rep_tr.clamp(0, 255) as u8,
+            bright: pat.rep_bright.clamp(0, 255) as u8,
+            dark: pat.rep_dark.clamp(0, 255) as u8,
+        }
+    }
+
+    fn msg_back_control_se_key(action: ui::MsgBackHitAction) -> &'static str {
+        match action {
+            ui::MsgBackHitAction::Close => "MSGBK_ITEM.CLOSE_BTN.SE",
+            ui::MsgBackHitAction::Up => "MSGBK_ITEM.MSG_UP_BTN.SE",
+            ui::MsgBackHitAction::Down => "MSGBK_ITEM.MSG_DOWN_BTN.SE",
+            ui::MsgBackHitAction::Slider => "MSGBK_ITEM.SLIDER.SE",
+            ui::MsgBackHitAction::ReplayKoe(_) => "MSGBK_ITEM.KOE_BTN.SE",
+            ui::MsgBackHitAction::Load(_) => "MSGBK_ITEM.LOAD_BTN.SE",
+        }
+    }
+
+    /// The original button manager plays the HIT sound when the active button
+    /// changes, not every frame while the pointer stays on it.
+    fn update_msg_back_hover(&mut self, hovered: Option<ui::MsgBackHitAction>) {
+        if self.msg_back_hovered == hovered {
+            return;
+        }
+        self.msg_back_hovered = hovered;
+        let Some(action) = hovered else {
+            return;
+        };
+        let template_no = self.gameexe_i64_default(Self::msg_back_control_se_key(action), 0);
+        self.play_button_template_se(template_no, ButtonSeEvent::Hit);
+    }
+
     fn msg_back_line_step(&self) -> i32 {
         let moji_size = self.gameexe_i64_default("MSGBK.MOJI_SIZE", 24).max(1) as i32;
         let moji_space = self.gameexe_pair_default("MSGBK.MOJI_SPACE", (-1, 10));
@@ -6315,6 +6374,7 @@ impl CommandContext {
         }
         self.globals.syscom.read_skip.onoff = false;
         self.globals.syscom.msg_back_open = true;
+        self.msg_back_hovered = None;
         self.prepare_text_font();
         self.globals.syscom.pending_proc = Some(globals::SyscomPendingProc {
             kind: globals::SyscomPendingProcKind::MsgBack,
@@ -6331,6 +6391,7 @@ impl CommandContext {
 
     fn close_msg_back_proc(&mut self) {
         self.globals.syscom.msg_back_open = false;
+        self.msg_back_hovered = None;
         self.globals.syscom.msg_back_slider_dragging = false;
         self.globals.syscom.msg_back_content_dragging = false;
         self.globals.syscom.msg_back_proc_initialized = false;
@@ -6526,6 +6587,7 @@ impl CommandContext {
 
         let layout = self.build_msg_back_layout();
         self.globals.syscom.msg_back_mouse_target_no = -1;
+        let msg_click_action = self.gameexe_i64_default("MSGBK.MSG_CLICK_ACTION", 1);
         let window_pos = self.gameexe_pair_default("MSGBK.WINDOW_POS", (10, 10));
         let window_size = self.gameexe_pair_default("MSGBK.WINDOW_SIZE", (780, 580));
         let disp_margin = self.gameexe_rect_default("MSGBK.DISP_MARGIN", (20, 20, 20, 20));
@@ -6535,17 +6597,32 @@ impl CommandContext {
             && local_x < window_size.0.max(1) as i32 - disp_margin.2 as i32
             && local_y >= disp_margin.1 as i32
             && local_y < window_size.1.max(1) as i32 - disp_margin.3 as i32;
-        if in_display_rect {
-            for entry in layout.entries.iter() {
-                let top = entry
-                    .total_pos
-                    .saturating_add(self.globals.syscom.msg_back_scroll_pos);
-                let bottom = top.saturating_add(entry.height);
-                if top <= local_y && local_y < bottom {
-                    self.globals.syscom.msg_back_mouse_target_no = entry.history_index as isize;
-                    break;
-                }
-            }
+        if in_display_rect && msg_click_action > 0 {
+            let target = layout
+                .entries
+                .iter()
+                .find(|entry| {
+                    let top = entry
+                        .total_pos
+                        .saturating_add(self.globals.syscom.msg_back_scroll_pos);
+                    let bottom = top.saturating_add(entry.height);
+                    if top > local_y || local_y >= bottom {
+                        return false;
+                    }
+                    // C_elm_msg_back::frame only targets rows that
+                    // MSG_CLICK_ACTION can act on: KOE rows for action 1,
+                    // every row for action 2.
+                    match msg_click_action {
+                        1 => self
+                            .msg_back_state()
+                            .and_then(|st| st.history.get(entry.history_index))
+                            .is_some_and(|history| !history.koe_no_list.is_empty()),
+                        2 => true,
+                        _ => false,
+                    }
+                })
+                .map(|entry| entry.history_index as isize);
+            self.globals.syscom.msg_back_mouse_target_no = target.unwrap_or(-1);
         }
         false
     }
@@ -6690,10 +6767,46 @@ impl CommandContext {
             bold: font_bold,
         };
 
+        let msg_click_action = self.gameexe_i64_default("MSGBK.MSG_CLICK_ACTION", 1);
         let koe_btn_file = self.gameexe_string("MSGBK_ITEM.KOE_BTN.FILE");
         let koe_btn_pos = self.msg_back_button_pos("MSGBK_ITEM.KOE_BTN.POS", (-20, -10));
         let load_btn_file = self.gameexe_string("MSGBK_ITEM.LOAD_BTN.FILE");
         let load_btn_pos = self.msg_back_button_pos("MSGBK_ITEM.LOAD_BTN.POS", (-20, 0));
+
+        let hovered = if self.input.has_mouse_position() {
+            self.ui
+                .msg_back_hit_action(self.input.mouse_x, self.input.mouse_y)
+        } else {
+            None
+        };
+        let pushed = self.input.is_mouse_down(input::VmMouseButton::Left);
+        self.update_msg_back_hover(hovered);
+        let close_btn_visual = self.msg_back_button_visual(
+            "MSGBK_ITEM.CLOSE_BTN",
+            matches!(hovered, Some(ui::MsgBackHitAction::Close)),
+            pushed,
+        );
+        let msg_up_btn_visual = self.msg_back_button_visual(
+            "MSGBK_ITEM.MSG_UP_BTN",
+            matches!(hovered, Some(ui::MsgBackHitAction::Up)),
+            pushed,
+        );
+        let msg_down_btn_visual = self.msg_back_button_visual(
+            "MSGBK_ITEM.MSG_DOWN_BTN",
+            matches!(hovered, Some(ui::MsgBackHitAction::Down)),
+            pushed,
+        );
+        let slider_visual = self.msg_back_button_visual(
+            "MSGBK_ITEM.SLIDER",
+            matches!(hovered, Some(ui::MsgBackHitAction::Slider)),
+            pushed,
+        );
+        let ex_btn_visuals = [
+            self.msg_back_button_visual("MSGBK_ITEM.EX_BTN_1", false, pushed),
+            self.msg_back_button_visual("MSGBK_ITEM.EX_BTN_2", false, pushed),
+            self.msg_back_button_visual("MSGBK_ITEM.EX_BTN_3", false, pushed),
+            self.msg_back_button_visual("MSGBK_ITEM.EX_BTN_4", false, pushed),
+        ];
 
         let mut text_entries = Vec::new();
         let mut koe_buttons = Vec::new();
@@ -6735,8 +6848,14 @@ impl CommandContext {
                     {
                         style = debug_style;
                     }
-                    if self.globals.syscom.msg_back_mouse_target_no
-                        == layout_entry.history_index as isize
+                    let target_enabled = match msg_click_action {
+                        1 => !entry.koe_no_list.is_empty(),
+                        2 => true,
+                        _ => false,
+                    };
+                    if target_enabled
+                        && self.globals.syscom.msg_back_mouse_target_no
+                            == layout_entry.history_index as isize
                     {
                         style = active_style;
                     }
@@ -6756,21 +6875,42 @@ impl CommandContext {
                         file: Some(entry.msg_str.clone()),
                         x: msg_pos.saturating_add(entry.pct_pos_x),
                         y: local_y.saturating_add(entry.pct_pos_y),
+                        visual: ui::MsgBackButtonVisual::default(),
                     });
                 } else if is_in_rect && !entry.koe_no_list.is_empty() {
+                    let visual = self.msg_back_button_visual(
+                        "MSGBK_ITEM.KOE_BTN",
+                        matches!(
+                            hovered,
+                            Some(ui::MsgBackHitAction::ReplayKoe(index))
+                                if index == layout_entry.history_index
+                        ),
+                        pushed,
+                    );
                     koe_buttons.push(ui::MsgBackEntryButtonProjection {
                         history_index: layout_entry.history_index,
                         file: koe_btn_file.clone(),
                         x: msg_pos.saturating_add(koe_btn_pos.0),
                         y: local_y.saturating_add(koe_btn_pos.1),
+                        visual,
                     });
                 }
                 if is_in_rect && entry.save_id_check_flag && entry.save_available {
+                    let visual = self.msg_back_button_visual(
+                        "MSGBK_ITEM.LOAD_BTN",
+                        matches!(
+                            hovered,
+                            Some(ui::MsgBackHitAction::Load(index))
+                                if index == layout_entry.history_index
+                        ),
+                        pushed,
+                    );
                     load_buttons.push(ui::MsgBackEntryButtonProjection {
                         history_index: layout_entry.history_index,
                         file: load_btn_file.clone(),
                         x: msg_pos.saturating_add(load_btn_pos.0),
                         y: local_y.saturating_add(load_btn_pos.1),
+                        visual,
                     });
                 }
             }
@@ -6779,7 +6919,7 @@ impl CommandContext {
         let (slider_x, _slider_top, _slider_bottom) = self.msg_back_slider_track();
         if env_is_set!("SG_MSGBK_TRACE") {
             eprintln!(
-                "[SG_MSGBK_TRACE][PROJECTION] entries={} separators={} text={} koe={} load={} total_height={} scroll={} slider={} target={} mouse_target={}",
+                "[SG_MSGBK_TRACE][PROJECTION] entries={} separators={} text={} koe={} load={} total_height={} scroll={} slider={} target={} mouse_target={} mouse=({}, {}, valid={}) hovered={:?} pushed={}",
                 layout.entries.len(),
                 layout.separators.len(),
                 text_entries.len(),
@@ -6789,7 +6929,12 @@ impl CommandContext {
                 self.globals.syscom.msg_back_scroll_pos,
                 self.globals.syscom.msg_back_slider_pos,
                 self.globals.syscom.msg_back_target_no,
-                self.globals.syscom.msg_back_mouse_target_no
+                self.globals.syscom.msg_back_mouse_target_no,
+                self.input.mouse_x,
+                self.input.mouse_y,
+                self.input.has_mouse_position(),
+                hovered,
+                pushed,
             );
             for entry in &layout.entries {
                 eprintln!(
@@ -6831,10 +6976,13 @@ impl CommandContext {
             load_buttons,
             close_btn_file: self.gameexe_string("MSGBK_ITEM.CLOSE_BTN.FILE"),
             close_btn_pos: self.msg_back_button_pos("MSGBK_ITEM.CLOSE_BTN.POS", (0, 0)),
+            close_btn_visual,
             msg_up_btn_file: self.gameexe_string("MSGBK_ITEM.MSG_UP_BTN.FILE"),
             msg_up_btn_pos: self.msg_back_button_pos("MSGBK_ITEM.MSG_UP_BTN.POS", (0, 0)),
+            msg_up_btn_visual,
             msg_down_btn_file: self.gameexe_string("MSGBK_ITEM.MSG_DOWN_BTN.FILE"),
             msg_down_btn_pos: self.msg_back_button_pos("MSGBK_ITEM.MSG_DOWN_BTN.POS", (0, 0)),
+            msg_down_btn_visual,
             slider_file: self.gameexe_string("MSGBK_ITEM.SLIDER.FILE"),
             slider_rect: (
                 slider_x,
@@ -6843,6 +6991,7 @@ impl CommandContext {
                 self.msg_back_slider_track().2,
             ),
             slider_pos: (slider_x, self.globals.syscom.msg_back_slider_pos),
+            slider_visual,
             ex_btn_files: [
                 self.gameexe_string("MSGBK_ITEM.EX_BTN_1.FILE"),
                 self.gameexe_string("MSGBK_ITEM.EX_BTN_2.FILE"),
@@ -6855,20 +7004,24 @@ impl CommandContext {
                 self.msg_back_button_pos("MSGBK_ITEM.EX_BTN_3.POS", (0, 0)),
                 self.msg_back_button_pos("MSGBK_ITEM.EX_BTN_4.POS", (0, 0)),
             ],
+            ex_btn_visuals,
         })
     }
 
     fn sync_syscom_menu_ui(&mut self) {
-        self.ui.set_msg_back_projection(None);
         self.ui.set_sys_overlay(false, String::new());
         if self.sync_system_messagebox_ui() {
+            self.ui.set_msg_back_projection(None);
             return;
         }
         if self.globals.syscom.msg_back_open {
+            // Build before clearing: hover/PUSH state is derived from the
+            // projection installed on the previous tick.
             let projection = self.build_msg_back_projection();
             self.ui.set_msg_back_projection(projection);
             return;
         }
+        self.ui.set_msg_back_projection(None);
         if self.globals.syscom.menu_open {
             log::error!("SYSCOM menu proc is not implemented; fake Rust text menu is disabled");
             self.globals.syscom.menu_open = false;
@@ -17669,6 +17822,7 @@ mod msg_back_voice_tests {
             file: None,
             x: 30,
             y: 5,
+            ..Default::default()
         }];
         ctx.ui.set_msg_back_projection(Some(projection));
         let image = ctx.images.solid_rgba((255, 255, 255, 255));
@@ -17747,6 +17901,7 @@ mod msg_back_voice_tests {
             file: None,
             x: 30,
             y: 5,
+            ..Default::default()
         }];
         ctx.ui.set_msg_back_projection(Some(projection));
         let image = ctx.images.solid_rgba((255, 255, 255, 255));
@@ -17819,6 +17974,7 @@ mod msg_back_voice_tests {
             file: None,
             x: 30,
             y: 5,
+            ..Default::default()
         }];
         ctx.ui.set_msg_back_projection(Some(projection));
         let image = ctx.images.solid_rgba((255, 255, 255, 255));
@@ -17885,7 +18041,10 @@ mod msg_back_voice_tests {
         // colour-table entries (7 = cyan body, 0 = white edge colours).
         let projection = backlog_projection(
             std::env::temp_dir().join("siglus-backlog-color-active-base"),
-            Some("#MSGBK.MOJI_COLOR=4\n#MSGBK.MOJI_SHADOW_COLOR=3\n#MSGBK.MOJI_FUCHI_COLOR=2"),
+            Some(
+                "#MSGBK.MOJI_COLOR=4\n#MSGBK.MOJI_SHADOW_COLOR=3\n#MSGBK.MOJI_FUCHI_COLOR=2\n\
+                 #MSGBK.MSG_CLICK_ACTION=2",
+            ),
             Some(0),
         );
         let style = projection.text_entries[0].style;
@@ -17908,7 +18067,8 @@ mod msg_back_voice_tests {
             std::env::temp_dir().join("siglus-backlog-color-active-override"),
             Some(
                 "#MSGBK.MOJI_COLOR=4\n#MSGBK.MOJI_SHADOW_COLOR=3\n#MSGBK.MOJI_FUCHI_COLOR=2\n\
-                 #MSGBK.ACTIVE_MOJI_COLOR=6\n#MSGBK.ACTIVE_MOJI_SHADOW_COLOR=5",
+                 #MSGBK.ACTIVE_MOJI_COLOR=6\n#MSGBK.ACTIVE_MOJI_SHADOW_COLOR=5\n\
+                 #MSGBK.MSG_CLICK_ACTION=2",
             ),
             Some(0),
         );
@@ -17916,6 +18076,227 @@ mod msg_back_voice_tests {
         assert_eq!(style.color, (255, 0, 255));
         assert_eq!(style.shadow_color, (255, 255, 0));
         assert_eq!(style.fuchi_color, (255, 255, 255));
+    }
+
+    #[test]
+    fn backlog_message_highlight_follows_msg_click_action() {
+        fn projection_for(action: i64, with_koe: bool) -> ui::MsgBackUiProjection {
+            let mut ctx = CommandContext::new(
+                std::env::temp_dir().join("siglus-backlog-click-action"),
+            );
+            ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+                &format!(
+                    "#MSGBK.MOJI_COLOR=4\n#MSGBK.MOJI_SHADOW_COLOR=3\n\
+                     #MSGBK.MOJI_FUCHI_COLOR=2\n#MSGBK.MSG_CLICK_ACTION={action}"
+                ),
+            ));
+            let mut history = globals::MsgBackState::default();
+            if with_koe {
+                history.add_koe(10, 2, 0, 0);
+            }
+            history.add_msg("Backlog highlight", "", 0, 0);
+            ctx.globals
+                .msgbk_forms
+                .insert(ctx.ids.form_global_msgbk, history);
+            ctx.globals.syscom.msg_back_open = true;
+            ctx.globals.syscom.msg_back_mouse_target_no = 0;
+            ctx.build_msg_back_projection().unwrap()
+        }
+
+        // Action 0 never highlights, action 1 only highlights KOE rows, and
+        // action 2 highlights every row.
+        for (action, with_koe, active) in [
+            (0, true, false),
+            (1, false, false),
+            (1, true, true),
+            (2, false, true),
+        ] {
+            let projection = projection_for(action, with_koe);
+            let expected = if active {
+                (0, 255, 255)
+            } else {
+                (0, 0, 255)
+            };
+            assert_eq!(
+                projection.text_entries[0].style.color, expected,
+                "MSG_CLICK_ACTION={action} with_koe={with_koe}"
+            );
+        }
+    }
+
+    #[test]
+    fn backlog_buttons_follow_button_action_hit_and_push_patterns() {
+        let mut ctx =
+            CommandContext::new(std::env::temp_dir().join("siglus-backlog-button-state"));
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MSGBK_ITEM.KOE_BTN.ACTION=1\n\
+             #MSGBK_ITEM.LOAD_BTN.ACTION=1",
+        ));
+        let mut templates = vec![tables::ButtonActionTemplate::default(); 2];
+        templates[1].state[0] = tables::ButtonActionPattern {
+            rep_pat_no: 0,
+            rep_pos_x: 0,
+            rep_pos_y: 0,
+            rep_tr: 255,
+            rep_bright: 0,
+            rep_dark: 0,
+        };
+        templates[1].state[1] = tables::ButtonActionPattern {
+            rep_pat_no: 1,
+            rep_pos_x: 0,
+            rep_pos_y: 0,
+            rep_tr: 255,
+            rep_bright: 32,
+            rep_dark: 0,
+        };
+        templates[1].state[2] = tables::ButtonActionPattern {
+            rep_pat_no: 2,
+            rep_pos_x: 3,
+            rep_pos_y: 4,
+            rep_tr: 128,
+            rep_bright: 10,
+            rep_dark: 20,
+        };
+        ctx.tables.button_action_templates = templates;
+        let mut history = globals::MsgBackState::default();
+        history.add_koe(10, 2, 0, 0);
+        history.add_msg("Backlog button", "", 0, 0);
+        ctx.globals
+            .msgbk_forms
+            .insert(ctx.ids.form_global_msgbk, history);
+        ctx.globals.syscom.msg_back_open = true;
+
+        let mut projection = ctx.build_msg_back_projection().unwrap();
+        projection.window_x = 100;
+        projection.window_y = 50;
+        projection.window_w = 320;
+        projection.window_h = 200;
+        projection.disp_margin = (10, 10, 10, 10);
+        projection.koe_buttons = vec![ui::MsgBackEntryButtonProjection {
+            history_index: 0,
+            file: None,
+            x: 30,
+            y: 5,
+            ..Default::default()
+        }];
+        ctx.ui.set_msg_back_projection(Some(projection));
+        let image = ctx.images.solid_rgba((255, 255, 255, 255));
+        ctx.ui.msg_back.koe_buttons = vec![ui::MsgBackButtonRuntime {
+            image: Some(image),
+            size: Some((20, 20)),
+            center: Some((4, 3)),
+            ..Default::default()
+        }];
+
+        ctx.on_mouse_move(128, 62);
+        assert_eq!(
+            ctx.ui.msg_back_hit_action(128, 62),
+            Some(ui::MsgBackHitAction::ReplayKoe(0))
+        );
+        let hovered = ctx.build_msg_back_projection().unwrap();
+        let visual = hovered.koe_buttons[0].visual;
+        assert_eq!(visual.pattern, 1, "BUTTON.ACTION.001.HIT");
+        assert_eq!(visual.tr, 255);
+
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        let pushed = ctx.build_msg_back_projection().unwrap();
+        let visual = pushed.koe_buttons[0].visual;
+        assert_eq!(visual.pattern, 2, "BUTTON.ACTION.001.PUSH");
+        assert_eq!((visual.dx, visual.dy), (3, 4));
+        assert_eq!(visual.tr, 128);
+        assert_eq!(visual.bright, 10);
+        assert_eq!(visual.dark, 20);
+    }
+
+    #[test]
+    fn backlog_hover_plays_the_configured_hit_se_only_on_entry() {
+        let mut ctx =
+            CommandContext::new(std::env::temp_dir().join("siglus-backlog-hover-se"));
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MSGBK_ITEM.KOE_BTN.SE=0",
+        ));
+        ctx.tables.button_se_templates = vec![tables::ButtonSeTemplate {
+            hit_no: 5,
+            push_no: -1,
+            decide_no: -1,
+        }];
+        let note = "se.table.missing:5";
+
+        ctx.update_msg_back_hover(Some(ui::MsgBackHitAction::ReplayKoe(0)));
+        assert_eq!(ctx.unknown.notes.get(note), Some(&1));
+        // Staying on the same control must not retrigger the HIT sound.
+        ctx.update_msg_back_hover(Some(ui::MsgBackHitAction::ReplayKoe(0)));
+        assert_eq!(ctx.unknown.notes.get(note), Some(&1));
+        // Leaving and re-entering plays it again.
+        ctx.update_msg_back_hover(None);
+        ctx.update_msg_back_hover(Some(ui::MsgBackHitAction::ReplayKoe(0)));
+        assert_eq!(ctx.unknown.notes.get(note), Some(&2));
+    }
+
+    #[test]
+    fn backlog_runtime_sync_applies_hover_visual_and_se() {
+        // Regression: sync_syscom_menu_ui used to clear the projection before
+        // asking msg_back_hit_action for the hovered control, so the real
+        // runtime never switched to the HIT pattern or played the HIT SE.
+        let mut ctx =
+            CommandContext::new(std::env::temp_dir().join("siglus-backlog-runtime-hover"));
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MSGBK_ITEM.KOE_BTN.ACTION=1\n#MSGBK_ITEM.KOE_BTN.SE=0",
+        ));
+        let mut templates = vec![tables::ButtonActionTemplate::default(); 2];
+        templates[1].state[1] = tables::ButtonActionPattern {
+            rep_pat_no: 1,
+            rep_pos_x: 0,
+            rep_pos_y: 0,
+            rep_tr: 255,
+            rep_bright: 32,
+            rep_dark: 0,
+        };
+        ctx.tables.button_action_templates = templates;
+        ctx.tables.button_se_templates = vec![tables::ButtonSeTemplate {
+            hit_no: 5,
+            push_no: -1,
+            decide_no: -1,
+        }];
+
+        let mut history = globals::MsgBackState::default();
+        history.add_koe(10, 2, 0, 0);
+        history.add_msg("Backlog runtime", "", 0, 0);
+        ctx.globals
+            .msgbk_forms
+            .insert(ctx.ids.form_global_msgbk, history);
+        ctx.globals.syscom.msg_back_open = true;
+
+        let mut projection = ctx.build_msg_back_projection().unwrap();
+        projection.window_x = 100;
+        projection.window_y = 50;
+        projection.window_w = 320;
+        projection.window_h = 200;
+        projection.disp_margin = (10, 10, 10, 10);
+        projection.koe_buttons = vec![ui::MsgBackEntryButtonProjection {
+            history_index: 0,
+            file: None,
+            x: 30,
+            y: 5,
+            ..Default::default()
+        }];
+        ctx.ui.set_msg_back_projection(Some(projection));
+        let image = ctx.images.solid_rgba((255, 255, 255, 255));
+        ctx.ui.msg_back.koe_buttons = vec![ui::MsgBackButtonRuntime {
+            image: Some(image),
+            size: Some((20, 20)),
+            center: Some((4, 3)),
+            ..Default::default()
+        }];
+        ctx.on_mouse_move(128, 62);
+
+        ctx.sync_syscom_menu_ui();
+        let synced = ctx.ui.msg_back.projection.as_ref().unwrap();
+        assert_eq!(
+            synced.koe_buttons[0].visual.pattern, 1,
+            "runtime sync must project the HIT pattern"
+        );
+        assert_eq!(ctx.unknown.notes.get("se.table.missing:5"), Some(&1));
     }
 
     #[test]
