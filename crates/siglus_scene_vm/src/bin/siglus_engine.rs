@@ -2213,8 +2213,7 @@ impl App {
                     vm.call_syscom_configured_scene("CANCEL_SCENE")?
                 };
                 if opened {
-                    self.ensure_requested_script_proc();
-                    self.suspend_wait_for_syscom_excall("CANCEL_SCENE");
+                    self.begin_excall_scene("CANCEL_SCENE");
                     Ok(true)
                 } else {
                     let Some(vm) = self.vm.as_mut() else {
@@ -2235,8 +2234,7 @@ impl App {
                     vm.call_syscom_configured_scene("SAVE_SCENE")?
                 };
                 if opened {
-                    self.ensure_requested_script_proc();
-                    self.suspend_wait_for_syscom_excall("SAVE_SCENE");
+                    self.begin_excall_scene("SAVE_SCENE");
                     Ok(true)
                 } else {
                     let Some(vm) = self.vm.as_mut() else {
@@ -2254,8 +2252,7 @@ impl App {
                     vm.call_syscom_configured_scene("LOAD_SCENE")?
                 };
                 if opened {
-                    self.ensure_requested_script_proc();
-                    self.suspend_wait_for_syscom_excall("LOAD_SCENE");
+                    self.begin_excall_scene("LOAD_SCENE");
                     Ok(true)
                 } else {
                     let Some(vm) = self.vm.as_mut() else {
@@ -2274,8 +2271,7 @@ impl App {
                         && vm.call_syscom_configured_scene("CONFIG_SCENE")?
                 };
                 if opened {
-                    self.ensure_requested_script_proc();
-                    self.suspend_wait_for_syscom_excall("CONFIG_SCENE");
+                    self.begin_excall_scene("CONFIG_SCENE");
                     Ok(true)
                 } else {
                     let Some(vm) = self.vm.as_mut() else {
@@ -2333,6 +2329,19 @@ impl App {
             }
         }
         requested
+    }
+
+    /// Push the SCRIPT proc requested by an EXCALL-style scene entry and park
+    /// the caller's wait until that proc pops.  Use this instead of
+    /// `ensure_requested_script_proc()` whenever a button, menu or close
+    /// action opens a modal scene on top of the running script.
+    fn begin_excall_scene(&mut self, key: &str) -> bool {
+        if self.ensure_requested_script_proc() {
+            self.suspend_wait_for_syscom_excall(key);
+            true
+        } else {
+            false
+        }
     }
 
     fn begin_syscom_warning(&mut self, mut proc: SyscomPendingProc) {
@@ -2683,13 +2692,8 @@ impl App {
         }
         // A button action that farcalls a scene (for example the syscom
         // Title/Exit confirmation) runs while the caller's message/key wait is
-        // still installed.  The callee would otherwise see `is_blocked()` and
-        // refuse to execute until the player clicks again.  Push the callee's
-        // SCRIPT proc first, then move the caller's wait aside so it can be
-        // restored when the dialog scene returns.
-        if self.ensure_requested_script_proc() {
-            self.suspend_wait_for_syscom_excall("BUTTON_SCENE");
-        }
+        // still installed and must park that wait until the dialog returns.
+        self.begin_excall_scene("BUTTON_SCENE");
         if std::env::var_os("SG_PROC_FLOW_TRACE").is_some() {
             let scene = self
                 .vm
@@ -3942,8 +3946,7 @@ impl App {
         if !vm.ctx.excall_state.ex_call_flag && !vm.ctx.excall_state.ready {
             match vm.call_game_close_scene() {
                 Ok(true) => {
-                    self.ensure_requested_script_proc();
-                    self.suspend_wait_for_syscom_excall("CLOSE_SCENE");
+                    self.begin_excall_scene("CLOSE_SCENE");
                     return;
                 }
                 Ok(false) => {}
