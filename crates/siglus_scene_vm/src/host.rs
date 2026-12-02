@@ -974,17 +974,36 @@ impl SiglusHost {
                 Ok(true)
             }
             SyscomPendingProcKind::BacklogLoad => {
-                if self.vm.restore_last_sel_point() {
-                    self.flow.stack.clear();
-                    self.flow.push(ProcType::GameTimerStart, 0);
-                    self.flow.push(ProcType::Script, 0);
-                    Ok(true)
-                } else {
-                    self.vm.ctx.unknown.record_note(&format!(
-                        "SYSCOM.MSG_BACK_LOAD requested but backlog save {} is not materialized without SAVE/LOAD support",
-                        proc.save_id
-                    ));
-                    Ok(false)
+                if proc.warning {
+                    self.begin_syscom_warning(proc);
+                    return Ok(true);
+                }
+                let Some(tid) = proc.save_tid else {
+                    self.vm.ctx.unknown.record_note(
+                        "SYSCOM.MSG_BACK_LOAD did not carry the original seven-WORD backlog target",
+                    );
+                    return Ok(false);
+                };
+                match self.vm.restore_backlog_snapshot(tid) {
+                    Ok(true) => {
+                        let _ = self.vm.take_runtime_load_completed();
+                        self.finish_runtime_load();
+                        Ok(true)
+                    }
+                    Ok(false) => {
+                        self.vm.ctx.unknown.record_note(&format!(
+                            "SYSCOM.MSG_BACK_LOAD target {:?} is not available in the current backlog map",
+                            tid
+                        ));
+                        Ok(false)
+                    }
+                    Err(error) => {
+                        self.vm.ctx.unknown.record_note(&format!(
+                            "SYSCOM.MSG_BACK_LOAD target {:?} could not be restored: {error:#}",
+                            tid
+                        ));
+                        Ok(false)
+                    }
                 }
             }
             SyscomPendingProcKind::MsgBack => {
@@ -1152,6 +1171,10 @@ impl SiglusHost {
                 "#WARNINGINFO.LOAD_WARNING_STR",
                 "WARNINGINFO.LOAD_WARNING_STR",
             ],
+            SyscomPendingProcKind::BacklogLoad => &[
+                "#WARNINGINFO.MSGBK_WARNING_STR",
+                "WARNINGINFO.MSGBK_WARNING_STR",
+            ],
             _ => &[
                 "#WARNINGINFO.RETURNMENU_WARNING_STR",
                 "WARNINGINFO.RETURNMENU_WARNING_STR",
@@ -1167,6 +1190,7 @@ impl SiglusHost {
             SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad => {
                 "セーブデータをロードしてもよろしいですか？"
             }
+            SyscomPendingProcKind::BacklogLoad => "このメッセージ位置へ戻ってもよろしいですか？",
             _ => "タイトルに戻ってもよろしいですか？",
         };
         let cfg = self.vm.ctx.tables.gameexe.as_ref();
@@ -1547,6 +1571,25 @@ impl SiglusHost {
                                         true,
                                         proc.save_id.max(0) as usize,
                                     );
+                                }
+                                SyscomPendingProcKind::BacklogLoad => {
+                                    let Some(tid) = proc.save_tid else {
+                                        break;
+                                    };
+                                    match self.vm.restore_backlog_snapshot(tid) {
+                                        Ok(true) => {
+                                            let _ = self.vm.take_runtime_load_completed();
+                                            self.finish_runtime_load();
+                                        }
+                                        Ok(false) => self.vm.ctx.unknown.record_note(&format!(
+                                            "SYSCOM.MSG_BACK_LOAD target {:?} is not available in the current backlog map",
+                                            tid
+                                        )),
+                                        Err(error) => self.vm.ctx.unknown.record_note(&format!(
+                                            "SYSCOM.MSG_BACK_LOAD target {:?} could not be restored: {error:#}",
+                                            tid
+                                        )),
+                                    }
                                 }
                                 _ => {}
                             }

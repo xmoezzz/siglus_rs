@@ -576,6 +576,13 @@ pub struct CommandContext {
     /// point is recorded with that value temporarily present on the int stack.
     pending_sel_point_result: Option<i32>,
 
+    /// A message was appended to MSGBK. The VM materializes its message-back
+    /// snapshot at the next safe boundary, after the auto savepoint for the
+    /// message block has been built.
+    pending_backlog_message: bool,
+    /// GLOBAL.CLEAR_MSGBK also drops the process-local message-back snapshots.
+    pending_backlog_clear: bool,
+
     frame_clock_last: Option<crate::platform_time::Instant>,
     /// Nanoseconds left after converting wall-clock frame intervals to the
     /// integer-millisecond timer domain used by the original engine. This is
@@ -805,6 +812,26 @@ impl CommandContext {
 
     pub fn take_pending_auto_savepoint(&mut self) -> bool {
         std::mem::take(&mut self.pending_auto_savepoint)
+    }
+
+    /// Mark that a message was appended to the backlog. The VM pairs it with
+    /// the savepoint captured when the message block started.
+    pub fn mark_backlog_message(&mut self) {
+        self.pending_backlog_message = true;
+    }
+
+    pub fn take_pending_backlog_message(&mut self) -> bool {
+        std::mem::take(&mut self.pending_backlog_message)
+    }
+
+    /// Drop every in-memory message-back snapshot. The original calls
+    /// `tnm_remove_backlog_save()` from GLOBAL.CLEAR_MSGBK and scene loads.
+    pub fn request_backlog_clear(&mut self) {
+        self.pending_backlog_clear = true;
+    }
+
+    pub fn take_pending_backlog_clear(&mut self) -> bool {
+        std::mem::take(&mut self.pending_backlog_clear)
     }
 
     pub fn request_sel_point_with_result(&mut self, result: i64) {
@@ -1687,6 +1714,8 @@ impl CommandContext {
             local_save_snapshot: None,
             pending_auto_savepoint: false,
             pending_sel_point_result: None,
+            pending_backlog_message: false,
+            pending_backlog_clear: false,
             frame_clock_last: None,
             frame_clock_sub_ms_ns: 0,
             last_button_hover_sound_pos: None,
@@ -2544,6 +2573,8 @@ impl CommandContext {
         self.local_save_snapshot = None;
         self.pending_auto_savepoint = false;
         self.pending_sel_point_result = None;
+        self.pending_backlog_message = false;
+        self.pending_backlog_clear = false;
         self.frame_clock_last = None;
         self.frame_clock_sub_ms_ns = 0;
         self.last_button_hover_sound_pos = None;
@@ -4124,6 +4155,7 @@ impl CommandContext {
             fade_out: false,
             leave_msgbk: false,
             save_id: 0,
+            save_tid: None,
         });
         if env_is_set!("SG_PROC_FLOW_TRACE") {
             eprintln!(
@@ -6278,6 +6310,7 @@ impl CommandContext {
             fade_out: false,
             leave_msgbk: false,
             save_id: 0,
+            save_tid: None,
         });
         let layout = self.build_msg_back_layout();
         self.msg_back_initialize_open_state(&layout);
@@ -6377,6 +6410,38 @@ impl CommandContext {
                     Some(ui::MsgBackHitAction::Up) => self.msg_back_target_up(),
                     Some(ui::MsgBackHitAction::Down) => self.msg_back_target_down(),
                     Some(ui::MsgBackHitAction::ReplayKoe(index)) => self.replay_msg_back_koe(index),
+                    Some(ui::MsgBackHitAction::Load(history_index)) => {
+                        let tid = self
+                            .msg_back_state()
+                            .and_then(|st| st.history.get(history_index))
+                            .filter(|entry| {
+                                entry.save_id_check_flag
+                                    && entry.save_available
+                                    && entry.save_id != [0; 7]
+                            })
+                            .map(|entry| entry.save_id);
+                        if let Some(tid) = tid {
+                            // C_elm_msg_back::load_call() hands the selected
+                            // seven-WORD S_tid to the confirmation/load proc.
+                            self.globals.syscom.msg_back_load_tid = tid;
+                            self.globals.syscom.pending_proc =
+                                Some(globals::SyscomPendingProc {
+                                    kind: globals::SyscomPendingProcKind::BacklogLoad,
+                                    warning: true,
+                                    se_play: true,
+                                    fade_out: true,
+                                    leave_msgbk: false,
+                                    save_id: 0,
+                                    save_tid: Some(tid),
+                                });
+                            self.close_msg_back_proc();
+                        } else {
+                            println!(
+                                "[SG_MSGBK] ignored load button for history {}: no resident snapshot",
+                                history_index
+                            );
+                        }
+                    }
                     Some(ui::MsgBackHitAction::Slider) => {
                         self.globals.syscom.msg_back_slider_dragging = true;
                         self.globals.syscom.msg_back_slider_drag_start_mouse = self.input.mouse_y;
@@ -6680,7 +6745,7 @@ impl CommandContext {
                         y: local_y.saturating_add(koe_btn_pos.1),
                     });
                 }
-                if is_in_rect && entry.save_id_check_flag {
+                if is_in_rect && entry.save_id_check_flag && entry.save_available {
                     load_buttons.push(ui::MsgBackEntryButtonProjection {
                         history_index: layout_entry.history_index,
                         file: load_btn_file.clone(),
@@ -17613,6 +17678,77 @@ mod msg_back_voice_tests {
         ctx.globals.syscom.msg_back_open = true;
         ctx.globals.syscom.msg_back_mouse_target_no = active_history_index.unwrap_or(-1);
         ctx.build_msg_back_projection().unwrap()
+    }
+
+    #[test]
+    fn backlog_load_button_is_projected_only_for_resident_snapshots() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-flag"));
+        let form = ctx.ids.form_global_msgbk;
+        let tid = [2026, 12, 2, 13, 45, 6, 789];
+        let mut history = globals::MsgBackState::default();
+        history.add_msg("Backlog load", "", 0, 0);
+        history.history[0].save_id = tid;
+        history.history[0].save_id_check_flag = true;
+        history.history[0].save_available = false;
+        ctx.globals.msgbk_forms.insert(form, history);
+        ctx.globals.syscom.msg_back_open = true;
+
+        // A save file or a restarted scene restores the ID/check flag but not
+        // the process-local snapshot, so no dead button is exposed.
+        assert!(ctx.build_msg_back_projection().unwrap().load_buttons.is_empty());
+
+        ctx.globals.msgbk_forms.get_mut(&form).unwrap().history[0].save_available = true;
+        let projection = ctx.build_msg_back_projection().unwrap();
+        assert_eq!(projection.load_buttons.len(), 1);
+        assert_eq!(projection.load_buttons[0].history_index, 0);
+    }
+
+    #[test]
+    fn backlog_load_button_queues_the_exact_s_tid_and_closes_the_backlog() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-click"));
+        let form = ctx.ids.form_global_msgbk;
+        let tid = [2026, 12, 2, 13, 45, 6, 790];
+        let mut history = globals::MsgBackState::default();
+        history.add_msg("Backlog load", "", 0, 0);
+        history.history[0].save_id = tid;
+        history.history[0].save_id_check_flag = true;
+        history.history[0].save_available = true;
+        ctx.globals.msgbk_forms.insert(form, history);
+        ctx.globals.syscom.msg_back_open = true;
+
+        let mut projection = ctx.build_msg_back_projection().unwrap();
+        projection.window_x = 100;
+        projection.window_y = 50;
+        projection.window_w = 320;
+        projection.window_h = 200;
+        projection.disp_margin = (10, 10, 10, 10);
+        projection.load_buttons = vec![ui::MsgBackEntryButtonProjection {
+            history_index: 0,
+            file: None,
+            x: 30,
+            y: 5,
+        }];
+        ctx.ui.set_msg_back_projection(Some(projection));
+        let image = ctx.images.solid_rgba((255, 255, 255, 255));
+        ctx.ui.msg_back.load_buttons = vec![ui::MsgBackButtonRuntime {
+            image: Some(image),
+            size: Some((20, 20)),
+            center: Some((4, 3)),
+            ..Default::default()
+        }];
+
+        assert_eq!(
+            ctx.ui.msg_back_hit_action(128, 62),
+            Some(ui::MsgBackHitAction::Load(0))
+        );
+        ctx.on_mouse_move(128, 62);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        let proc = ctx.globals.syscom.pending_proc.as_ref().unwrap();
+        assert_eq!(proc.kind, globals::SyscomPendingProcKind::BacklogLoad);
+        assert!(proc.warning);
+        assert_eq!(proc.save_tid, Some(tid));
+        assert_eq!(ctx.globals.syscom.msg_back_load_tid, tid);
     }
 
     #[test]

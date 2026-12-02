@@ -334,6 +334,8 @@ pub enum MsgBackHitAction {
     Down,
     Slider,
     ReplayKoe(usize),
+    /// Restore the in-memory snapshot attached to this backlog entry.
+    Load(usize),
 }
 
 #[derive(Debug, Default)]
@@ -4092,6 +4094,22 @@ impl UiRuntime {
                     x,
                     y,
                     MsgBackHitAction::ReplayKoe(entry.history_index),
+                ) {
+                    return Some(action);
+                }
+            }
+            for (entry, button) in projection
+                .load_buttons
+                .iter()
+                .zip(&self.msg_back.load_buttons)
+            {
+                if let Some(action) = Self::msg_back_button_hit(
+                    projection,
+                    button,
+                    (entry.x, entry.y),
+                    x,
+                    y,
+                    MsgBackHitAction::Load(entry.history_index),
                 ) {
                     return Some(action);
                 }

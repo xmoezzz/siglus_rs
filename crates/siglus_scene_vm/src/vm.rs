@@ -427,6 +427,10 @@ pub struct SceneVm<'a> {
     scene_stack: Vec<SceneExecFrame<'a>>,
     save_point: Option<VmResumePoint<'a>>,
     sel_point_stack: Vec<VmResumePoint<'a>>,
+    /// Original in-memory message-back saves keyed by the seven-WORD `S_tid`
+    /// stored in each backlog entry. These snapshots are deliberately not
+    /// serialized: loading a save file or restarting a scene clears the map.
+    backlog_saves: std::collections::HashMap<[u16; 7], runtime::LocalSaveSnapshot>,
     current_scene_no: Option<usize>,
     current_scene_name: Option<String>,
     current_line_no: i32,
@@ -991,6 +995,7 @@ impl<'a> SceneVm<'a> {
             scene_stack: Vec::new(),
             save_point: None,
             sel_point_stack: Vec::new(),
+            backlog_saves: std::collections::HashMap::new(),
             current_scene_no: None,
             current_scene_name: None,
             current_line_no: -1,
@@ -1052,6 +1057,7 @@ impl<'a> SceneVm<'a> {
             scene_stack: Vec::new(),
             save_point: None,
             sel_point_stack: Vec::new(),
+            backlog_saves: std::collections::HashMap::new(),
             current_scene_no: None,
             current_scene_name: None,
             current_line_no: -1,
@@ -3946,6 +3952,7 @@ impl<'a> SceneVm<'a> {
         // resolving and entering the target scene.  Keep the same ordering so
         // local teardown cannot depend on the new scene having loaded already.
         self.ctx.reset_for_scene_restart();
+        self.clear_backlog_saves();
         let (stream, scene_no) = self.load_scene_stream(scene_name, z_no)?;
         self.stream = stream;
         self.int_stack.clear();
@@ -11664,7 +11671,7 @@ impl<'a> SceneVm<'a> {
             w.push_str(&entry.debug_msg);
             w.push_i32(Self::save_i32(entry.scn_no));
             w.push_i32(Self::save_i32(entry.line_no));
-            w.push_tid_zero();
+            w.push_tid(&entry.save_id);
             w.push_bool(entry.save_id_check_flag);
         }
         w.push_i32(msgbk.history_start_pos as i32);
@@ -11744,10 +11751,10 @@ impl<'a> SceneVm<'a> {
                 debug_msg: rd.string()?,
                 scn_no: rd.i32()? as i64,
                 line_no: rd.i32()? as i64,
+                save_id: rd.tid()?,
                 ..Default::default()
             };
 
-            rd.skip(14)?;
             if check_flag {
                 entry.save_id_check_flag = rd.bool()?;
             }
@@ -12254,6 +12261,247 @@ impl<'a> SceneVm<'a> {
                 .unwrap_or_default(),
         };
         self.ctx.local_save_snapshot = Some(snapshot);
+    }
+
+    fn backlog_save_settings(&self) -> (usize, usize) {
+        // `#MESSAGE_BACK_SAVE.CNT/INTERVAL` are the original configuration
+        // names. Accept the older engine spellings as well, and keep a useful
+        // default for games that do not ship the keys in Gameexe.
+        let gameexe_count = self.ctx.tables.gameexe.as_ref().and_then(|cfg| {
+            [
+                "#MESSAGE_BACK_SAVE.CNT",
+                "MESSAGE_BACK_SAVE.CNT",
+                "MSGBK.SAVE_CNT",
+            ]
+            .iter()
+            .find_map(|key| cfg.get_i64(key))
+        });
+        let count = std::env::var("AETHERKIRI_BACKLOG_SAVE_CNT")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .or(gameexe_count)
+            .unwrap_or(256)
+            .clamp(0, 10000) as usize;
+        let gameexe_interval = self.ctx.tables.gameexe.as_ref().and_then(|cfg| {
+            [
+                "#MESSAGE_BACK_SAVE.INTERVAL",
+                "MESSAGE_BACK_SAVE.INTERVAL",
+                "MSGBK.SAVE_INTERVAL",
+            ]
+            .iter()
+            .find_map(|key| cfg.get_i64(key))
+        });
+        let interval = std::env::var("AETHERKIRI_BACKLOG_SAVE_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .or(gameexe_interval)
+            .unwrap_or(1)
+            .max(1) as usize;
+        (count, interval)
+    }
+
+    fn next_backlog_save_id(&self, mut tid: [u16; 7]) -> [u16; 7] {
+        // `current_local_save_id` has millisecond resolution. Under skip the VM
+        // can finish several message blocks in the same millisecond, so make
+        // the in-memory key unique without changing the S_tid shape.
+        while self.backlog_saves.contains_key(&tid) {
+            let mut index = 6;
+            loop {
+                tid[index] = tid[index].wrapping_add(1);
+                let wrapped = match index {
+                    6 => tid[index] >= 1000,
+                    5 | 4 => tid[index] >= 60,
+                    3 => tid[index] >= 24,
+                    2 => tid[index] >= 32,
+                    1 => tid[index] > 12,
+                    _ => false,
+                };
+                if !wrapped || index == 0 {
+                    break;
+                }
+                tid[index] = 0;
+                index -= 1;
+            }
+        }
+        tid
+    }
+
+    fn refresh_backlog_save_availability(&mut self) {
+        let form_id = self.ctx.ids.form_global_msgbk;
+        if form_id == 0 {
+            return;
+        }
+        let saves = &self.backlog_saves;
+        if let Some(state) = self.ctx.globals.msgbk_forms.get_mut(&form_id) {
+            for entry in &mut state.history {
+                entry.save_available = entry.save_id_check_flag
+                    && entry.save_id != [0; 7]
+                    && saves.contains_key(&entry.save_id);
+            }
+        }
+    }
+
+    fn clear_backlog_saves(&mut self) {
+        if !self.backlog_saves.is_empty() {
+            println!(
+                "[SG_MSGBK] clearing {} in-memory message-back save(s)",
+                self.backlog_saves.len()
+            );
+        }
+        self.backlog_saves.clear();
+        self.refresh_backlog_save_availability();
+    }
+
+    fn prune_backlog_saves(&mut self) {
+        let (limit, _) = self.backlog_save_settings();
+        if limit == 0 {
+            self.backlog_saves.clear();
+            self.refresh_backlog_save_availability();
+            return;
+        }
+        let form_id = self.ctx.ids.form_global_msgbk;
+        let mut keep = std::collections::HashSet::new();
+        if form_id != 0 {
+            if let Some(state) = self.ctx.globals.msgbk_forms.get(&form_id) {
+                for idx in state.ordered_history_indices().into_iter().rev() {
+                    let Some(entry) = state.history.get(idx) else {
+                        continue;
+                    };
+                    if entry.save_id_check_flag
+                        && entry.save_id != [0; 7]
+                        && self.backlog_saves.contains_key(&entry.save_id)
+                    {
+                        keep.insert(entry.save_id);
+                        if keep.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.backlog_saves.retain(|tid, _| keep.contains(tid));
+        self.refresh_backlog_save_availability();
+    }
+
+    fn materialize_pending_backlog_save(&mut self) {
+        let pending = self.ctx.take_pending_backlog_message();
+        if !pending {
+            return;
+        }
+        let (limit, interval) = self.backlog_save_settings();
+        let form_id = self.ctx.ids.form_global_msgbk;
+        if form_id == 0 {
+            return;
+        }
+
+        // The original increments the message counter only for an entry that
+        // has not been checked yet, then marks it checked even when no stream
+        // was captured. This prevents retrying the same message forever.
+        let (history_index, counter) = {
+            let Some(state) = self.ctx.globals.msgbk_forms.get(&form_id) else {
+                return;
+            };
+            (
+                state.history_insert_pos,
+                self.ctx.globals.script.msg_back_save_cntr,
+            )
+        };
+        let already_checked = self
+            .ctx
+            .globals
+            .msgbk_forms
+            .get(&form_id)
+            .and_then(|state| state.history.get(history_index))
+            .map(|entry| entry.save_id_check_flag)
+            .unwrap_or(true);
+        if already_checked {
+            return;
+        }
+        self.ctx.globals.script.msg_back_save_cntr = counter.saturating_add(1);
+
+        let snapshot = (limit > 0 && counter.rem_euclid(interval as i64) == 0)
+            .then(|| self.ctx.local_save_snapshot.clone())
+            .flatten()
+            .filter(|snapshot| !snapshot.local_stream.is_empty());
+        if let Some(mut snapshot) = snapshot {
+            let tid = self.next_backlog_save_id(snapshot.save_id);
+            snapshot.save_id = tid;
+            self.backlog_saves.insert(tid, snapshot);
+            if let Some(state) = self.ctx.globals.msgbk_forms.get_mut(&form_id) {
+                if let Some(entry) = state.history.get_mut(history_index) {
+                    entry.save_id = tid;
+                    entry.save_available = true;
+                }
+            }
+        }
+        if let Some(state) = self.ctx.globals.msgbk_forms.get_mut(&form_id) {
+            if let Some(entry) = state.history.get_mut(history_index) {
+                entry.save_id_check_flag = true;
+            }
+        }
+        self.prune_backlog_saves();
+    }
+
+    pub fn restore_backlog_snapshot(&mut self, tid: [u16; 7]) -> Result<bool> {
+        let Some(saved) = self.backlog_saves.get(&tid).cloned() else {
+            return Ok(false);
+        };
+        if saved.local_stream.is_empty() {
+            return Ok(false);
+        }
+        self.scene_stack.clear();
+        self.scene_user_props.clear();
+        self.sel_point_stack.clear();
+        self.save_point = None;
+        self.ctx.local_save_snapshot = None;
+        self.ctx.begin_runtime_load_apply();
+        self.ctx
+            .set_active_append(saved.append_dir.clone(), saved.append_name.clone());
+        let snapshot = match self.parse_original_local_stream(&saved.local_stream) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.ctx.local_save_snapshot = Some(saved);
+                return Err(error);
+            }
+        };
+        self.parse_original_local_ex_stream(&saved.local_ex_stream)?;
+        self.ctx.local_save_snapshot = Some(saved);
+        if snapshot.scene_name.is_empty() {
+            log::error!(
+                "[SG_SAVELOAD] aborting backlog load {:?}: saved snapshot has empty scene_name",
+                tid
+            );
+            return Ok(false);
+        }
+        let (mut stream, scene_no) = self.load_scene_stream(&snapshot.scene_name, 0)?;
+        stream.set_prg_cntr(snapshot.pc.max(0) as usize)?;
+        let active_call_stack =
+            self.restore_saved_scene_stack(snapshot.call_stack, &snapshot.scene_name)?;
+        self.stream = stream;
+        self.int_stack = snapshot.int_stack;
+        self.str_stack = snapshot.str_stack;
+        self.element_points = snapshot.element_points;
+        self.call_stack = active_call_stack;
+        if self.call_stack.is_empty() {
+            self.call_stack.push(self.scene_base_call());
+        }
+        self.gosub_return_stack.clear();
+        self.current_scene_no = if snapshot.scene_no >= 0 {
+            Some(snapshot.scene_no as usize)
+        } else {
+            Some(scene_no)
+        };
+        self.current_scene_name = Some(snapshot.scene_name);
+        self.current_line_no = snapshot.line_no;
+        self.ctx.current_scene_no = self.current_scene_no.map(|v| v as i64);
+        self.ctx.current_scene_name = self.current_scene_name.clone();
+        self.ctx.current_line_no = self.current_line_no as i64;
+        self.halted = false;
+        self.delayed_ret_form = None;
+        self.restore_runtime_bindings_after_load();
+        self.prune_backlog_saves();
+        self.ctx.mark_runtime_load_completed();
+        Ok(true)
     }
 
     fn build_original_local_stream(&self) -> Vec<u8> {
@@ -12909,6 +13157,7 @@ impl<'a> SceneVm<'a> {
         self.scene_user_props.clear();
         self.sel_point_stack.clear();
         self.save_point = None;
+        self.clear_backlog_saves();
         self.ctx.local_save_snapshot = None;
         self.ctx.begin_runtime_load_apply();
         let snapshot = self.parse_original_local_stream(&local_stream)?;
@@ -13013,6 +13262,9 @@ impl<'a> SceneVm<'a> {
     }
 
     fn drain_runtime_save_load_requests(&mut self) -> Result<()> {
+        if self.ctx.take_pending_backlog_clear() {
+            self.clear_backlog_saves();
+        }
         // Auto SAVEPOINT must fire before any pending save in the same command
         // batch, so a SAVE issued from the script's first frame after a message
         // block start still has a snapshot to write.
@@ -13025,6 +13277,7 @@ impl<'a> SceneVm<'a> {
                 snapshot.save_msg = self.ctx.globals.syscom.current_save_message.clone();
             }
         }
+        self.materialize_pending_backlog_save();
         if let Some(req) = self.ctx.take_runtime_save_request() {
             self.perform_runtime_save_request(req)?;
         }
@@ -15516,6 +15769,127 @@ mod command_dispatch_tests {
             assert_eq!(backlog.history_insert_pos, 2);
             assert!(backlog.new_msg_flag);
             assert_eq!(rd.i32().unwrap(), 42);
+        }
+    }
+
+    #[test]
+    fn backlog_message_materializes_exact_savepoint_and_prunes_stale_ids() {
+        let mut vm = test_vm();
+        let form = vm.ctx.ids.form_global_msgbk;
+        let tid = [2026, 12, 2, 12, 34, 56, 789];
+        let mut history = runtime::globals::MsgBackState::default();
+        history.add_msg("before", "before", 1, 2);
+        vm.ctx.globals.msgbk_forms.insert(form, history);
+        vm.ctx.local_save_snapshot = Some(runtime::LocalSaveSnapshot {
+            save_id: tid,
+            append_dir: String::new(),
+            append_name: String::new(),
+            save_scene_title: "title".into(),
+            save_msg: String::new(),
+            save_full_msg: "before".into(),
+            local_stream: vec![1, 2, 3],
+            local_ex_stream: Vec::new(),
+            sel_saves: Vec::new(),
+            ..Default::default()
+        });
+        vm.ctx.mark_backlog_message();
+        vm.materialize_pending_backlog_save();
+
+        {
+            let state = &vm.ctx.globals.msgbk_forms[&form];
+            let entry = &state.history[state.history_insert_pos];
+            assert_eq!(entry.save_id, tid);
+            assert!(entry.save_id_check_flag);
+            assert!(entry.save_available);
+        }
+        assert_eq!(vm.backlog_saves[&tid].local_stream, vec![1, 2, 3]);
+        assert_eq!(vm.ctx.globals.script.msg_back_save_cntr, 1);
+
+        // A snapshot whose ID is no longer referenced by visible history is
+        // dropped, matching the bounded in-memory backlog-save map.
+        let stale = [2026, 12, 2, 12, 34, 56, 790];
+        vm.backlog_saves
+            .insert(stale, vm.backlog_saves[&tid].clone());
+        vm.prune_backlog_saves();
+        assert!(!vm.backlog_saves.contains_key(&stale));
+        assert!(vm.backlog_saves.contains_key(&tid));
+
+        // GLOBAL.CLEAR_MSGBK requests a process-local backlog clear.
+        vm.ctx.request_backlog_clear();
+        vm.drain_runtime_save_load_requests().unwrap();
+        assert!(vm.backlog_saves.is_empty());
+        assert!(
+            !vm.ctx.globals.msgbk_forms[&form].history[0].save_available,
+            "restored history without resident snapshots must not advertise a load button"
+        );
+    }
+
+    #[test]
+    fn loaded_old_messages_stay_unavailable_while_the_current_message_is_captured() {
+        let mut vm = test_vm();
+        let form = vm.ctx.ids.form_global_msgbk;
+        let old_tid = [2026, 12, 1, 9, 8, 7, 654];
+        let current_tid = [2026, 12, 2, 14, 15, 16, 789];
+        let mut history = runtime::globals::MsgBackState::default();
+        history.add_msg("loaded history", "", 1, 2);
+        history.history[0].save_id = old_tid;
+        history.history[0].save_id_check_flag = true;
+        history.history[0].save_available = false;
+        history.next();
+        history.add_msg("current message", "", 1, 3);
+        vm.ctx.globals.msgbk_forms.insert(form, history);
+        vm.ctx.local_save_snapshot = Some(runtime::LocalSaveSnapshot {
+            save_id: current_tid,
+            append_dir: String::new(),
+            append_name: String::new(),
+            save_scene_title: "title".into(),
+            save_msg: String::new(),
+            save_full_msg: "current message".into(),
+            local_stream: vec![4, 5, 6],
+            local_ex_stream: Vec::new(),
+            sel_saves: Vec::new(),
+            ..Default::default()
+        });
+        vm.ctx.mark_backlog_message();
+        vm.materialize_pending_backlog_save();
+
+        let state = &vm.ctx.globals.msgbk_forms[&form];
+        assert!(!state.history[0].save_available);
+        let current = &state.history[state.history_insert_pos];
+        assert_eq!(current.msg_str, "current message");
+        assert!(current.save_id_check_flag);
+        assert!(current.save_available);
+        assert_eq!(current.save_id, current_tid);
+    }
+
+    #[test]
+    fn native_message_history_round_trips_full_save_ids() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let mut vm = test_vm();
+        let ids = [
+            [2026, 9, 8, 23, 15, 42, 999],
+            [u16::MAX, 0, 1, 2, 3, 4, u16::MAX],
+        ];
+        let mut history = runtime::globals::MsgBackState::default();
+        for (index, id) in ids.iter().enumerate() {
+            history.add_msg("中文 / 日本語", "debug", 3, 20 + index as i64);
+            let pos = history.history_insert_pos;
+            history.history[pos].save_id = *id;
+            history.history[pos].save_id_check_flag = index == 0;
+            history.next();
+        }
+        vm.ctx.globals.msgbk_forms.insert(123, history);
+        let mut writer = OriginalStreamWriter::new();
+        vm.write_cpp_msg_back(&mut writer);
+        let bytes = writer.into_inner();
+        let mut reader = OriginalStreamReader::new(&bytes);
+        let loaded = SceneVm::read_cpp_msg_back(&mut reader).unwrap();
+        assert!(reader.remaining().is_empty());
+        assert_eq!(loaded.history_cnt, 2);
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(loaded.history[index].save_id, *id);
+            assert_eq!(loaded.history[index].msg_str, "中文 / 日本語");
+            assert_eq!(loaded.history[index].save_id_check_flag, index == 0);
         }
     }
 

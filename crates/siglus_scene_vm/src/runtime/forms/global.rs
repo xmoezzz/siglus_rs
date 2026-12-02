@@ -2070,6 +2070,7 @@ fn dispatch_global_message_command(
             if form_id != 0 {
                 ctx.globals.msgbk_forms.entry(form_id).or_default().clear();
             }
+            ctx.request_backlog_clear();
             push_global_message_ok(ctx);
             Ok(true)
         }
@@ -2188,6 +2189,7 @@ pub fn dispatch_global_form(
             fade_out: false,
             leave_msgbk: false,
             save_id: 0,
+            save_tid: None,
         });
         ctx.globals.syscom.menu_open = false;
         // Let the host save persistent state and exit before the next instruction.
@@ -2243,6 +2245,7 @@ pub fn dispatch_global_form(
                 fade_out: false,
                 leave_msgbk: false,
                 save_id: 0,
+                save_tid: None,
             });
         } else {
             ctx.pending_scene_restart = None;
@@ -2253,6 +2256,7 @@ pub fn dispatch_global_form(
                 fade_out: true,
                 leave_msgbk: false,
                 save_id: 0,
+                save_tid: None,
             });
         }
         ctx.globals.syscom.menu_open = false;

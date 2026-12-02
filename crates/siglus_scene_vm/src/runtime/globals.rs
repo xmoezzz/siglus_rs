@@ -447,6 +447,10 @@ pub struct SyscomPendingProc {
     pub fade_out: bool,
     pub leave_msgbk: bool,
     pub save_id: i64,
+    /// Exact seven-WORD `S_tid` used by `BacklogLoad`. Numeric save slots keep
+    /// using `save_id`; the timestamp-shaped backlog identifier cannot fit in
+    /// a 64-bit slot number without losing its original value.
+    pub save_tid: Option<[u16; 7]>,
 }
 
 /// Cross-platform replacement for the native Syscom dialogs used by the
@@ -711,7 +715,9 @@ pub struct SyscomRuntimeState {
     pub capture_size: Option<(u32, u32)>,
     pub return_scene_once: Option<(String, i64)>,
     pub pending_proc: Option<SyscomPendingProc>,
-    pub msg_back_load_tid: i64,
+    /// Original seven-WORD `S_tid` selected by a message-back load button.
+    /// The actual snapshot lives in `SceneVm::backlog_saves`.
+    pub msg_back_load_tid: [u16; 7],
     pub fallback_dialog: Option<SyscomFallbackDialogState>,
     pub fallback_origin: Option<SyscomFallbackDialogKind>,
 }
@@ -862,7 +868,7 @@ impl Default for SyscomRuntimeState {
             capture_size: None,
             return_scene_once: None,
             pending_proc: None,
-            msg_back_load_tid: 0,
+            msg_back_load_tid: [0; 7],
             fallback_dialog: None,
             fallback_origin: None,
         }
@@ -7115,8 +7121,14 @@ pub struct MsgBackEntry {
     pub debug_msg: String,
     pub scn_no: i64,
     pub line_no: i64,
-    pub save_id: i64,
+    /// Original save ID stored in the backlog record (`S_tid`).
+    pub save_id: [u16; 7],
     pub save_id_check_flag: bool,
+    /// Runtime-only mirror of `SceneVm::backlog_saves`: the snapshot for
+    /// `save_id` is still resident in memory. Original save files persist the
+    /// ID/check flag but not the snapshots themselves, so restored history
+    /// must not advertise a load button whose target has been cleared.
+    pub save_available: bool,
 }
 
 #[derive(Debug, Clone)]

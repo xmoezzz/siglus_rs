@@ -53,6 +53,7 @@ fn set_syscom_pending_proc(ctx: &mut CommandContext, kind: SyscomPendingProcKind
         fade_out: false,
         leave_msgbk: false,
         save_id: 0,
+        save_tid: None,
     });
     ctx.globals.syscom.menu_open = false;
     ctx.globals.syscom.menu_kind = None;
@@ -765,6 +766,7 @@ fn request_confirmed_save_or_load(
             fade_out: false,
             leave_msgbk: false,
             save_id: idx as i64,
+            save_tid: None,
         });
         ctx.globals.syscom.menu_open = false;
         ctx.globals.syscom.menu_kind = None;
@@ -3287,6 +3289,7 @@ fn queue_fallback_pending_proc(
         fade_out: false,
         leave_msgbk: false,
         save_id,
+        save_tid: None,
     });
     ctx.globals.syscom.fallback_dialog = None;
     ctx.globals.syscom.fallback_origin = None;
@@ -4582,6 +4585,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 fade_out: false,
                 leave_msgbk: false,
                 save_id: 0,
+                save_tid: None,
             });
             ctx.globals.syscom.last_menu_call = CALL_SYSCOM_MENU;
             return Ok(true);
@@ -4682,6 +4686,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                     fade_out: false,
                     leave_msgbk: false,
                     save_id: 0,
+                    save_tid: None,
                 });
             }
             ctx.globals.syscom.last_menu_call = OPEN_MSG_BACK;
@@ -4699,6 +4704,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 fade_out: p_bool(params, 2),
                 leave_msgbk: false,
                 save_id: 0,
+                save_tid: None,
             });
             ctx.globals.syscom.last_menu_call = RETURN_TO_SEL;
             ctx.globals.syscom.menu_open = false;
@@ -4717,6 +4723,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 fade_out: p_bool(params, 2),
                 leave_msgbk,
                 save_id: 0,
+                save_tid: None,
             });
             ctx.globals.syscom.last_menu_call = RETURN_TO_MENU;
             ctx.globals.syscom.menu_open = false;
@@ -4729,6 +4736,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 fade_out: p_bool(params, 2),
                 leave_msgbk: false,
                 save_id: 0,
+                save_tid: None,
             });
             ctx.globals.syscom.last_menu_call = END_GAME;
             ctx.globals.syscom.menu_open = false;
@@ -5005,7 +5013,8 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 se_play: p_bool(params, 1),
                 fade_out: p_bool(params, 2),
                 leave_msgbk: false,
-                save_id: ctx.globals.syscom.msg_back_load_tid,
+                save_id: 0,
+                save_tid: Some(ctx.globals.syscom.msg_back_load_tid),
             });
             ctx.globals.syscom.last_menu_call = MSG_BACK_LOAD;
             ctx.globals.syscom.msg_back_open = false;

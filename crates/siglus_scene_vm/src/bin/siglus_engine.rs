@@ -2176,20 +2176,48 @@ impl App {
                 }
             }
             SyscomPendingProcKind::BacklogLoad => {
-                let Some(vm) = self.vm.as_mut() else {
+                if proc.warning {
+                    self.begin_syscom_warning(proc);
+                    return Ok(true);
+                }
+                let Some(tid) = proc.save_tid else {
+                    if let Some(vm) = self.vm.as_mut() {
+                        vm.ctx.unknown.record_note(
+                            "SYSCOM.MSG_BACK_LOAD did not carry the original seven-WORD backlog target",
+                        );
+                    }
                     return Ok(false);
                 };
-                if vm.restore_last_sel_point() {
-                    self.flow.stack.clear();
-                    self.flow.push(ProcType::GameTimerStart, 0);
-                    self.flow.push(ProcType::Script, 0);
-                    Ok(true)
-                } else {
-                    vm.ctx.unknown.record_note(&format!(
-                        "SYSCOM.MSG_BACK_LOAD requested but backlog save {} is not materialized without SAVE/LOAD support",
-                        proc.save_id
-                    ));
-                    Ok(false)
+                let restored = match self.vm.as_mut() {
+                    Some(vm) => vm.restore_backlog_snapshot(tid),
+                    None => return Ok(false),
+                };
+                match restored {
+                    Ok(true) => {
+                        if let Some(vm) = self.vm.as_mut() {
+                            let _ = vm.take_runtime_load_completed();
+                        }
+                        self.finish_runtime_load();
+                        Ok(true)
+                    }
+                    Ok(false) => {
+                        if let Some(vm) = self.vm.as_mut() {
+                            vm.ctx.unknown.record_note(&format!(
+                                "SYSCOM.MSG_BACK_LOAD target {:?} is not available in the current backlog map",
+                                tid
+                            ));
+                        }
+                        Ok(false)
+                    }
+                    Err(error) => {
+                        if let Some(vm) = self.vm.as_mut() {
+                            vm.ctx.unknown.record_note(&format!(
+                                "SYSCOM.MSG_BACK_LOAD target {:?} could not be restored: {error:#}",
+                                tid
+                            ));
+                        }
+                        Ok(false)
+                    }
                 }
             }
             SyscomPendingProcKind::MsgBack => {
@@ -2419,6 +2447,10 @@ impl App {
                 "#WARNINGINFO.LOAD_WARNING_STR",
                 "WARNINGINFO.LOAD_WARNING_STR",
             ],
+            SyscomPendingProcKind::BacklogLoad => &[
+                "#WARNINGINFO.MSGBK_WARNING_STR",
+                "WARNINGINFO.MSGBK_WARNING_STR",
+            ],
             _ => &[
                 "#WARNINGINFO.RETURNMENU_WARNING_STR",
                 "WARNINGINFO.RETURNMENU_WARNING_STR",
@@ -2434,6 +2466,7 @@ impl App {
             SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad => {
                 "セーブデータをロードしてもよろしいですか？"
             }
+            SyscomPendingProcKind::BacklogLoad => "このメッセージ位置へ戻ってもよろしいですか？",
             _ => "タイトルに戻ってもよろしいですか？",
         };
         let cfg = vm.ctx.tables.gameexe.as_ref();
@@ -3033,6 +3066,39 @@ impl App {
                                         true,
                                         proc.save_id.max(0) as usize,
                                     );
+                                }
+                                SyscomPendingProcKind::BacklogLoad => {
+                                    let Some(tid) = proc.save_tid else {
+                                        break;
+                                    };
+                                    let restored = match self.vm.as_mut() {
+                                        Some(vm) => vm.restore_backlog_snapshot(tid),
+                                        None => break,
+                                    };
+                                    match restored {
+                                        Ok(true) => {
+                                            if let Some(vm) = self.vm.as_mut() {
+                                                let _ = vm.take_runtime_load_completed();
+                                            }
+                                            self.finish_runtime_load();
+                                        }
+                                        Ok(false) => {
+                                            if let Some(vm) = self.vm.as_mut() {
+                                                vm.ctx.unknown.record_note(&format!(
+                                                    "SYSCOM.MSG_BACK_LOAD target {:?} is not available in the current backlog map",
+                                                    tid
+                                                ));
+                                            }
+                                        }
+                                        Err(error) => {
+                                            if let Some(vm) = self.vm.as_mut() {
+                                                vm.ctx.unknown.record_note(&format!(
+                                                    "SYSCOM.MSG_BACK_LOAD target {:?} could not be restored: {error:#}",
+                                                    tid
+                                                ));
+                                            }
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
@@ -3947,6 +4013,7 @@ impl App {
             fade_out: false,
             leave_msgbk: false,
             save_id: 0,
+            save_tid: None,
         });
     }
 
