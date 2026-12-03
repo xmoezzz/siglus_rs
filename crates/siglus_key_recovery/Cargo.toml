@@ -7,5 +7,8 @@ license.workspace = true
 [dependencies]
 siglus_assets = { path = "../siglus_assets" }
 
+[dev-dependencies]
+siglus_compiler_common = { path = "../siglus_compiler_common" }
+
 [lints]
 workspace = true
