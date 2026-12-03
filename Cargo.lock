@@ -4629,6 +4629,7 @@ name = "siglus_key_recovery"
 version = "0.1.0"
 dependencies = [
  "siglus_assets",
+ "siglus_compiler_common",
 ]
 
 [[package]]

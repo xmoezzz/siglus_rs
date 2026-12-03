@@ -56,8 +56,8 @@ pub fn resources_require_exe_key(game: &[u8], scene: &[u8]) -> Result<bool, Stri
     Ok(game_mode != 0 || scene_mode != 0)
 }
 
-/// Cheaply test a configured key against the same structural invariants used
-/// by the resource cracker. No full Scene.pck decompression is performed.
+/// Cheaply test a configured key against the original compiler's resource
+/// layout. No full Scene.pck decompression is performed.
 ///
 /// A `false` result means the configured key is not compatible with this
 /// normal Siglus resource pair and is a signal to try full recovery. Errors
@@ -76,7 +76,10 @@ pub fn validate_key_quick(game: &[u8], scene: &[u8], key: &[u8; 16]) -> Result<b
         .blobs
         .iter()
         .take(4)
-        .all(|blob| validate_scene_prefix(key, &blob.masked)))
+        .all(|blob| {
+            decode_scene_prefix(key, &blob.masked)
+                .is_some_and(|(header, size)| validate_scene_header(&header, Some(size)))
+        }))
 }
 
 /// Verdict for a key that is already configured for a resource pair.
@@ -109,7 +112,7 @@ pub fn scene_pack_is_compressed(scene: &[u8]) -> Result<bool, String> {
 /// Check a configured key against a resource pair without requiring the pack
 /// to match the original compiler's layout byte for byte.
 ///
-/// [`validate_key_quick`] tests the crack invariants exactly and consequently
+/// [`validate_key_quick`] tests the original compiler layout and consequently
 /// rejects packs that the runtime loads happily:
 ///
 /// * A text-repacking tool appends its new string table to a scene object and
@@ -119,20 +122,19 @@ pub fn scene_pack_is_compressed(scene: &[u8]) -> Result<bool, String> {
 ///   `scn_ofs >= str_list_ofs` no longer hold.
 /// * Easy-link packs store their scene chunks uncompressed.
 ///
-/// A configured key is accepted as soon as it decrypts one resource, which
-/// cannot happen by accident. A mismatch is only reported when the pack
-/// declares compressed chunks and still refuses the key.
+/// A compressed scene pack that requires the key must accept it even when
+/// Gameexe.dat decrypts successfully.
 pub fn check_key(game: &[u8], scene: &[u8], key: &[u8; 16]) -> Result<KeyStatus, String> {
     let game_state = check_gameexe_state(game, key);
     let scene_state = check_scene_pack_state(scene, key);
 
+    if matches!(scene_state, Ok(ResourceState::Mismatch)) {
+        return Ok(KeyStatus::Mismatch);
+    }
     if matches!(scene_state, Ok(ResourceState::Decrypted))
         || matches!(game_state, Ok(ResourceState::Decrypted))
     {
         return Ok(KeyStatus::Accepted);
-    }
-    if matches!(scene_state, Ok(ResourceState::Mismatch)) {
-        return Ok(KeyStatus::Mismatch);
     }
     // Anything else leaves the key unproven: either the scene chunks are not
     // compressed (the easy-link form) or a resource could not be inspected.
@@ -175,6 +177,10 @@ fn check_gameexe_state(game: &[u8], key: &[u8; 16]) -> Result<ResourceState, Str
 }
 
 fn check_scene_pack_state(scene: &[u8], key: &[u8; 16]) -> Result<ResourceState, String> {
+    let mode = read_u32(scene, 21 * 4).ok_or("Scene.pck missing scn_data_exe_angou_mod")?;
+    if mode == 0 {
+        return Ok(ResourceState::Unverifiable);
+    }
     let ranges = scene_pack_blob_ranges(scene)?;
     if ranges.is_empty() {
         return Err("Scene.pck contains no non-empty scene blob".to_string());
@@ -234,51 +240,44 @@ fn scene_object_at(data: &[u8], total_len: usize) -> bool {
 }
 
 /// Recover the unique 16-byte Siglus EXE encryption key from an encrypted
-/// `Gameexe.dat` + `Scene.pck` pair.
+/// `Scene.pck`. A `Gameexe.dat` with the second layer enabled provides
+/// additional constraints and must accept the same key.
 ///
 /// This is the resource-only algorithm from `siglus-static-key-tool`: no PE
 /// parsing, executable scanning, or packer analysis is involved. A key is
-/// returned only after hard validation against Gameexe and Scene resources.
+/// returned only after hard validation against the encrypted resources.
 pub fn recover_key_from_resources(game: &[u8], scene: &[u8]) -> Result<[u8; 16], String> {
     let verbose = 0u8;
-    let game_masked = parse_gameexe_masked(game)?;
+    let game_mode = read_u32(game, 4).ok_or("Gameexe.dat header is truncated")?;
+    let encrypted_game = if game_mode == 0 {
+        None
+    } else {
+        Some(parse_gameexe_masked(game)?)
+    };
+    let game_masked = encrypted_game.as_deref();
     let scene_pack = parse_scene_pack(scene)?;
-    if scene_pack.blobs.is_empty() {
-        return Err("Scene.pck contains no non-empty scene blob".to_string());
-    }
-
-    let game_prefix = recover_size_prefix(&game_masked, game_masked.len())?;
-    let mut base_key = [None; 16];
-    for i in 0..4 {
-        base_key[i] = Some(game_prefix[i]);
-    }
-
-    let mut scene_prefix_votes = Vec::new();
+    let first_scene = scene_pack
+        .blobs
+        .first()
+        .ok_or("Scene.pck contains no non-empty scene blob")?;
+    let prefix = match game_masked {
+        Some(game) => recover_size_prefix(game, game.len())?,
+        None => recover_size_prefix(&first_scene.masked, first_scene.masked.len())?,
+    };
     for blob in &scene_pack.blobs {
-        if blob.masked.len() < 12 {
-            continue;
-        }
-        scene_prefix_votes.push((
-            blob.scene_no,
-            recover_size_prefix(&blob.masked, blob.masked.len())?,
-        ));
-    }
-    if scene_prefix_votes.is_empty() {
-        return Err(
-            "Scene.pck has no encrypted scene blob large enough for LZSS header recovery"
-                .to_string(),
-        );
-    }
-    for (scene_no, prefix) in &scene_prefix_votes {
-        if prefix != &game_prefix {
+        if recover_size_prefix(&blob.masked, blob.masked.len())? != prefix {
             return Err(format!(
-                "resource key mismatch before cracking: Gameexe gives {:02X?}, scene {} gives {:02X?}",
-                game_prefix, scene_no, prefix
+                "resource key mismatch before cracking: inconsistent LZSS length in scene {}",
+                blob.scene_no
             ));
         }
     }
+    let mut base_key = [None; 16];
+    for (slot, byte) in base_key.iter_mut().zip(prefix) {
+        *slot = Some(byte);
+    }
 
-    let org_bootstrap = bootstrap_org_size_keys(&scene_pack, &game_masked, base_key, verbose)?;
+    let org_bootstrap = bootstrap_org_size_keys(&scene_pack, game_masked, base_key, verbose)?;
     let mut bootstrap_keys = Vec::new();
     for key in org_bootstrap {
         bootstrap_keys.extend(bootstrap_scene_header_keys(&scene_pack, key)?);
@@ -323,7 +322,7 @@ pub fn recover_key_from_resources(game: &[u8], scene: &[u8]) -> Result<[u8; 16],
             let mut found = solve_scene_prefix(
                 &blob.masked,
                 initial_key,
-                &game_masked,
+                game_masked,
                 &cross_scene,
                 verbose,
             )?;
@@ -342,20 +341,14 @@ pub fn recover_key_from_resources(game: &[u8], scene: &[u8]) -> Result<[u8; 16],
         );
     }
 
-    let verify_scene_count = scene_pack.blobs.len().min(16);
-    full_candidates.retain(|candidate| {
-        scene_pack
-            .blobs
-            .iter()
-            .take(verify_scene_count)
-            .all(|blob| validate_scene_prefix(candidate, &blob.masked))
-    });
-    full_candidates.retain(|candidate| validate_gameexe_key(candidate, game));
+    if game_masked.is_some() {
+        full_candidates.retain(|candidate| validate_gameexe_key(candidate, game));
+    }
     full_candidates.retain(|candidate| validate_scene_pack_key(candidate, &scene_pack, verbose));
     dedup_full_keys(&mut full_candidates);
 
     match full_candidates.as_slice() {
-        [] => Err("all resource-crack candidates failed hard Gameexe/Scene validation".to_string()),
+        [] => Err("all resource-crack candidates failed hard validation".to_string()),
         [key] => Ok(*key),
         many => Err(format!(
             "resource crack was not unique: {} hard-valid candidates remain",
@@ -580,7 +573,7 @@ fn game_org_tuple_plausible(masked: &[u8], key4: &[u8; 4]) -> bool {
 
 fn bootstrap_org_size_keys(
     pack: &ParsedScenePack,
-    game_masked: &[u8],
+    game_masked: Option<&[u8]>,
     base: [Option<u8>; 16],
     verbose: u8,
 ) -> Result<Vec<[Option<u8>; 16]>, String> {
@@ -615,22 +608,21 @@ fn bootstrap_org_size_keys(
         }
     }
 
-    // Every scene and Gameexe.dat uses the same K4..K7. A tuple is possible
-    // only if it decodes each resource's org_size into the exact size range
-    // that its compressed length can represent. Gameexe is UTF-16LE, so its
-    // decompressed byte length must additionally be even.
+    // Every encrypted resource uses the same K4..K7. A tuple must decode each
+    // resource's org_size into the range allowed by its compressed length.
+    // An encrypted Gameexe also has an even byte length because it is UTF-16LE.
     tuples.retain(|tuple| {
         pack.blobs
             .iter()
             .all(|blob| scene_org_tuple_plausible(&blob.masked, tuple))
-            && game_org_tuple_plausible(game_masked, tuple)
+            && game_masked.is_none_or(|game| game_org_tuple_plausible(game, tuple))
     });
     tuples.sort_unstable();
     tuples.dedup();
 
     if tuples.is_empty() {
         return Err(
-            "Gameexe.dat/Scene.pck org-size constraints reject every K4..K7 tuple".to_string(),
+            "encrypted resource size constraints reject every K4..K7 tuple".to_string(),
         );
     }
 
@@ -786,7 +778,7 @@ fn print_known_key(keys: &[[Option<u8>; 16]]) {
 fn solve_scene_prefix(
     masked: &[u8],
     initial_key: [Option<u8>; 16],
-    game_masked: &[u8],
+    game_masked: Option<&[u8]>,
     cross_scene: &[&[u8]],
     verbose: u8,
 ) -> Result<Vec<[u8; 16]>, String> {
@@ -857,7 +849,7 @@ fn worker_count() -> usize {
 fn expand_states_parallel(
     masked: &[u8],
     states: &[CrackState],
-    game_masked: &[u8],
+    game_masked: Option<&[u8]>,
 ) -> Result<Vec<CrackState>, String> {
     if states.is_empty() {
         return Ok(Vec::new());
@@ -958,7 +950,10 @@ fn missing_key_count(key: &[Option<u8>; 16]) -> usize {
     key.iter().filter(|v| v.is_none()).count()
 }
 
-fn partial_game_header_plausible(key: &[Option<u8>; 16], game_masked: &[u8]) -> bool {
+fn partial_game_header_plausible(key: &[Option<u8>; 16], game_masked: Option<&[u8]>) -> bool {
+    let Some(game_masked) = game_masked else {
+        return true;
+    };
     if game_masked.len() < 8 {
         return false;
     }
@@ -983,7 +978,7 @@ fn partial_scene_header_plausible(key: &[Option<u8>; 16], scene_masked: &[u8]) -
 
 fn complete_near_keys(
     seed_masked: &[u8],
-    game_masked: &[u8],
+    game_masked: Option<&[u8]>,
     cross_scene: &[&[u8]],
     states: &[CrackState],
     verbose: u8,
@@ -1103,7 +1098,7 @@ fn brute_job(
     job: BruteJob,
     states: &[CrackState],
     seed_masked: &[u8],
-    game_masked: &[u8],
+    game_masked: Option<&[u8]>,
     cross_scene: &[&[u8]],
     out: &mut Vec<[u8; 16]>,
 ) {
@@ -1141,11 +1136,13 @@ fn brute_job(
 fn try_completed_key(
     key: &[u8; 16],
     seed_masked: &[u8],
-    game_masked: &[u8],
+    game_masked: Option<&[u8]>,
     cross_scene: &[&[u8]],
     out: &mut Vec<[u8; 16]>,
 ) {
-    if !validate_scene_prefix(key, seed_masked) || !validate_gameexe_lz_header(key, game_masked) {
+    if !validate_scene_prefix(key, seed_masked)
+        || game_masked.is_some_and(|game| !validate_gameexe_lz_header(key, game))
+    {
         return;
     }
     if !cross_scene
@@ -1505,14 +1502,8 @@ fn check_partial_scene_header(st: &CrackState) -> bool {
         return false;
     }
 
-    if let (Some(cnt), Some(ofs)) = (d(4), d(5))
-        && (cnt > 16_000_000 || ofs != 132u32.saturating_add(cnt.saturating_mul(8)))
-    {
-        return false;
-    }
-    if let (Some(scn_ofs), Some(str_list_ofs)) = (d(1), d(5))
-        && (scn_ofs < str_list_ofs || ((scn_ofs - str_list_ofs) & 1) != 0)
-    {
+    // Repacked scenes may place their strings after the bytecode and tables.
+    if d(4).is_some_and(|count| count > 16_000_000) {
         return false;
     }
     if let (Some(scn_ofs), Some(scn_size), Some(label_ofs)) = (d(1), d(2), d(7))
@@ -1583,9 +1574,9 @@ fn full_key(key: &[Option<u8>; 16]) -> Option<[u8; 16]> {
     Some(out)
 }
 
-fn validate_scene_prefix(key: &[u8; 16], masked: &[u8]) -> bool {
+fn decode_scene_prefix(key: &[u8; 16], masked: &[u8]) -> Option<(Vec<u8>, usize)> {
     if masked.len() < 12 {
-        return false;
+        return None;
     }
     // 132 output bytes can never require more than 8 + 17 flag bytes +
     // 2*132 token bytes.  512 encrypted bytes is therefore ample, and keeps
@@ -1599,13 +1590,15 @@ fn validate_scene_prefix(key: &[u8; 16], masked: &[u8]) -> bool {
     let org_len = read_u32(&plain, 4).unwrap_or(0) as usize;
     let max_org = max_lz_output_bound(masked.len()).min(MAX_REASONABLE_DECOMPRESSED);
     if comp_len != masked.len() || org_len < SCENE_HEADER_SIZE || org_len > max_org {
-        return false;
+        return None;
     }
-    let decoded = match decompress_lz_prefix_partial(&plain, masked.len(), SCENE_HEADER_SIZE) {
-        Some(v) => v,
-        None => return false,
-    };
-    validate_scene_header(&decoded, Some(org_len))
+    let decoded = decompress_lz_prefix_partial(&plain, masked.len(), SCENE_HEADER_SIZE)?;
+    Some((decoded, org_len))
+}
+
+fn validate_scene_prefix(key: &[u8; 16], masked: &[u8]) -> bool {
+    decode_scene_prefix(key, masked)
+        .is_some_and(|(header, size)| scene_object_layout_ok(&header, size))
 }
 
 fn validate_scene_pack_key(key: &[u8; 16], pack: &ParsedScenePack, verbose: u8) -> bool {
@@ -1628,7 +1621,7 @@ fn validate_scene_pack_key(key: &[u8; 16], pack: &ParsedScenePack, verbose: u8) 
             Some(v) => v,
             None => return false,
         };
-        if decoded.len() != org_len || !validate_scene_header(&decoded, Some(org_len)) {
+        if decoded.len() != org_len || !scene_object_layout_ok(&decoded, org_len) {
             return false;
         }
         checked += 1;
@@ -1871,17 +1864,9 @@ fn xor_cycle(data: &[u8], key: &[u8]) -> Vec<u8> {
 
 /// Whether a 132-byte scene header describes an object of `org_size` bytes.
 ///
-/// This keeps every relation the runtime needs — `validate_scene_runtime_bounds`
-/// plus the header's own size, table and offset relations — but drops the two
-/// relations that only describe where the *original compiler* placed the
-/// string table:
-///
-/// * `str_list_ofs == 132 + str_index_cnt * 8`
-/// * `scn_ofs >= str_list_ofs`
-///
-/// A tool that appends a new string table to a compiled scene and retargets
-/// `str_list_ofs` breaks both while the runtime still loads the scene, because
-/// the runtime reads `str_list_ofs` from the header instead of deriving it.
+/// Text patches can relocate the string index and string table after the
+/// compiled bytecode. The runtime reads their offsets from the header, so
+/// verify their bounds without assuming the original compiler's placement.
 fn scene_object_layout_ok(header: &[u8], org_size: usize) -> bool {
     if header.len() < SCENE_HEADER_SIZE {
         return false;
@@ -1896,7 +1881,7 @@ fn scene_object_layout_ok(header: &[u8], org_size: usize) -> bool {
     if !validate_scene_runtime_bounds(&d, org_size) {
         return false;
     }
-    if d[0] != SCENE_HEADER_SIZE as u32 || d[3] != SCENE_HEADER_SIZE as u32 {
+    if d[0] != SCENE_HEADER_SIZE as u32 {
         return false;
     }
     if d[4] != d[6]
@@ -2033,6 +2018,7 @@ fn decompress_siglus_lz(buffer: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod configured_key_tests {
     use super::*;
+    use siglus_compiler_common::lzss_pack;
 
     const TEST_KEY: [u8; 16] = [
         0x36, 0x0F, 0xC9, 0x37, 0x2E, 0xBA, 0x09, 0xDC, 0xE4, 0x0D, 0xF2, 0x00, 0x23, 0xA3, 0x6E,
@@ -2108,7 +2094,7 @@ mod configured_key_tests {
             .iter()
             .map(|object| {
                 let chunk = if compressed {
-                    xor_cycle(&literal_lzss(object), &SCENE_KEY)
+                    xor_cycle(&lzss_pack(object), &SCENE_KEY)
                 } else {
                     object.clone()
                 };
@@ -2179,6 +2165,31 @@ mod configured_key_tests {
             check_key(&game, &scene, &WRONG_KEY),
             Ok(KeyStatus::Mismatch)
         );
+    }
+
+    #[test]
+    fn a_matching_gameexe_does_not_validate_a_different_scene_key() {
+        let (game, _) = fixtures();
+        let scene = scene_pack(&[scene_object(false)], true, &WRONG_KEY);
+        assert_eq!(check_key(&game, &scene, &TEST_KEY), Ok(KeyStatus::Mismatch));
+    }
+
+    #[test]
+    fn recovers_a_key_from_both_encrypted_resources() {
+        let game = gameexe("#SCREEN_SIZE = 1280, 720\n", &TEST_KEY, 1);
+        let scene = scene_pack(&[scene_object(false)], true, &TEST_KEY);
+        assert_eq!(recover_key_from_resources(&game, &scene), Ok(TEST_KEY));
+    }
+
+    #[test]
+    fn recovers_a_scene_key_when_gameexe_uses_only_the_fixed_table() {
+        let game = gameexe("#SCREEN_SIZE = 1280, 720\n", &[0; 16], 0);
+        let mut repacked = scene_object(true);
+        let string_index_offset = (repacked.len() - APPENDED_STRING_TABLE) as u32;
+        write_u32(&mut repacked, 3 * 4, string_index_offset);
+        write_u32(&mut repacked, 5 * 4, string_index_offset + 8);
+        let scene = scene_pack(&[scene_object(false), repacked], true, &TEST_KEY);
+        assert_eq!(recover_key_from_resources(&game, &scene), Ok(TEST_KEY));
     }
 
     #[test]
