@@ -478,53 +478,26 @@ fn recover_size_prefix(masked: &[u8], compressed_size: usize) -> Result<[u8; 4],
 }
 
 fn max_lz_output_bound(comp_len: usize) -> usize {
-    // Siglus LZSS stores an 8-byte [arc_size, org_size] header, then one flag
-    // byte per up-to-eight tokens. A literal costs one source byte and emits
-    // one byte; a back-reference costs two source bytes and emits at most 17.
-    // The first token of a compressor-produced stream must be a literal
-    // because there is no history yet.
-    if comp_len < 10 {
+    const FULL_GROUP_BYTES: usize = 1 + 8 * 2;
+    const FULL_GROUP_OUTPUT: usize = 8 * 17;
+
+    // The 8-byte LZSS header is followed by a flag byte and the first literal.
+    // With no history, that token can only produce one byte.
+    let Some(payload) = comp_len.checked_sub(8 + 1 + 1) else {
         return 0;
-    }
+    };
 
-    let mut rem = comp_len - 8;
-    let mut out = 0usize;
-
-    rem -= 1; // first flag
-    if rem == 0 {
-        return 0;
-    }
-    rem -= 1; // mandatory first literal
-    out = 1;
-
-    let mut slots = 7usize;
-    while slots > 0 && rem > 0 {
-        if rem >= 2 {
-            rem -= 2;
-            out = out.saturating_add(17);
-        } else {
-            rem -= 1;
-            out = out.saturating_add(1);
-        }
-        slots -= 1;
-    }
-
-    while rem >= 2 {
-        rem -= 1; // flag
-        let mut slots = 8usize;
-        while slots > 0 && rem > 0 {
-            if rem >= 2 {
-                rem -= 2;
-                out = out.saturating_add(17);
-            } else {
-                rem -= 1;
-                out = out.saturating_add(1);
-            }
-            slots -= 1;
-        }
-    }
-
-    out
+    // Seven tokens fit under the first flag. Later groups fit eight each.
+    let first_group = payload.min(7 * 2);
+    let remaining = payload - first_group;
+    let full_groups = remaining / FULL_GROUP_BYTES;
+    let tail = (remaining % FULL_GROUP_BYTES).saturating_sub(1);
+    // Each two-byte back-reference can produce 17 bytes. An odd byte can
+    // produce one literal. A trailing flag alone produces nothing.
+    let token_output = |bytes| (bytes / 2) * 17 + bytes % 2;
+    (1 + token_output(first_group))
+        .saturating_add(full_groups.saturating_mul(FULL_GROUP_OUTPUT))
+        .saturating_add(token_output(tail))
 }
 
 fn decoded_org_size_from_key4(masked: &[u8], key4: &[u8; 4]) -> Option<usize> {
@@ -2013,6 +1986,60 @@ fn decompress_siglus_lz(buffer: &[u8]) -> Option<Vec<u8>> {
     }
 
     Some(out)
+}
+
+#[cfg(test)]
+mod lz_output_bound_tests {
+    use super::max_lz_output_bound;
+
+    fn simulate_token_groups(comp_len: usize) -> usize {
+        let Some(mut remaining) = comp_len.checked_sub(10) else {
+            return 0;
+        };
+        let mut output = 1usize;
+        let mut slots = 7;
+        while remaining > 0 {
+            if slots == 0 {
+                if remaining < 2 {
+                    break;
+                }
+                remaining -= 1;
+                slots = 8;
+            }
+            if remaining >= 2 {
+                remaining -= 2;
+                output = output.saturating_add(17);
+            } else {
+                remaining -= 1;
+                output = output.saturating_add(1);
+            }
+            slots -= 1;
+        }
+        output
+    }
+
+    #[test]
+    fn arithmetic_bound_matches_token_simulation() {
+        for len in (0..=4_096).chain([65_535, 65_536, 65_537, 1_000_000, 10_000_000]) {
+            assert_eq!(
+                max_lz_output_bound(len),
+                simulate_token_groups(len),
+                "compressed length {len}",
+            );
+        }
+    }
+
+    #[test]
+    fn arithmetic_bound_saturates_for_maximum_lengths() {
+        let near_saturation = (usize::MAX / 136) * 17;
+        for len in (near_saturation - 68)..=(near_saturation + 68) {
+            assert_eq!(
+                max_lz_output_bound(len + 17),
+                max_lz_output_bound(len).saturating_add(136),
+            );
+        }
+        assert_eq!(max_lz_output_bound(usize::MAX), usize::MAX);
+    }
 }
 
 #[cfg(test)]
