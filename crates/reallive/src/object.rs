@@ -880,6 +880,49 @@ impl Object {
         Rect::new(x.round() as i32, y.round() as i32, w, h)
     }
 
+    pub(crate) fn child_button_bounds(
+        &self,
+        ctx: &mut RenderContext,
+        parent: &ObjectParams,
+    ) -> Rect {
+        let (ax, ay) = parent.adjust_sum();
+        let (px, py) = (parent.x + ax, parent.y + ay);
+        let clip = self
+            .render_clip(ctx.screen, Some(parent), (px, py))
+            .intersect(&ctx.screen);
+        let (region, offset) = match self.data.as_ref() {
+            Some(ObjectData::File { image, .. } | ObjectData::Gan { image, .. }) => {
+                let (pattern, offset, _) = self.current_frame(ctx.now);
+                if pattern < 0 {
+                    return Rect::new(0, 0, 0, 0);
+                }
+                // Use the normal pattern so hover and press art cannot move the hit area.
+                (image.region(pattern), offset)
+            }
+            Some(ObjectData::Text) => {
+                let surface = self.text_surface(ctx.fonts, ctx.colours);
+                (Region::full(surface.width, surface.height), (0, 0))
+            }
+            _ => {
+                return self
+                    .bounds(ctx.now, ctx.fonts, ctx.colours, (px, py))
+                    .intersect(&clip);
+            }
+        };
+        let p = &self.params;
+        let (ax, ay) = p.adjust_sum();
+        let position = (px + p.x + ax + offset.0, py + p.y + ay + offset.1);
+        self.region_geometry(
+            region,
+            position,
+            (region.origin_x, region.origin_y),
+            parent.scale(),
+        )
+        .map_or(Rect::new(0, 0, 0, 0), |(source, transform)| {
+            transform.bounds(source).intersect(&clip)
+        })
+    }
+
     fn text_surface(&self, fonts: &mut FontSet, colours: &[[u8; 3]]) -> Rc<Surface> {
         let key = self.params.text.clone();
         if let Some((cached_key, surface)) = self.text_cache.borrow().as_ref() {
@@ -919,12 +962,7 @@ impl Object {
             None => (0, 0, 255, (1.0, 1.0)),
         };
         let mut alpha = p.computed_alpha() * parent_alpha / 255;
-        let mut clip = p.clip.unwrap_or(ctx.screen);
-        if let Some(parent) = parent {
-            if let Some(own) = parent.own_clip {
-                clip = clip.intersect(&Rect::new(px + own.x, py + own.y, own.w, own.h));
-            }
-        }
+        let clip = self.render_clip(ctx.screen, parent, (px, py));
         match data {
             ObjectData::Rect(area) => {
                 // A filter: shade what lies beneath.
@@ -1015,22 +1053,29 @@ impl Object {
         }
     }
 
-    /// Draws one pattern with the object's transform and colour effects.
-    #[allow(clippy::too_many_arguments)]
-    fn blit_region(
+    fn render_clip(
         &self,
-        dst: &mut Surface,
-        image: &Image,
+        screen: Rect,
+        parent: Option<&ObjectParams>,
+        (px, py): (i32, i32),
+    ) -> Rect {
+        let clip = self.params.clip.unwrap_or(screen);
+        match parent.and_then(|parent| parent.own_clip) {
+            Some(own) => clip.intersect(&Rect::new(px + own.x, py + own.y, own.w, own.h)),
+            None => clip,
+        }
+    }
+
+    fn region_geometry(
+        &self,
         mut region: Region,
         position: (i32, i32),
         pattern_origin: (i32, i32),
-        alpha: i32,
-        clip: Rect,
         parent_scale: (f64, f64),
-    ) {
+    ) -> Option<(Rect, Transform)> {
         let p = &self.params;
-        if alpha <= 0 || region.width() <= 0 || region.height() <= 0 {
-            return;
+        if region.width() <= 0 || region.height() <= 0 {
+            return None;
         }
         if let Some(own) = p.own_clip {
             // Own clipping is expressed relative to the pattern.
@@ -1055,13 +1100,38 @@ impl Object {
             f64::from(position.1 + pivot.1 - anchor.1),
         );
         let transform = Transform::new(origin, dest, f64::from(p.rotation) / 10.0, scale);
+        let source = Rect::from_corners(region.x1, region.y1, region.x2, region.y2);
+        Some((source, transform))
+    }
+
+    /// Draws one pattern with the object's transform and colour effects.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_region(
+        &self,
+        dst: &mut Surface,
+        image: &Image,
+        region: Region,
+        position: (i32, i32),
+        pattern_origin: (i32, i32),
+        alpha: i32,
+        clip: Rect,
+        parent_scale: (f64, f64),
+    ) {
+        if alpha <= 0 {
+            return;
+        }
+        let Some((src_rect, transform)) =
+            self.region_geometry(region, position, pattern_origin, parent_scale)
+        else {
+            return;
+        };
+        let p = &self.params;
         let bitmap = &image.surface;
         let blend = match p.composite {
             1 => Blend::MaskAdd,
             2 => Blend::MaskSub,
             _ => Blend::Mask,
         };
-        let src_rect = Rect::from_corners(region.x1, region.y1, region.x2, region.y2);
         if p.has_effects() {
             let params = p.clone();
             let shade = move |px: [u8; 4]| params.shade(px);
