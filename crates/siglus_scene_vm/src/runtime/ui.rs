@@ -966,7 +966,22 @@ impl UiRuntime {
         // NAME_EXTEND_TYPE=1 it is rebuilt from the current name's message
         // rectangle and the *main* message margin.
         let window = self.window_rect(w, h);
-        let (left, top, right, bottom) = self.mwnd.window.name_window_rect;
+        let (left, top, right, bottom) = if self.mwnd.window.name_extend_type == 0
+            && let Some((bg_w, bg_h)) = self.mwnd.name.waku.bg_size
+            && bg_w > 0
+            && bg_h > 0
+        {
+            let width = bg_w as i64;
+            let height = bg_h as i64;
+            let left = match self.mwnd.window.name_window_align {
+                1 => -(width / 2),
+                2 => -width,
+                _ => 0,
+            };
+            (left, 0, left.saturating_add(width), height)
+        } else {
+            self.mwnd.window.name_window_rect
+        };
         let width = right.saturating_sub(left).max(1) as u32;
         let height = bottom.saturating_sub(top).max(1) as u32;
         let base_x = window.x + self.mwnd.window.name_window_pos.0 as i32;
@@ -3388,6 +3403,14 @@ impl UiRuntime {
             let (r, g, b, _a) = self.mwnd.name.waku.filter_color;
             self.mwnd.name.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
         }
+        self.mwnd.name.waku.bg_size = self
+            .mwnd
+            .name
+            .waku
+            .bg_image
+            .as_ref()
+            .and_then(|id| images.get(id))
+            .map(|img| (img.width, img.height));
         self.mwnd.name.waku.bg_center = self
             .mwnd
             .name
@@ -4952,6 +4975,67 @@ mod projection_dirty_tests {
                 height: 88,
             }
         ));
+    }
+
+    #[test]
+    fn centered_name_waku_aligns_using_loaded_waku_texture_width() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        ui.apply_mwnd_projection(&MwndProjectionState {
+            window_pos: Some((7, 727)),
+            window_size: Some((1906, 353)),
+            name_waku_no: Some(1),
+            name_extend_type: 0,
+            name_window_align: 1,
+            name_window_pos: (618, 39),
+            name_window_size: (556, 54),
+            name_window_rect: (-278, 0, 278, 54),
+            name_message_pos: (0, 9),
+            name_filter_margin: Some((0, 0, 0, 0)),
+            ..Default::default()
+        });
+        let short_img = images.insert_image(crate::assets::RgbaImage {
+            width: 276,
+            height: 54,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![0; 276 * 54 * 4],
+        });
+        ui.mwnd.name.waku.bg_image = Some(short_img.clone());
+        ui.mwnd.name.waku.filter_image = Some(short_img);
+        ui.refresh_waku_images(&mut images, Path::new("."));
+        ui.sync_layout(&mut layers, 1920, 1080);
+
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        let bg = layer.sprite(ui.mwnd.name.waku.bg_sprite.unwrap()).unwrap();
+        let filter = layer
+            .sprite(ui.mwnd.name.waku.filter_sprite.unwrap())
+            .unwrap();
+        // base_x = 7 + 618 = 625; 276px waku centered on 625 => left = 625 - 138 = 487.
+        assert_eq!((bg.x, bg.y), (487, 766));
+        assert_eq!((filter.x, filter.y), (487, 766));
+
+        let long_img = images.insert_image(crate::assets::RgbaImage {
+            width: 580,
+            height: 54,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![0; 580 * 54 * 4],
+        });
+        ui.mwnd.name.waku.bg_image = Some(long_img.clone());
+        ui.mwnd.name.waku.filter_image = Some(long_img);
+        ui.refresh_waku_images(&mut images, Path::new("."));
+        ui.sync_layout(&mut layers, 1920, 1080);
+
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        let bg = layer.sprite(ui.mwnd.name.waku.bg_sprite.unwrap()).unwrap();
+        let filter = layer
+            .sprite(ui.mwnd.name.waku.filter_sprite.unwrap())
+            .unwrap();
+        // 580px waku centered on 625 => left = 625 - 290 = 335.
+        assert_eq!((bg.x, bg.y), (335, 766));
+        assert_eq!((filter.x, filter.y), (335, 766));
     }
 
     #[test]

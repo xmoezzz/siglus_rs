@@ -7488,6 +7488,7 @@ impl CommandContext {
                     if close_after {
                         let old_open = m.open;
                         m.open = false;
+                        m.window_appear = false;
                         sg_mwnd_state_trace_runtime(
                             &trace_scene,
                             &trace_scene_no,
@@ -7576,6 +7577,7 @@ impl CommandContext {
                     if close_after {
                         let old_open = m.open;
                         m.open = false;
+                        m.window_appear = false;
                         sg_mwnd_state_trace_runtime(
                             &trace_scene,
                             &trace_scene_no,

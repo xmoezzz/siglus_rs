@@ -16,6 +16,9 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 
@@ -52,6 +55,22 @@ public final class LauncherActivity extends AppCompatActivity implements GameAda
         super.onCreate(savedInstanceState);
 
         setContentView(R.layout.activity_launcher);
+
+        View root = findViewById(R.id.launcher_root);
+        final int baseLeft = root.getPaddingLeft();
+        final int baseTop = root.getPaddingTop();
+        final int baseRight = root.getPaddingRight();
+        final int baseBottom = root.getPaddingBottom();
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, windowInsets) -> {
+            Insets insets = windowInsets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            v.setPadding(
+                    baseLeft + insets.left,
+                    baseTop + insets.top,
+                    baseRight + insets.right,
+                    baseBottom + insets.bottom);
+            return WindowInsetsCompat.CONSUMED;
+        });
 
         library = new GameLibrary(this);
 
@@ -270,7 +289,6 @@ public final class LauncherActivity extends AppCompatActivity implements GameAda
 
         new AlertDialog.Builder(this)
                 .setTitle(e.title)
-                .setMessage(e.engineName + "\n" + e.rootPath)
                 .setItems(actions.toArray(new String[0]), (d, which) -> {
                     String action = actions.get(which);
                     if (action.equals("Play")) {
@@ -310,7 +328,7 @@ public final class LauncherActivity extends AppCompatActivity implements GameAda
     private void confirmRemove(GameEntry e) {
         new AlertDialog.Builder(this)
                 .setTitle("Remove " + e.title + "?")
-                .setMessage("The game files are not deleted.")
+                .setMessage(e.rootPath + "\n\nThe game files are not deleted.")
                 .setPositiveButton("Remove", (d, w) -> {
                     library.remove(e.id);
                     refresh();

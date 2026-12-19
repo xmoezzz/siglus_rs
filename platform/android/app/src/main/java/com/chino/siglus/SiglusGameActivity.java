@@ -123,6 +123,10 @@ public final class SiglusGameActivity extends AppCompatActivity
             public void handleOnBackPressed() {
                 long now = SystemClock.uptimeMillis();
                 if (lastBackMs != 0L && now - lastBackMs <= BACK_EXIT_WINDOW_MS) {
+                    stopFrameLoop();
+                    if (handle != 0) {
+                        NativeSiglus.saveBeforeExit(handle);
+                    }
                     setEnabled(false);
                     getOnBackPressedDispatcher().onBackPressed();
                     return;
