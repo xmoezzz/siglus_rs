@@ -9495,6 +9495,15 @@ impl<'a> SceneVm<'a> {
         w: &mut crate::original_save::OriginalStreamWriter,
         obj: &runtime::globals::ObjectState,
     ) {
+        self.write_cpp_object_in_stage(w, obj, 1);
+    }
+
+    fn write_cpp_object_in_stage(
+        &self,
+        w: &mut crate::original_save::OriginalStreamWriter,
+        obj: &runtime::globals::ObjectState,
+        stage_idx: i64,
+    ) {
         let b = &obj.base;
         let ev = &obj.runtime.prop_events;
         w.push_i32(Self::save_i32(obj.object_type));
@@ -9580,7 +9589,22 @@ impl<'a> SceneVm<'a> {
             w.push_i32(Self::save_i32(obj.button.action_no));
             w.push_i32(Self::save_i32(obj.button.se_no));
             w.push_i32(Self::save_i32(obj.button.button_no));
-            w.push_empty_element();
+            if !obj.button.group_element.is_empty() {
+                w.push_element(&obj.button.group_element);
+            } else if let Some(group_idx) = obj.button.group_idx() {
+                let stage_form = crate::runtime::forms::stage::normal_stage_form_id(&self.ctx);
+                let group_elm = [
+                    stage_form as i32,
+                    crate::runtime::forms::codes::ELM_ARRAY,
+                    Self::save_i32(stage_idx),
+                    crate::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP,
+                    crate::runtime::forms::codes::ELM_ARRAY,
+                    Self::save_i32(group_idx as i64),
+                ];
+                w.push_element(&group_elm);
+            } else {
+                w.push_empty_element();
+            }
             w.push_i32(if obj.button.push_keep { 1 } else { 0 });
             w.push_i32(Self::save_i32(obj.button.state));
             w.push_i32(Self::save_i32(obj.button.mode));
@@ -9688,7 +9712,7 @@ impl<'a> SceneVm<'a> {
         });
         w.push_str(obj.gan_file.as_deref().unwrap_or(""));
         w.push_extend_items(&obj.runtime.child_objects, |w, child| {
-            self.write_cpp_object(w, child)
+            self.write_cpp_object_in_stage(w, child, stage_idx)
         });
     }
 
@@ -9783,7 +9807,7 @@ impl<'a> SceneVm<'a> {
             obj.button.action_no = rd.i32()? as i64;
             obj.button.se_no = rd.i32()? as i64;
             obj.button.button_no = rd.i32()? as i64;
-            rd.skip_element()?;
+            obj.button.set_group_element(rd.element()?);
             obj.button.push_keep = rd.i32()? != 0;
             obj.button.state = rd.i32()? as i64;
             obj.button.mode = rd.i32()? as i64;
@@ -10507,8 +10531,8 @@ impl<'a> SceneVm<'a> {
         w.push_i32(Self::save_i32(m.time));
         w.push_bool(m.msg_block_started);
         w.push_bool(m.auto_proc_ready);
-        w.push_bool(m.window_appear || m.open);
-        w.push_bool(m.name_appear || !m.name_text.is_empty());
+        w.push_bool(m.open);
+        w.push_bool(m.name_appear);
         w.push_bool(m.clear_ready);
         w.push_i32(Self::save_i32(m.auto_mode_end_moji_cnt));
         w.push_i32(Self::save_i32(m.target_msg_no));
@@ -11125,11 +11149,7 @@ impl<'a> SceneVm<'a> {
     }
 
     fn write_cpp_stage(&self, w: &mut crate::original_save::OriginalStreamWriter, stage_idx: i64) {
-        let form_id = if self.ctx.ids.form_global_stage != 0 {
-            self.ctx.ids.form_global_stage
-        } else {
-            runtime::forms::codes::FORM_GLOBAL_STAGE
-        };
+        let form_id = crate::runtime::forms::stage::normal_stage_form_id(&self.ctx);
         let st = self.ctx.globals.stage_forms.get(&form_id);
         let empty_groups: Vec<runtime::globals::GroupState> = Vec::new();
         let empty_objects: Vec<runtime::globals::ObjectState> = Vec::new();
@@ -11156,7 +11176,9 @@ impl<'a> SceneVm<'a> {
             .and_then(|s| s.quake_lists.get(&stage_idx))
             .unwrap_or(&empty_quakes);
         w.push_fixed_items(groups, |w, g| self.write_cpp_group(w, g));
-        w.push_fixed_items(objects, |w, obj| self.write_cpp_object(w, obj));
+        w.push_fixed_items(objects, |w, obj| {
+            self.write_cpp_object_in_stage(w, obj, stage_idx)
+        });
         w.push_fixed_items(mwnds, |w, m| self.write_cpp_mwnd(w, m));
         let btn_select = if stage_idx == 1 {
             Some(&self.ctx.globals.selbtn)
@@ -16527,5 +16549,78 @@ mod call_frame_save_metadata_tests {
         assert_eq!(restored.return_pc, 0x1234);
         assert_eq!(restored.return_scene_name.as_deref(), Some("caller_scene"));
         assert_eq!(restored.return_line_no, 2605);
+    }
+
+    #[test]
+    fn cpp_object_round_trip_preserves_button_group_no() {
+        let chunk = Box::leak(scene_chunk_with_code(&[]).into_boxed_slice());
+        let stream = SceneStream::new(chunk).expect("empty scene stream");
+        let vm = SceneVm::new(stream, CommandContext::new(PathBuf::from(".")));
+
+        let mut obj = runtime::globals::ObjectState::default();
+        obj.used = true;
+        obj.object_type = 2;
+        obj.file_name = Some("__sys_map_cbtn02".to_string());
+        obj.button.enabled = true;
+        obj.button.button_no = 2;
+        obj.button.group_no = 0;
+        obj.button.action_no = 1;
+
+        let mut writer = OriginalStreamWriter::new();
+        vm.write_cpp_object_in_stage(&mut writer, &obj, 1);
+        let bytes = writer.into_inner();
+        let mut reader = OriginalStreamReader::new(&bytes);
+        let restored = SceneVm::read_cpp_object(&mut reader).expect("restored object");
+        assert!(restored.button.enabled);
+        assert_eq!(restored.button.button_no, 2);
+        assert_eq!(restored.button.group_no, 0);
+        assert_eq!(restored.button.group_idx(), Some(0));
+
+        use runtime::forms::codes::{ELM_ARRAY, ELM_UP, FORM_GLOBAL_STAGE, STAGE_ELM_OBJBTNGROUP};
+        for group_element in [
+            vec![
+                FORM_GLOBAL_STAGE as i32,
+                ELM_ARRAY,
+                0,
+                STAGE_ELM_OBJBTNGROUP,
+                ELM_ARRAY,
+                3,
+            ],
+            vec![ELM_UP, ELM_UP, STAGE_ELM_OBJBTNGROUP, ELM_ARRAY, 3],
+        ] {
+            obj.button.set_group_element(group_element.clone());
+            let mut writer = OriginalStreamWriter::new();
+            vm.write_cpp_object_in_stage(&mut writer, &obj, 1);
+            let bytes = writer.into_inner();
+            let restored = SceneVm::read_cpp_object(&mut OriginalStreamReader::new(&bytes))
+                .expect("restored object");
+            assert_eq!(restored.button.group_idx(), Some(3));
+            assert_eq!(restored.button.group_element, group_element);
+        }
+    }
+
+    #[test]
+    fn closed_mwnd_does_not_reopen_after_save_load_round_trip() {
+        let chunk = Box::leak(scene_chunk_with_code(&[]).into_boxed_slice());
+        let stream = SceneStream::new(chunk).expect("empty scene stream");
+        let vm = SceneVm::new(stream, CommandContext::new(PathBuf::from(".")));
+
+        let mut mwnd = runtime::globals::MwndState::default();
+        // Simulate a window that was previously loaded as open (window_appear=true)
+        // and later closed (open=false).
+        mwnd.window_appear = true;
+        mwnd.open = false;
+        mwnd.name_text = "Hidden speaker".to_string();
+        mwnd.name_appear = false;
+
+        let mut writer = OriginalStreamWriter::new();
+        vm.write_cpp_mwnd(&mut writer, &mwnd);
+        let bytes = writer.into_inner();
+        let mut reader = OriginalStreamReader::new(&bytes);
+        let restored = SceneVm::read_cpp_mwnd(&mut reader).expect("restored mwnd");
+        assert!(!restored.open);
+        assert!(!restored.window_appear);
+        assert_eq!(restored.name_text, "Hidden speaker");
+        assert!(!restored.name_appear);
     }
 }

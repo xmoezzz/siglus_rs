@@ -3545,6 +3545,8 @@ pub struct ObjectButtonState {
     pub cut_no: i64,
     /// Optional override derived from SET_BUTTON_GROUP(element).
     pub group_idx_override: Option<usize>,
+    /// The original group reference, including its relative or absolute path.
+    pub group_element: Vec<i32>,
     pub action_no: i64,
     pub se_no: i64,
     pub sys_type: i64,
@@ -3575,6 +3577,7 @@ impl Default for ObjectButtonState {
             group_no: -1,
             cut_no: 0,
             group_idx_override: None,
+            group_element: Vec::new(),
             action_no: -1,
             se_no: -1,
             sys_type: 0,
@@ -3597,6 +3600,26 @@ impl Default for ObjectButtonState {
 impl ObjectButtonState {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn set_group_no(&mut self, group_no: i64) {
+        self.group_no = group_no;
+        self.group_idx_override = None;
+        self.group_element.clear();
+    }
+
+    pub fn set_group_element(&mut self, element: Vec<i32>) {
+        use crate::runtime::forms::codes::{ELM_ARRAY, STAGE_ELM_OBJBTNGROUP};
+
+        let group_no = match element.as_slice() {
+            [.., group, ELM_ARRAY, index] if group & 0xffff == STAGE_ELM_OBJBTNGROUP => {
+                i64::from(*index)
+            }
+            _ => -1,
+        };
+        self.group_no = group_no;
+        self.group_idx_override = None;
+        self.group_element = element;
     }
 
     pub fn group_idx(&self) -> Option<usize> {
@@ -7330,6 +7353,7 @@ impl StageFormState {
             for (idx, m) in list.iter_mut().enumerate() {
                 let old_open = m.open;
                 m.open = false;
+                m.window_appear = false;
                 if env_is_set!("SG_DEBUG") {
                     eprintln!(
                         "[SG_DEBUG][MWND_STATE_TRACE] scene=<runtime> scene_no=- line=- reason=STAGE_CLOSE_ALL_MWND stage={} mwnd={} old_open={} new_open={} buttons={} faces={} objects={} waku={} filter={} pos={:?} size={:?} open_anim=({}, {}) close_anim=({}, {}) selection={} msg_len={} name_len={}",

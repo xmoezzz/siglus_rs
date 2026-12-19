@@ -621,6 +621,14 @@ impl SiglusHost {
         self.renderer.borrow_mut()
     }
 
+    /// Persist the original END_SAVE snapshot and global save before host teardown
+    /// (for example when leaving the game via Android's double-back exit).
+    pub fn save_before_exit(&mut self) {
+        if let Err(error) = self.vm.save_before_exit() {
+            log::error!("host save_before_exit failed: {error:#}");
+        }
+    }
+
     /// Writes the global save if what it keeps has changed since `last`
     /// (see `global_save_fingerprint`); returns the current fingerprint.
     pub fn persist_global_if_changed(&mut self, last: Option<u64>) -> u64 {

@@ -79,6 +79,7 @@ void siglus_android_key_event(void *handle, int32_t key_code, const char *text_u
 /* 1 when a soft keyboard is wanted; fills out_xywh (4 x int32) with the caret rect in surface px. */
 int32_t siglus_android_ime_area(void *handle, int32_t *out_xywh);
 int32_t siglus_android_editbox_accepts_direct_text(void *handle);
+void siglus_android_save_before_exit(void *handle);
 void siglus_android_destroy(void *handle);
 #endif
 

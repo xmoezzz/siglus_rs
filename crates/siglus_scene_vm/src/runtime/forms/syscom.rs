@@ -1052,10 +1052,12 @@ fn write_slot_thumb_for_save_no(ctx: &mut CommandContext, save_no: usize) {
         );
     }
     remove_game_file(&path);
+    ctx.images.invalidate_file(&path);
     let result = match config.thumb_type {
         SaveThumbType::Bmp => write_rgba_bmp_top_down(&path, &img),
         SaveThumbType::Png => write_rgba_png_opaque(&path, &img),
     };
+    ctx.images.invalidate_file(&path);
     if let Err(err) = result {
         eprintln!(
             "[SG_SAVE] failed to write save thumb {}: {err:#}",

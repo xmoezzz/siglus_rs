@@ -7488,6 +7488,7 @@ impl CommandContext {
                     if close_after {
                         let old_open = m.open;
                         m.open = false;
+                        m.window_appear = false;
                         sg_mwnd_state_trace_runtime(
                             &trace_scene,
                             &trace_scene_no,
@@ -7576,6 +7577,7 @@ impl CommandContext {
                     if close_after {
                         let old_open = m.open;
                         m.open = false;
+                        m.window_appear = false;
                         sg_mwnd_state_trace_runtime(
                             &trace_scene,
                             &trace_scene_no,
@@ -7742,6 +7744,11 @@ impl CommandContext {
                         name_filter_config_color: m.name_filter_config_color,
                         name_filter_config_tr: m.name_filter_config_tr,
                         name_waku_no: m.name_waku_no,
+                        name_waku_extend_type: m
+                            .name_waku_no
+                            .and_then(|no| usize::try_from(no).ok())
+                            .and_then(|no| self.tables.waku_templates.get(no))
+                            .map_or(0, |waku| waku.extend_type),
                         face_file: (!m.face_file.is_empty()).then(|| m.face_file.clone()),
                         face_no: m.face_no,
                         rep_pos: m.rep_pos,
@@ -7790,6 +7797,7 @@ impl CommandContext {
                         slide_time: m.slide_time,
                         vertical_writing: m.vertical_writing,
                         name_text: m.name_text.clone(),
+                        name_appear: m.name_appear,
                         name_extend_type: m.name_extend_type,
                         name_window_align: m.name_window_align,
                         name_window_pos: m.name_window_pos,

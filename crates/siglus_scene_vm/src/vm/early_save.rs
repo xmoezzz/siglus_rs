@@ -164,6 +164,7 @@ impl<'a> SceneVm<'a> {
             obj.button.button_no = rd.i32()? as i64;
             let group = rd.element()?;
             obj.button.enabled = !group.is_empty();
+            obj.button.set_group_element(group);
             obj.button.push_keep = rd.i32()? != 0;
             obj.button.state = rd.i32()? as i64;
             obj.button.mode = rd.i32()? as i64;

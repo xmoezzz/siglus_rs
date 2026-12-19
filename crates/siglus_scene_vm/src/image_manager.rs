@@ -789,6 +789,28 @@ impl ImageManager {
         Ok(album)
     }
 
+    /// Drop cached path-to-image entries for a mutable file on disk (such as a
+    /// save-slot thumbnail) so the next `load_file` decodes the updated file.
+    pub fn invalidate_file(&mut self, path: &Path) {
+        let requested = if path.is_absolute() {
+            path.to_path_buf()
+        } else if crate::resource::resolve_game_file(path)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            path.to_path_buf()
+        } else {
+            self.project_dir.join(path)
+        };
+        let resolved = crate::resource::resolve_game_file(&requested)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| requested.clone());
+        self.key_to_id
+            .retain(|key, _| key.path != resolved && key.path != requested);
+    }
+
     /// Load an image from an explicit path (relative to project_dir if not absolute).
     pub fn load_file(&mut self, path: &Path, frame_index: usize) -> Result<ImageHandle> {
         let requested = if path.is_absolute() {
@@ -1325,5 +1347,42 @@ mod composed_g00_tests {
                 ra as u8,
             ]
         );
+    }
+
+    #[test]
+    fn invalidate_file_reloads_overwritten_image_while_old_handle_is_alive() {
+        let dir = std::env::temp_dir().join(format!(
+            "siglus-img-invalidate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("0000.png");
+
+        let write_solid_png = |p: &Path, r: u8, g: u8, b: u8| {
+            let mut img = image::RgbaImage::new(2, 2);
+            for px in img.pixels_mut() {
+                *px = image::Rgba([r, g, b, 255]);
+            }
+            img.save(p).unwrap();
+        };
+
+        write_solid_png(&path, 255, 0, 0);
+        let mut mgr = ImageManager::new(dir.clone());
+        let first = mgr.load_file(&path, 0).unwrap();
+        assert_eq!(mgr.get(&first).unwrap().rgba[0..4], [255, 0, 0, 255]);
+
+        // Overwrite the same path on disk while `first` is still strongly held.
+        write_solid_png(&path, 0, 0, 255);
+        mgr.invalidate_file(&path);
+        let second = mgr.load_file(&path, 0).unwrap();
+        assert_eq!(mgr.get(&second).unwrap().rgba[0..4], [0, 0, 255, 255]);
+        // Existing handle remains valid with its original pixels until dropped.
+        assert_eq!(mgr.get(&first).unwrap().rgba[0..4], [255, 0, 0, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -108,7 +108,7 @@ pub(crate) fn is_stage_form_id(ctx: &CommandContext, form_id: i32) -> bool {
         || form_id == crate::runtime::constants::global_form::STAGE_ALIAS_38 as i32
 }
 
-fn normal_stage_form_id(ctx: &CommandContext) -> u32 {
+pub(crate) fn normal_stage_form_id(ctx: &CommandContext) -> u32 {
     if ctx.ids.form_global_stage != 0 {
         ctx.ids.form_global_stage
     } else {
@@ -291,10 +291,15 @@ enum StageTarget {
 fn load_thumb_image_id(ctx: &mut CommandContext, idx: i64) -> Option<ImageHandle> {
     let dir = crate::original_save::save_dir(&ctx.project_dir);
     for path in super::syscom::thumb_candidate_paths(&dir, idx) {
-        if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten()
-            && let Ok(img_id) = ctx.images.load_file(&path, 0)
-        {
-            return Some(img_id);
+        if let Some(path) = crate::resource::resolve_game_file(&path).ok().flatten() {
+            // Save thumbnails are mutable on-disk files (overwritten, copied,
+            // swapped, or deleted while front-stage objects still hold the
+            // previous ImageHandle). Always invalidate the path cache entry so
+            // back-stage rebuilds pick up the updated thumbnail immediately.
+            ctx.images.invalidate_file(&path);
+            if let Ok(img_id) = ctx.images.load_file(&path, 0) {
+                return Some(img_id);
+            }
         }
     }
     None
@@ -417,6 +422,9 @@ mod alias_object_list_tests {
 }
 
 fn parse_target(ctx: &CommandContext, chain: &[i32]) -> Option<StageTarget> {
+    if let Some((_stage_form_id, translated)) = super::excall::translate_stage_element(ctx, chain) {
+        return parse_target(ctx, &translated);
+    }
     if chain.is_empty() || !is_stage_form_id(ctx, chain[0]) {
         return None;
     }
@@ -3160,6 +3168,29 @@ mod mwnd_color_tests {
     }
 
     #[test]
+    fn clearing_message_block_clears_name_glyphs_for_subsequent_narration() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.tables.mwnd_templates = vec![MwndTemplate {
+            name_waku_no: 0,
+            ..Default::default()
+        }];
+        let mut stage = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut stage, 1, 0);
+        {
+            let m = &mut stage.mwnd_lists.get_mut(&1).unwrap()[0];
+            m.name_text = "稲荷".to_string();
+            m.name_appear = true;
+            mwnd_rebuild_name_glyphs(&ctx, m, 0, "稲荷");
+            assert!(!m.name_glyphs.is_empty());
+
+            clear_mwnd_message_block_now(&mut ctx, 1, m);
+            assert!(m.name_text.is_empty());
+            assert!(m.name_glyphs.is_empty());
+            assert!(!m.name_appear);
+        }
+    }
+
+    #[test]
     fn name_waku_template_and_set_waku_populate_the_name_window_frame() {
         let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
         ctx.tables.mwnd_templates = vec![MwndTemplate {
@@ -3649,7 +3680,7 @@ fn create_mwnd_template_button_object(
     obj.base.layer = ctx.tables.mwnd_render.moji_layer_rep;
     obj.button.enabled = true;
     obj.button.button_no = btn_idx as i64;
-    obj.button.group_no = -1;
+    obj.button.set_group_no(-1);
     obj.button.cut_no = button.cut_no;
     obj.button.action_no = button.action_no;
     obj.button.se_no = button.se_no;
@@ -7539,17 +7570,31 @@ fn clone_object_from_element(
     st: &StageFormState,
     element: &[i32],
 ) -> Option<ObjectState> {
+    let translated_excall = super::excall::translate_stage_element(ctx, element);
+    let (src_form_id, normalized): (u32, &[i32]) =
+        if let Some((form_id, ref translated)) = translated_excall {
+            (form_id, translated.as_slice())
+        } else if !element.is_empty() && is_stage_form_id(ctx, element[0]) {
+            (stage_storage_form_id(ctx, element[0]), element)
+        } else {
+            return None;
+        };
+    let src_st = if src_form_id == current_stage_form_id(ctx) {
+        st
+    } else {
+        ctx.globals.stage_forms.get(&src_form_id)?
+    };
     let stage_object = if ctx.ids.stage_elm_object != 0 {
         ctx.ids.stage_elm_object
     } else {
         crate::runtime::forms::codes::STAGE_ELM_OBJECT
     };
-    match parse_target(ctx, element)? {
+    match parse_target(ctx, normalized)? {
         StageTarget::ChildItemRef {
             stage,
             child,
             idx: idx @ 0..,
-        } if child == stage_object => st
+        } if child == stage_object => src_st
             .object_lists
             .get(&stage)
             .and_then(|list| list.get(idx as usize))
@@ -7561,7 +7606,7 @@ fn clone_object_from_element(
             op,
             tail,
         } if child == stage_object => {
-            let base = st
+            let base = src_st
                 .object_lists
                 .get(&stage)
                 .and_then(|list| list.get(idx as usize))?;
@@ -7574,7 +7619,8 @@ fn clone_object_from_element(
             op,
             tail,
         } => {
-            let list = embedded_object_list_for_selector(ctx, st, stage, child, idx, op as i32)?;
+            let list =
+                embedded_object_list_for_selector(ctx, src_st, stage, child, idx, op as i32)?;
             object_list_tail_to_clone(ctx, list, &tail)
         }
         _ => None,
@@ -10672,7 +10718,7 @@ fn dispatch_object_state_op(
         }
         obj.button.enabled = true;
         obj.button.button_no = button_no;
-        obj.button.group_no = group_no;
+        obj.button.set_group_no(group_no);
         obj.button.action_no = action_no;
         obj.button.se_no = se_no;
         if group_no >= 0 {
@@ -10708,31 +10754,12 @@ fn dispatch_object_state_op(
         // Original C++ accepts either a numeric group number or a GROUP element.
         // A GROUP element is a STAGE.OBJBTNGROUP[...] item/reference, not OBJECT.CHILD.
         if al_id == Some(1) {
-            if let Some(Value::Element(e)) = script_args.first() {
-                match parse_target(ctx, e) {
-                    Some(StageTarget::ChildItemOp {
-                        child: crate::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP,
-                        idx,
-                        ..
-                    }) => {
-                        obj.button.group_no = idx.max(0);
-                        obj.button.group_idx_override = Some(idx.max(0) as usize);
-                    }
-                    Some(StageTarget::ChildItemRef {
-                        child: crate::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP,
-                        idx,
-                        ..
-                    }) => {
-                        obj.button.group_no = idx.max(0);
-                        obj.button.group_idx_override = Some(idx.max(0) as usize);
-                    }
-                    _ => {}
-                }
+            if let Some(Value::Element(element)) = script_args.first() {
+                obj.button.set_group_element(element.clone());
             }
         } else {
             let g = script_args.first().and_then(|v| v.as_i64()).unwrap_or(0);
-            obj.button.group_no = g;
-            obj.button.group_idx_override = None;
+            obj.button.set_group_no(g);
         }
         if let Some(gidx) = obj.button.group_idx() {
             stage.ensure_group(stage_idx, gidx);
@@ -14734,12 +14761,14 @@ fn set_mwnd_key_icon_wait(ctx: &mut CommandContext, m: &mut MwndState, mode: i64
 }
 
 fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
+    m.name_appear = true;
     m.key_icon_appear = false;
     m.key_icon_pos = None;
     m.key_icon_mode = 0;
     if !m.open {
         let old_open = m.open;
         m.open = true;
+        m.window_appear = true;
         mwnd_state_trace_event(
             ctx,
             "AUTO_MESSAGE_OPEN",
@@ -14774,6 +14803,8 @@ fn clear_mwnd_message_block_now(ctx: &mut CommandContext, stage_idx: i64, m: &mu
     clear_mwnd_face_list(ctx, stage_idx, m);
     mwnd_clear_message_layout(m);
     m.name_text.clear();
+    m.name_glyphs.clear();
+    m.name_appear = false;
     m.chara_color_mod = None;
     m.chara_moji_color = None;
     m.chara_shadow_color = None;
@@ -14969,6 +15000,7 @@ pub fn cd_name_current_mwnd(ctx: &mut CommandContext, name: &str) -> bool {
             m.chara_shadow_color = resolved_name.shadow_color_no;
             m.chara_fuchi_color = resolved_name.fuchi_color_no;
             m.name_text = display_name.clone();
+            m.name_appear = !display_name.is_empty();
             mwnd_rebuild_name_glyphs(ctx, m, mwnd_idx, &display_name);
             ctx.ui.set_name(display_name.clone());
             if !display_name.is_empty() {
@@ -15188,6 +15220,7 @@ fn dispatch_mwnd_item_op(
         MwndOpKind::OpenWait | MwndOpKind::OpenNowait => {
             let old_open = m.open;
             m.open = true;
+            m.window_appear = true;
             mwnd_state_trace_event(
                 ctx,
                 if matches!(k, MwndOpKind::OpenWait) {
@@ -15223,6 +15256,7 @@ fn dispatch_mwnd_item_op(
             mwnd_commit_read_flags(ctx, m);
             let old_open = m.open;
             m.open = false;
+            m.window_appear = false;
             mwnd_state_trace_event(
                 ctx,
                 if matches!(k, MwndOpKind::CloseWait) {
@@ -15435,6 +15469,7 @@ fn dispatch_mwnd_item_op(
             m.chara_shadow_color = resolved_name.shadow_color_no;
             m.chara_fuchi_color = resolved_name.fuchi_color_no;
             m.name_text = display_name.clone();
+            m.name_appear = !display_name.is_empty();
             mwnd_rebuild_name_glyphs(ctx, m, mwnd_idx, &display_name);
             ctx.ui.set_name(display_name.clone());
             if !display_name.is_empty() {
@@ -15467,6 +15502,7 @@ fn dispatch_mwnd_item_op(
 
             let old_open = m.open;
             m.open = true;
+            m.window_appear = true;
             mwnd_state_trace_event(
                 ctx,
                 "MWND_SELECTION_OPEN",
@@ -15756,10 +15792,13 @@ fn dispatch_mwnd_item_op(
         }
         MwndOpKind::ClearName => {
             m.name_text.clear();
+            m.name_glyphs.clear();
+            m.name_appear = false;
             m.chara_color_mod = None;
             m.chara_moji_color = None;
             m.chara_shadow_color = None;
             m.chara_fuchi_color = None;
+            ctx.ui.clear_name();
             push_ok(ctx, ret_form);
             true
         }

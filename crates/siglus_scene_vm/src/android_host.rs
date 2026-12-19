@@ -478,6 +478,14 @@ pub unsafe extern "C" fn siglus_android_editbox_accepts_direct_text(handle: *mut
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_save_before_exit(handle: *mut c_void) {
+    let Some(host) = (unsafe { (handle as *mut SiglusHost).as_mut() }) else {
+        return;
+    };
+    host.save_before_exit();
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_android_destroy(handle: *mut c_void) {
     if handle.is_null() {
         return;
