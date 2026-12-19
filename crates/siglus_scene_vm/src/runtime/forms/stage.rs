@@ -108,7 +108,7 @@ pub(crate) fn is_stage_form_id(ctx: &CommandContext, form_id: i32) -> bool {
         || form_id == crate::runtime::constants::global_form::STAGE_ALIAS_38 as i32
 }
 
-fn normal_stage_form_id(ctx: &CommandContext) -> u32 {
+pub(crate) fn normal_stage_form_id(ctx: &CommandContext) -> u32 {
     if ctx.ids.form_global_stage != 0 {
         ctx.ids.form_global_stage
     } else {
@@ -3680,7 +3680,7 @@ fn create_mwnd_template_button_object(
     obj.base.layer = ctx.tables.mwnd_render.moji_layer_rep;
     obj.button.enabled = true;
     obj.button.button_no = btn_idx as i64;
-    obj.button.group_no = -1;
+    obj.button.set_group_no(-1);
     obj.button.cut_no = button.cut_no;
     obj.button.action_no = button.action_no;
     obj.button.se_no = button.se_no;
@@ -10718,7 +10718,7 @@ fn dispatch_object_state_op(
         }
         obj.button.enabled = true;
         obj.button.button_no = button_no;
-        obj.button.group_no = group_no;
+        obj.button.set_group_no(group_no);
         obj.button.action_no = action_no;
         obj.button.se_no = se_no;
         if group_no >= 0 {
@@ -10754,31 +10754,12 @@ fn dispatch_object_state_op(
         // Original C++ accepts either a numeric group number or a GROUP element.
         // A GROUP element is a STAGE.OBJBTNGROUP[...] item/reference, not OBJECT.CHILD.
         if al_id == Some(1) {
-            if let Some(Value::Element(e)) = script_args.first() {
-                match parse_target(ctx, e) {
-                    Some(StageTarget::ChildItemOp {
-                        child: crate::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP,
-                        idx,
-                        ..
-                    }) => {
-                        obj.button.group_no = idx.max(0);
-                        obj.button.group_idx_override = Some(idx.max(0) as usize);
-                    }
-                    Some(StageTarget::ChildItemRef {
-                        child: crate::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP,
-                        idx,
-                        ..
-                    }) => {
-                        obj.button.group_no = idx.max(0);
-                        obj.button.group_idx_override = Some(idx.max(0) as usize);
-                    }
-                    _ => {}
-                }
+            if let Some(Value::Element(element)) = script_args.first() {
+                obj.button.set_group_element(element.clone());
             }
         } else {
             let g = script_args.first().and_then(|v| v.as_i64()).unwrap_or(0);
-            obj.button.group_no = g;
-            obj.button.group_idx_override = None;
+            obj.button.set_group_no(g);
         }
         if let Some(gidx) = obj.button.group_idx() {
             stage.ensure_group(stage_idx, gidx);
@@ -14780,6 +14761,7 @@ fn set_mwnd_key_icon_wait(ctx: &mut CommandContext, m: &mut MwndState, mode: i64
 }
 
 fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
+    m.name_appear = true;
     m.key_icon_appear = false;
     m.key_icon_pos = None;
     m.key_icon_mode = 0;

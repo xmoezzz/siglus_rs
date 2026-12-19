@@ -164,10 +164,7 @@ impl<'a> SceneVm<'a> {
             obj.button.button_no = rd.i32()? as i64;
             let group = rd.element()?;
             obj.button.enabled = !group.is_empty();
-            if let Some(group_no) = Self::decode_saved_button_group_no(&group) {
-                obj.button.group_no = group_no;
-                obj.button.group_idx_override = None;
-            }
+            obj.button.set_group_element(group);
             obj.button.push_keep = rd.i32()? != 0;
             obj.button.state = rd.i32()? as i64;
             obj.button.mode = rd.i32()? as i64;

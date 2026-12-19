@@ -9589,10 +9589,12 @@ impl<'a> SceneVm<'a> {
             w.push_i32(Self::save_i32(obj.button.action_no));
             w.push_i32(Self::save_i32(obj.button.se_no));
             w.push_i32(Self::save_i32(obj.button.button_no));
-            if let Some(group_idx) = obj.button.group_idx() {
-                let stage_form = self.ctx.ids.form_global_stage as i32;
+            if !obj.button.group_element.is_empty() {
+                w.push_element(&obj.button.group_element);
+            } else if let Some(group_idx) = obj.button.group_idx() {
+                let stage_form = crate::runtime::forms::stage::normal_stage_form_id(&self.ctx);
                 let group_elm = [
-                    stage_form,
+                    stage_form as i32,
                     crate::runtime::forms::codes::ELM_ARRAY,
                     Self::save_i32(stage_idx),
                     crate::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP,
@@ -9805,11 +9807,7 @@ impl<'a> SceneVm<'a> {
             obj.button.action_no = rd.i32()? as i64;
             obj.button.se_no = rd.i32()? as i64;
             obj.button.button_no = rd.i32()? as i64;
-            let group_elm = rd.element()?;
-            if let Some(group_no) = Self::decode_saved_button_group_no(&group_elm) {
-                obj.button.group_no = group_no;
-                obj.button.group_idx_override = None;
-            }
+            obj.button.set_group_element(rd.element()?);
             obj.button.push_keep = rd.i32()? != 0;
             obj.button.state = rd.i32()? as i64;
             obj.button.mode = rd.i32()? as i64;
@@ -9916,17 +9914,6 @@ impl<'a> SceneVm<'a> {
         obj.runtime.child_objects = rd.extend_items(|rd| Self::read_cpp_object(rd))?;
         obj.used = obj.object_type != 0 || obj.file_name.is_some() || obj.string_value.is_some();
         Ok(obj)
-    }
-
-    pub(crate) fn decode_saved_button_group_no(elm: &[i32]) -> Option<i64> {
-        if elm.len() >= 3
-            && (elm[elm.len() - 3] & 0xFFFF)
-                == crate::runtime::forms::codes::STAGE_ELM_OBJBTNGROUP
-            && elm[elm.len() - 2] == crate::runtime::forms::codes::ELM_ARRAY
-        {
-            return Some(elm[elm.len() - 1] as i64);
-        }
-        None
     }
 
     fn write_cpp_mwnd_glyph(
@@ -10545,7 +10532,7 @@ impl<'a> SceneVm<'a> {
         w.push_bool(m.msg_block_started);
         w.push_bool(m.auto_proc_ready);
         w.push_bool(m.open);
-        w.push_bool(!m.name_text.is_empty());
+        w.push_bool(m.name_appear);
         w.push_bool(m.clear_ready);
         w.push_i32(Self::save_i32(m.auto_mode_end_moji_cnt));
         w.push_i32(Self::save_i32(m.target_msg_no));
@@ -11162,11 +11149,7 @@ impl<'a> SceneVm<'a> {
     }
 
     fn write_cpp_stage(&self, w: &mut crate::original_save::OriginalStreamWriter, stage_idx: i64) {
-        let form_id = if self.ctx.ids.form_global_stage != 0 {
-            self.ctx.ids.form_global_stage
-        } else {
-            runtime::forms::codes::FORM_GLOBAL_STAGE
-        };
+        let form_id = crate::runtime::forms::stage::normal_stage_form_id(&self.ctx);
         let st = self.ctx.globals.stage_forms.get(&form_id);
         let empty_groups: Vec<runtime::globals::GroupState> = Vec::new();
         let empty_objects: Vec<runtime::globals::ObjectState> = Vec::new();
@@ -16593,16 +16576,27 @@ mod call_frame_save_metadata_tests {
         assert_eq!(restored.button.group_no, 0);
         assert_eq!(restored.button.group_idx(), Some(0));
 
-        // Non-zero group index and group_idx_override also round-trip.
-        obj.button.group_no = 3;
-        obj.button.group_idx_override = Some(3);
-        let mut writer2 = OriginalStreamWriter::new();
-        vm.write_cpp_object_in_stage(&mut writer2, &obj, 1);
-        let bytes2 = writer2.into_inner();
-        let mut reader2 = OriginalStreamReader::new(&bytes2);
-        let restored2 = SceneVm::read_cpp_object(&mut reader2).expect("restored object 2");
-        assert_eq!(restored2.button.group_no, 3);
-        assert_eq!(restored2.button.group_idx(), Some(3));
+        use runtime::forms::codes::{ELM_ARRAY, ELM_UP, FORM_GLOBAL_STAGE, STAGE_ELM_OBJBTNGROUP};
+        for group_element in [
+            vec![
+                FORM_GLOBAL_STAGE as i32,
+                ELM_ARRAY,
+                0,
+                STAGE_ELM_OBJBTNGROUP,
+                ELM_ARRAY,
+                3,
+            ],
+            vec![ELM_UP, ELM_UP, STAGE_ELM_OBJBTNGROUP, ELM_ARRAY, 3],
+        ] {
+            obj.button.set_group_element(group_element.clone());
+            let mut writer = OriginalStreamWriter::new();
+            vm.write_cpp_object_in_stage(&mut writer, &obj, 1);
+            let bytes = writer.into_inner();
+            let restored = SceneVm::read_cpp_object(&mut OriginalStreamReader::new(&bytes))
+                .expect("restored object");
+            assert_eq!(restored.button.group_idx(), Some(3));
+            assert_eq!(restored.button.group_element, group_element);
+        }
     }
 
     #[test]
@@ -16616,6 +16610,8 @@ mod call_frame_save_metadata_tests {
         // and later closed (open=false).
         mwnd.window_appear = true;
         mwnd.open = false;
+        mwnd.name_text = "Hidden speaker".to_string();
+        mwnd.name_appear = false;
 
         let mut writer = OriginalStreamWriter::new();
         vm.write_cpp_mwnd(&mut writer, &mwnd);
@@ -16624,5 +16620,7 @@ mod call_frame_save_metadata_tests {
         let restored = SceneVm::read_cpp_mwnd(&mut reader).expect("restored mwnd");
         assert!(!restored.open);
         assert!(!restored.window_appear);
+        assert_eq!(restored.name_text, "Hidden speaker");
+        assert!(!restored.name_appear);
     }
 }

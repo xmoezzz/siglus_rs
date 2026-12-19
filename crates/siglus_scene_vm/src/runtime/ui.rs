@@ -97,6 +97,8 @@ pub struct MwndGlyphLayerRuntime {
 
 #[derive(Debug, Default)]
 pub struct MwndNameRuntime {
+    pub appear: bool,
+    pub waku_extend_type: i64,
     /// NAME_WAKU_NO background/filter behind the speaker name.
     pub waku: MwndWakuRuntime,
     /// Whether NAME_WAKU_NO currently resolves to a valid WAKU template.
@@ -459,6 +461,7 @@ pub struct MwndProjectionState {
     pub name_filter_config_color: bool,
     pub name_filter_config_tr: bool,
     pub name_waku_no: Option<i64>,
+    pub name_waku_extend_type: i64,
     pub face_file: Option<String>,
     pub face_no: i64,
     pub rep_pos: Option<(i64, i64)>,
@@ -503,6 +506,7 @@ pub struct MwndProjectionState {
     pub slide_time: i64,
     pub vertical_writing: bool,
     pub name_text: String,
+    pub name_appear: bool,
     pub name_extend_type: i64,
     pub name_window_align: i64,
     pub name_window_pos: (i64, i64),
@@ -961,12 +965,11 @@ impl UiRuntime {
     }
 
     fn name_layout(&self, w: u32, h: u32) -> ((i32, i32, u32, u32), (i32, i32)) {
-        // C_elm_mwnd::restruct_name_waku() stores the name-frame rectangle in
-        // name_window_rect.  Do not derive it again from NAME_WINDOW_SIZE: in
-        // NAME_EXTEND_TYPE=1 it is rebuilt from the current name's message
-        // rectangle and the *main* message margin.
+        // A fixed WAKU with a texture supplies its original dimensions.
+        // An extendable WAKU uses the layout rectangle to construct its frame.
         let window = self.window_rect(w, h);
         let (left, top, right, bottom) = if self.mwnd.window.name_extend_type == 0
+            && self.mwnd.name.waku_extend_type == 0
             && let Some((bg_w, bg_h)) = self.mwnd.name.waku.bg_size
             && bg_w > 0
             && bg_h > 0
@@ -2183,6 +2186,7 @@ impl UiRuntime {
             .glyph_layers
             .iter()
             .any(|runtime| runtime.source_index.is_some());
+        let name_visible = mwnd_visible && (!self.mwnd.projection_active || self.mwnd.name.appear);
         for (sprite_id, image) in [
             (
                 self.mwnd.name.shadow_sprite,
@@ -2202,7 +2206,7 @@ impl UiRuntime {
                     .layer_mut(ui_layer)
                     .and_then(|l| l.sprite_mut(sprite_id))
             {
-                s.visible = mwnd_visible && !name_has_glyph_sprites && image.is_some();
+                s.visible = name_visible && !name_has_glyph_sprites && image.is_some();
                 s.image_id = image;
                 s.alpha = anim_alpha;
             }
@@ -2221,26 +2225,26 @@ impl UiRuntime {
                     .layer_mut(ui_layer)
                     .and_then(|layer| layer.sprite_mut(sprite_id))
                 {
-                    sprite.visible = mwnd_visible && glyph_visible && image.is_some();
+                    sprite.visible = name_visible && glyph_visible && image.is_some();
                     sprite.image_id = image;
                     sprite.alpha = anim_alpha;
                 }
             }
         }
-        let name_visible = name_has_glyph_sprites
+        let name_has_content = name_has_glyph_sprites
             || self
                 .mwnd
                 .name
                 .text
                 .as_deref()
                 .is_some_and(|text| !text.is_empty());
-        let name_waku_active = self.mwnd.name.waku_active && name_visible;
+        let name_waku_visible = self.mwnd.name.waku_active && name_visible && name_has_content;
         if let Some(sprite_id) = self.mwnd.name.waku.bg_sprite
             && let Some(s) = layers
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(sprite_id))
         {
-            s.visible = mwnd_visible && name_waku_active && self.mwnd.name.waku.bg_image.is_some();
+            s.visible = name_waku_visible && self.mwnd.name.waku.bg_image.is_some();
             s.image_id = self.mwnd.name.waku.bg_image.clone();
             s.alpha = anim_alpha;
         }
@@ -2259,7 +2263,7 @@ impl UiRuntime {
                 .layer_mut(ui_layer)
                 .and_then(|l| l.sprite_mut(sprite_id))
             {
-                s.visible = mwnd_visible && name_waku_active && image_id.is_some();
+                s.visible = name_waku_visible && image_id.is_some();
                 s.image_id = image_id;
                 const GET_FILTER_COLOR_R: i32 = 84;
                 const GET_FILTER_COLOR_G: i32 = 91;
@@ -2710,6 +2714,11 @@ impl UiRuntime {
         self.mwnd.waku.filter_config_tr = proj.filter_config_tr;
 
         self.mwnd.name.waku_active = proj.name_waku_no.is_some_and(|no| no >= 0);
+        self.mwnd.name.appear = proj.name_appear;
+        if self.mwnd.name.waku_extend_type != proj.name_waku_extend_type {
+            self.mwnd.name.waku_extend_type = proj.name_waku_extend_type;
+            self.mwnd.name.text_dirty = true;
+        }
         let name_bg_file = proj
             .name_bg_file
             .as_deref()
@@ -2719,6 +2728,7 @@ impl UiRuntime {
             self.mwnd.name.waku.bg_file = name_bg_file;
             self.mwnd.name.waku.bg_image = None;
             self.mwnd.name.waku.bg_size = None;
+            self.mwnd.name.text_dirty = true;
         }
         let name_filter_file = proj
             .name_filter_file
@@ -3371,11 +3381,6 @@ impl UiRuntime {
             } else if let Ok(id) = images.load_bg(raw) {
                 self.mwnd.name.waku.bg_image = Some(id);
             }
-            if let Some(ref id) = self.mwnd.name.waku.bg_image
-                && let Some(img) = images.get(id)
-            {
-                self.mwnd.name.waku.bg_size = Some((img.width, img.height));
-            }
         }
         if self.mwnd.name.waku.filter_image.is_none()
             && let Some(raw) = self.mwnd.name.waku.filter_file.as_deref()
@@ -3403,14 +3408,17 @@ impl UiRuntime {
             let (r, g, b, _a) = self.mwnd.name.waku.filter_color;
             self.mwnd.name.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
         }
-        self.mwnd.name.waku.bg_size = self
+        let name_bg_size = self
             .mwnd
             .name
             .waku
             .bg_image
             .as_ref()
-            .and_then(|id| images.get(id))
-            .map(|img| (img.width, img.height));
+            .and_then(|id| images.original_size(id));
+        if self.mwnd.name.waku.bg_size != name_bg_size {
+            self.mwnd.name.waku.bg_size = name_bg_size;
+            self.mwnd.name.text_dirty = true;
+        }
         self.mwnd.name.waku.bg_center = self
             .mwnd
             .name
@@ -4982,7 +4990,7 @@ mod projection_dirty_tests {
         let mut ui = UiRuntime::default();
         let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
         let mut layers = crate::layer::LayerManager::new();
-        ui.apply_mwnd_projection(&MwndProjectionState {
+        let mut projection = MwndProjectionState {
             window_pos: Some((7, 727)),
             window_size: Some((1906, 353)),
             name_waku_no: Some(1),
@@ -4994,7 +5002,8 @@ mod projection_dirty_tests {
             name_message_pos: (0, 9),
             name_filter_margin: Some((0, 0, 0, 0)),
             ..Default::default()
-        });
+        };
+        ui.apply_mwnd_projection(&projection);
         let short_img = images.insert_image(crate::assets::RgbaImage {
             width: 276,
             height: 54,
@@ -5036,6 +5045,44 @@ mod projection_dirty_tests {
         // 580px waku centered on 625 => left = 625 - 290 = 335.
         assert_eq!((bg.x, bg.y), (335, 766));
         assert_eq!((filter.x, filter.y), (335, 766));
+
+        projection.name_waku_extend_type = 1;
+        ui.apply_mwnd_projection(&projection);
+        assert_eq!(ui.name_layout(1920, 1080).0, (347, 766, 556, 54));
+    }
+
+    #[test]
+    fn projected_name_window_respects_the_saved_visibility_flag() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        let mut projection = MwndProjectionState {
+            open: true,
+            name_waku_no: Some(0),
+            name_text: "Speaker".to_string(),
+            ..Default::default()
+        };
+        let script = ScriptRuntimeState::default();
+        let syscom = SyscomRuntimeState::default();
+        for appear in [false, true] {
+            projection.name_appear = appear;
+            ui.apply_mwnd_projection(&projection);
+            ui.tick_mwnd_only(
+                &mut layers,
+                &mut images,
+                Path::new("."),
+                1280,
+                720,
+                &script,
+                &syscom,
+            );
+            let filter = layers
+                .layer(ui.mwnd.layer.unwrap())
+                .unwrap()
+                .sprite(ui.mwnd.name.waku.filter_sprite.unwrap())
+                .unwrap();
+            assert_eq!(filter.visible, appear);
+        }
     }
 
     #[test]
