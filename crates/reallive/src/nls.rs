@@ -119,6 +119,26 @@ impl Nls {
         self.encoding().encode(text).0.into_owned()
     }
 
+    /// Longest complete character prefix fitting an encoded payload.
+    pub(crate) fn prefix_bytes(self, text: &str, budget: usize) -> &str {
+        let mut left = budget;
+        for (pos, ch) in text.char_indices() {
+            if ch == '\0' || left == 0 {
+                return &text[..pos];
+            }
+            let n = if ch.is_ascii() {
+                1
+            } else {
+                self.encoding().encode(ch.encode_utf8(&mut [0; 4])).0.len()
+            };
+            if n > left {
+                return &text[..pos];
+            }
+            left -= n;
+        }
+        text
+    }
+
     /// Decodes a file name: this encoding when valid, otherwise Shift-JIS.
     pub fn decode_name(self, bytes: &[u8]) -> String {
         self.decode_strict(bytes)
@@ -160,9 +180,21 @@ impl FromStr for Nls {
             "utf8" | "utf" | "unicode" => Nls::Utf8,
             "western" | "cp1252" | "latin1" | "en" => Nls::Western,
             "korean" | "cp949" | "euckr" | "ko" => Nls::Korean,
-            _ => anyhow::bail!(
-                "unknown NLS encoding {text:?} (expected sjis, gbk, big5, utf8, western or korean)"
-            ),
+            "932" | "windows932" => Nls::Sjis,
+            "936" | "windows936" => Nls::Gbk,
+            "950" | "windows950" => Nls::Big5,
+            "65001" | "cp65001" | "windows65001" => Nls::Utf8,
+            "1252" | "windows1252" => Nls::Western,
+            "949" | "windows949" => Nls::Korean,
+            _ => {
+                // Accept registered aliases only when the bytecode scanner
+                // also has a matching lead-byte rule.
+                Encoding::for_label_no_replacement(text.as_bytes())
+                    .and_then(|codec| Nls::ALL.into_iter().find(|n| n.encoding() == codec))
+                    .ok_or_else(|| anyhow::anyhow!(
+                        "unknown NLS encoding {text:?} (expected sjis, gbk, big5, utf8, western or korean)"
+                    ))?
+            }
         })
     }
 }

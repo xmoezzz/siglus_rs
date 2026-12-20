@@ -32,6 +32,9 @@ pub mod bank {
     pub const INT_E: u8 = 4;
     pub const INT_F: u8 = 5;
     pub const INT_G: u8 = 6;
+    pub const INT_H: u8 = 7;
+    pub const INT_I: u8 = 8;
+    pub const INT_J: u8 = 9;
     /// `intL` (per call frame).
     pub const INT_L: u8 = 11;
     /// `intZ` (global).

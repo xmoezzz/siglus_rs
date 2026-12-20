@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
@@ -17,13 +18,40 @@ use crate::resource::{Kind, Resources};
 use crate::settings::{Settings, channel};
 
 #[cfg(not(target_os = "horizon"))]
-use kira::manager::backend::DefaultBackend;
+mod output;
 #[cfg(not(target_os = "horizon"))]
 use kira::manager::{AudioManager, AudioManagerSettings};
 #[cfg(not(target_os = "horizon"))]
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle, StaticSoundSettings};
 #[cfg(not(target_os = "horizon"))]
 use kira::tween::Tween;
+
+mod voice_rate;
+
+// 435380 / 4A6B50. The physical device need not support the selected
+// DirectSound format. Only the primary stereo mixer runs at this rate.
+pub(crate) fn default_mode(exe: &Gameexe) -> i32 {
+    exe.int("SOUND_DEFAULT")
+        .filter(|v| (0..=7).contains(v))
+        .unwrap_or(5)
+}
+
+pub(crate) fn output_format(mode: i32) -> (u32, u8) {
+    let mode = if (0..=7).contains(&mode) { mode } else { 5 };
+    (
+        [11025, 22050, 44100, 48000][mode as usize / 2],
+        if mode % 2 == 0 { 8 } else { 16 },
+    )
+}
+
+/// Max 4881E0: forced voices bypass the switches, but retain CtrlNo gain.
+/// Replay uses the message-back speed switch and no control override.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoiceRequest {
+    Normal(i32),
+    Forced(i32),
+    Replay(u8),
+}
 
 /// Decoded audio.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -349,6 +377,7 @@ type Handle = ();
 struct Voice {
     handle: Option<Handle>,
     started: u64,
+    timer_origin: u64,
     duration: u64,
     looped: bool,
     /// Set by a fade-out: when it ends.
@@ -389,6 +418,7 @@ impl Voice {
             }
         }
         if !looped && self.duration > 0 {
+            let now = self.paused_at.unwrap_or(now);
             let played = now.saturating_sub(self.started);
             self.started = now - played % self.duration;
         }
@@ -456,12 +486,17 @@ pub const WAV_CHANNELS: usize = 16;
 
 pub struct Sound {
     #[cfg(not(target_os = "horizon"))]
-    manager: Option<AudioManager<DefaultBackend>>,
+    manager: Option<AudioManager<output::Output>>,
+    idle_since: Option<u64>,
+    output_running: bool,
+    mode: u8,
     tracks: HashMap<String, Track>,
     /// `#SE.nnn`: file and channel.
     se_table: BTreeMap<i32, (String, i32)>,
     /// `#KOEONOFF`: voice character → `UseKoe` switch.
     pub koe_characters: HashMap<i32, i32>,
+    /// Prior registrations for controls also assigned to a group switch.
+    koe_groups: HashMap<i32, Vec<i32>>,
     bgm: Option<Voice>,
     pub bgm_name: String,
     bgm_looped: bool,
@@ -479,8 +514,11 @@ pub struct Sound {
     koe_volume: Ramp,
     /// `SEVOLSET` and friends.
     se_volume: Ramp,
-    voices: HashMap<i32, VoiceArchive>,
-    cache: HashMap<(Kind, String), Pcm>,
+    voices: HashMap<String, VoiceArchive>,
+    pub(crate) koe_file_mode: u8,
+    cache: HashMap<(Kind, String), Arc<Pcm>>,
+    // Explicit buffers outlive evictions of the short-effect cache.
+    pcm_buffers: HashMap<i32, (String, Arc<Pcm>)>,
     /// Last applied device volumes, to avoid redundant updates.
     applied: Vec<f64>,
 }
@@ -524,6 +562,7 @@ impl Sound {
             }
         }
         let mut koe_characters = HashMap::new();
+        let mut koe_groups: HashMap<i32, Vec<i32>> = HashMap::new();
         for entry in gameexe.filter("KOEONOFF.") {
             let parts = entry.key_parts();
             let (Some(usekoe), Some(ids)) = (
@@ -534,20 +573,30 @@ impl Sound {
             };
             for id in ids.trim_matches(|c| c == '(' || c == ')').split(',') {
                 if let Ok(id) = id.trim().parse::<i32>() {
-                    koe_characters.insert(id, usekoe);
+                    if let Some(prior) = koe_characters.insert(id, usekoe) {
+                        koe_groups.entry(id).or_default().push(prior);
+                    }
                 }
             }
         }
         Self {
             #[cfg(not(target_os = "horizon"))]
             manager: if device && std::env::var_os("REALLIVE_NO_AUDIO").is_none() {
-                AudioManager::new(AudioManagerSettings::default()).ok()
+                AudioManager::new(AudioManagerSettings {
+                    backend_settings: default_mode(gameexe) as u8,
+                    ..Default::default()
+                })
+                .ok()
             } else {
                 None
             },
+            idle_since: None,
+            output_running: true,
+            mode: default_mode(gameexe) as u8,
             tracks,
             se_table,
             koe_characters,
+            koe_groups,
             bgm: None,
             bgm_name: String::new(),
             bgm_looped: false,
@@ -562,13 +611,35 @@ impl Sound {
             se_volume: Ramp::fixed(255),
             wav_names: std::array::from_fn(|_| (String::new(), false)),
             voices: HashMap::new(),
+            koe_file_mode: gameexe.int_or("KOEFILE_MOD", 2) as u8,
             cache: HashMap::new(),
+            pcm_buffers: HashMap::new(),
             applied: Vec::new(),
         }
     }
 
     pub fn silent() -> Self {
         Self::new(&Gameexe::default(), false)
+    }
+
+    pub(crate) fn set_output_mode(&mut self, mode: i32) {
+        if !(0..=7).contains(&mode) || self.mode == mode as u8 {
+            return;
+        }
+        self.mode = mode as u8;
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(manager) = &mut self.manager {
+            manager.backend_mut().set_mode(self.mode);
+        }
+    }
+
+    fn wake_output(&mut self, _now: u64) {
+        self.idle_since = None;
+        self.output_running = true;
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(manager) = &mut self.manager {
+            manager.backend_mut().run(true, _now);
+        }
     }
 
     pub fn has_device(&self) -> bool {
@@ -582,8 +653,29 @@ impl Sound {
         }
     }
 
-    fn load(&mut self, resources: &Resources, kind: Kind, name: &str) -> Result<Pcm> {
+    pub fn preload_pcm(&mut self, resources: &Resources, slot: i32, name: &str) -> Result<()> {
+        let pcm = self.load(resources, Kind::Wav, name)?;
+        let key = name.to_lowercase();
+        self.cache.remove(&(Kind::Wav, key.clone()));
+        self.pcm_buffers.insert(slot, (key, pcm));
+        Ok(())
+    }
+
+    pub fn free_pcm(&mut self, slot: Option<i32>) {
+        if let Some(slot) = slot {
+            self.pcm_buffers.remove(&slot);
+        } else {
+            self.pcm_buffers.clear();
+        }
+    }
+
+    fn load(&mut self, resources: &Resources, kind: Kind, name: &str) -> Result<Arc<Pcm>> {
         let key = (kind, name.to_lowercase());
+        if kind == Kind::Wav
+            && let Some((_, pcm)) = self.pcm_buffers.values().find(|(name, _)| *name == key.1)
+        {
+            return Ok(Arc::clone(pcm));
+        }
         if let Some(pcm) = self.cache.get(&key) {
             return Ok(pcm.clone());
         }
@@ -592,6 +684,7 @@ impl Sound {
             .with_context(|| format!("reallive: sound {name:?} not found"))?;
         let pcm = decode(game_fs::read(&path)?)
             .with_context(|| format!("reallive: cannot decode {}", path.display()))?;
+        let pcm = Arc::new(pcm);
         // Keep short effects; music is decoded again when needed.
         if pcm.samples.len() < 2_000_000 {
             if self.cache.len() > 64 {
@@ -604,6 +697,7 @@ impl Sound {
 
     #[allow(unused_variables)]
     fn start(&mut self, pcm: &Pcm, looped: bool, volume: f64, fade_in: u64, now: u64) -> Voice {
+        self.wake_output(now);
         #[cfg(not(target_os = "horizon"))]
         let handle = self.manager.as_mut().and_then(|manager| {
             let data = StaticSoundData::from_cursor(std::io::Cursor::new(pcm.to_wav())).ok()?;
@@ -622,6 +716,7 @@ impl Sound {
         Voice {
             handle,
             started: now,
+            timer_origin: now,
             duration: pcm.duration_ms(),
             looped,
             ends_at: None,
@@ -656,7 +751,7 @@ impl Sound {
 
     fn bgm_pcm(&mut self, resources: &Resources, name: &str) -> Result<Pcm> {
         if let Some(track) = self.tracks.get(&name.to_lowercase()).cloned() {
-            let mut pcm = self.load(resources, Kind::Bgm, &track.file)?;
+            let mut pcm = Arc::unwrap_or_clone(self.load(resources, Kind::Bgm, &track.file)?);
             let from = track.from.max(0) as usize;
             let to = if track.to <= 0 {
                 usize::MAX
@@ -668,6 +763,7 @@ impl Sound {
             return Ok(pcm);
         }
         self.load(resources, Kind::Bgm, name)
+            .map(Arc::unwrap_or_clone)
     }
 
     /// `bgmPlay` / `bgmLoop`. With `fade_out`, the current track fades
@@ -805,7 +901,22 @@ impl Sound {
         }
     }
 
+    // The playback pass may be rebased by MCHANGEONESHOT. Keep the
+    // continuous track clock independent of that scheduling detail.
+    pub fn bgm_timer(&self, now: u64) -> i32 {
+        let Some(v) = self.bgm.as_ref().filter(|v| v.playing(now)) else {
+            return 0;
+        };
+        v.paused_at
+            .unwrap_or(now)
+            .saturating_sub(v.timer_origin)
+            .min(i32::MAX as u64) as i32
+    }
+
     pub fn bgm_pause(&mut self, now: u64) {
+        if !self.bgm_playing(now) {
+            return;
+        }
         if let Some(v) = self.bgm.as_mut() {
             #[cfg(not(target_os = "horizon"))]
             if let Some(handle) = v.handle.as_mut() {
@@ -822,7 +933,12 @@ impl Sound {
                 handle.resume(tween(0));
             }
             if let Some(paused) = v.paused_at.take() {
-                v.started += now - paused;
+                let delta = now.saturating_sub(paused);
+                v.started = v.started.saturating_add(delta);
+                v.timer_origin = v.timer_origin.saturating_add(delta);
+                if let Some(end) = &mut v.ends_at {
+                    *end = end.saturating_add(delta);
+                }
             }
         }
     }
@@ -943,32 +1059,52 @@ impl Sound {
 
     // ---- voices -------------------------------------------------------------
 
-    fn voice_pcm(&mut self, resources: &Resources, id: i32) -> Result<Pcm> {
-        let file = id / 100_000;
-        let sample = id % 100_000;
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.voices.entry(file) {
-            if let Some(path) = resources.find(Kind::Koe, &format!("z{file:04}")) {
-                slot.insert(VoiceArchive::open(&path)?);
-            }
-        }
-        if let Some(archive) = self.voices.get(&file) {
+    fn voice_pcm(&mut self, resources: &Resources, id: i32, mode: u8) -> Result<Pcm> {
+        // 487640. Modes 0 and 1 share the three-digit archive name, but
+        // the script voice number splits at a different decimal position.
+        let base = if mode == 0 { 10_000 } else { 100_000 };
+        let file = id / base;
+        let sample = id % base;
+        let folder = if mode <= 1 {
+            format!("{file:03}")
+        } else {
+            format!("{file:04}")
+        };
+        let name = format!("z{folder}");
+        if let Some(archive) = self.voices.get(&name) {
             return archive.decode(sample);
         }
-        // Loose files, optionally in per-archive folders.
-        let loose = format!("z{file:04}{sample:05}");
+        if let Some(path) = resources.find(Kind::Koe, &name) {
+            let archive = VoiceArchive::open(&path)?;
+            return self.voices.entry(name).or_insert(archive).decode(sample);
+        }
+        let loose = if mode == 0 {
+            format!("{name}{sample:04}")
+        } else {
+            format!("{name}{sample:05}")
+        };
         let path = resources
-            .find(Kind::Koe, &loose)
-            .or_else(|| resources.find(Kind::Koe, &format!("{file:04}/{loose}")))
-            .with_context(|| format!("reallive: voice {id} not found"))?;
+            .find(Kind::Koe, &format!("{folder}/{loose}"))
+            .or_else(|| resources.find(Kind::Koe, &loose))
+            .with_context(|| format!("reallive: voice {id} ({loose}) not found"))?;
         decode(game_fs::read(path)?)
     }
 
     /// Whether a voice of `character` should play (`#KOEONOFF` / `UseKoe`).
     pub fn character_enabled(&self, settings: &Settings, character: i32) -> bool {
-        match self.koe_characters.get(&character) {
-            Some(usekoe) => settings.use_koe.get(usekoe).copied().unwrap_or(true),
-            None => true,
-        }
+        // 4881E0 walks every registered group until the first muted one.
+        self.koe_characters
+            .get(&character)
+            .into_iter()
+            .chain(self.koe_groups.get(&character).into_iter().flatten())
+            .all(|group| settings.use_koe.get(group).copied().unwrap_or(true))
+    }
+
+    pub(crate) fn voice_groups(&self) -> impl Iterator<Item = i32> + '_ {
+        self.koe_characters
+            .values()
+            .chain(self.koe_groups.values().flatten())
+            .copied()
     }
 
     pub fn koe_play(
@@ -978,15 +1114,49 @@ impl Sound {
         now: u64,
         id: i32,
     ) -> Result<()> {
+        self.play_voice(resources, settings, now, id, VoiceRequest::Normal(-1))
+    }
+
+    pub(crate) fn play_voice(
+        &mut self,
+        resources: &Resources,
+        settings: &Settings,
+        now: u64,
+        id: i32,
+        request: VoiceRequest,
+    ) -> Result<()> {
+        if let VoiceRequest::Normal(control) = request {
+            if settings.koe_mode == 1
+                || ((0..64).contains(&control) && !self.character_enabled(settings, control))
+            {
+                return Ok(());
+            }
+        }
         Self::stop(self.koe.take(), 0);
-        // Mode 2 is "text only".
-        if settings.koe_mode == 2 || !settings.enabled[channel::KOE] {
+        if !settings.enabled[channel::KOE] {
             return Ok(());
         }
-        let pcm = self.voice_pcm(resources, id)?;
+        let mode = match request {
+            VoiceRequest::Replay(mode) => mode,
+            _ => self.koe_file_mode,
+        };
+        let mut pcm = self.voice_pcm(resources, id, mode)?;
+        voice_rate::prepare(&mut pcm, settings, request);
         let volume = self.volume_of(settings, channel::KOE, now, self.koe_volume.value(now));
         self.koe = Some(self.start(&pcm, false, volume, 0, now));
         Ok(())
+    }
+
+    /// Max 488570 starts a single 100 ms fade on a normal message
+    /// advance. Repeated advances must not postpone the end of the tail.
+    pub(crate) fn end_message_voice(&mut self, now: u64) {
+        if self
+            .koe
+            .as_ref()
+            .is_some_and(|v| v.ends_at.is_none() && v.playing(now))
+        {
+            Self::fade_out(&mut self.koe, now, 100);
+        }
     }
 
     pub fn koe_stop(&mut self) {
@@ -1055,6 +1225,26 @@ impl Sound {
         }
         self.se.retain(|v| v.playing(now));
         self.apply_volumes(settings, now);
+        self.set_output_mode(settings.sound_quality);
+        // 4A7160/4A7840: SOUND inhibits stopping the primary buffer.
+        // It does not modify voice gain or reopen a stopped stream.
+        let active = self.bgm.as_ref().is_some_and(|v| v.paused_at.is_none())
+            || self.wav.iter().any(Option::is_some)
+            || self.koe.is_some()
+            || !self.se.is_empty()
+            || self.movie.as_ref().is_some_and(|v| v.playing(now));
+        if active {
+            self.idle_since = None;
+            self.output_running = true;
+        } else if now.saturating_sub(*self.idle_since.get_or_insert(now)) >= 1000
+            && !settings.reduce_distortion
+        {
+            self.output_running = false;
+        }
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(manager) = &mut self.manager {
+            manager.backend_mut().run(self.output_running, now);
+        }
     }
 
     #[allow(unused_variables)]
@@ -1122,6 +1312,36 @@ fn tween(ms: u64) -> Tween {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_output_policy_tracks_voice_activity_and_the_sound_flag() {
+        let mut sys = crate::system::System::default();
+        let s = &mut sys.sound;
+        let cfg = &mut sys.settings;
+        let res = &sys.resources;
+        s.update(res, cfg, 0);
+        s.update(res, cfg, 999);
+        assert!(s.output_running);
+        s.update(res, cfg, 1000);
+        assert!(!s.output_running);
+        let pcm = Pcm {
+            rate: 8000,
+            channels: 1,
+            samples: vec![0; 800],
+            loop_start: None,
+        };
+        s.movie_play(cfg, 1001, &pcm);
+        assert!(s.output_running);
+        s.update(res, cfg, 1100);
+        assert_eq!(s.idle_since, None);
+        cfg.reduce_distortion = true;
+        s.update(res, cfg, 1101);
+        s.update(res, cfg, 2200);
+        assert!(s.output_running);
+        cfg.reduce_distortion = false;
+        s.update(res, cfg, 2201);
+        assert!(!s.output_running);
+    }
 
     #[test]
     fn koe_tables_match_the_interpreter() {

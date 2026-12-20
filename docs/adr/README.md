@@ -23,3 +23,4 @@ available. Material changes to an accepted decision require a superseding ADR.
 | --- | --- | --- | --- |
 | [0001](0001-unicode-text-layout.md) | Unicode text layout as an unofficial extension | Accepted | Cell spacing implemented, shaping and bidi planned |
 | [0002](0002-local-achievement-notifications.md) | Local notifications for script achievements | Accepted | Platform adapters and console fallback implemented |
+| [0003](0003-reallive-synthetic-system-probes.md) | Synthetic RealLive disc and computer probes | Accepted | Both script queries use deterministic values |

@@ -163,6 +163,9 @@ pub struct GraphicsSnapshot {
     pub fg: Vec<Option<Object>>,
     pub bg: Vec<Option<Object>>,
     pub stack: Vec<String>,
+    /// GRPKEEP saves a copy-on-write reference to DC 0 and a stack cursor.
+    pub(crate) keep: Option<(Rc<Surface>, usize)>,
+    pub(crate) wipe_with_window: bool,
     /// The HIK background: (file, position).
     pub hik: Option<(String, (i32, i32))>,
 }
@@ -182,12 +185,17 @@ pub struct Graphics {
     pub object_settings: HashMap<i32, ObjectSettings>,
     pub default_object_settings: ObjectSettings,
     pub draw_mode: DrawMode,
+    pub mmx: bool,
+    pub mmx_enabled: bool,
     /// `refresh` was called (manual drawing mode shows a new frame).
     pub refresh_requested: bool,
     /// The screen needs redrawing.
     pub dirty: bool,
     /// Entries of the graphics stack (`stackSize` and friends).
     pub stack: Vec<String>,
+    /// GRPKEEP saves a copy-on-write reference to DC 0 and a stack cursor.
+    pub(crate) keep: Option<(Rc<Surface>, usize)>,
+    pub(crate) wipe_with_window: bool,
     /// Whole-screen shake (`ShakeScreen`, `ShakeSpec`, `shake`).
     pub screen_shake: Option<crate::shake::Shake>,
     /// Layer shake (`ShakeLayers*`).
@@ -201,9 +209,7 @@ pub struct Graphics {
     pub ccom_hidden_objects: std::collections::BTreeSet<i32>,
     /// `CCOM_BTNSEL_OFF`: button selections hidden while a menu is up.
     pub ccom_hide_buttons: bool,
-    /// `OBJFRONTANM_PAUSE`: foreground objects whose pattern animation is
-    /// frozen, with the time it stopped at.
-    pub paused_animations: HashMap<usize, u64>,
+    pub(crate) quake_excluded: std::collections::BTreeSet<i32>,
     /// `*GANANM_NEXT_*`: animations to start when the running one ends
     /// (a looping one at the end of its cycle): (object, when, animation).
     pub queued_animations: Vec<(ObjectRef, Option<u64>, crate::object::Animation)>,
@@ -246,6 +252,53 @@ pub struct Graphics {
 }
 
 impl Graphics {
+    /// Resume the live presentation saved by CALL_PUSH. Unlike loading a
+    /// saved game, nothing should finish a mutator or restart an animation.
+    pub(crate) fn resume_after(&mut self, elapsed: u64) {
+        fn resume(o: &mut Object, elapsed: u64) {
+            for change in &mut o.mutators {
+                change.start = change.start.saturating_add(elapsed);
+            }
+            if let Some(anim) = &mut o.animation {
+                anim.start = anim.start.saturating_add(elapsed);
+            }
+            if let Some(at) = &mut o.animation_pause {
+                *at = at.saturating_add(elapsed);
+            }
+            if let Some(ObjectData::Parent(children)) = &mut o.data {
+                for child in children.iter_mut().flatten() {
+                    resume(child, elapsed);
+                }
+            }
+        }
+        for o in self.fg.iter_mut().chain(&mut self.bg).flatten() {
+            resume(o, elapsed);
+        }
+        for (_, at, _) in &mut self.queued_animations {
+            if let Some(at) = at {
+                *at = at.saturating_add(elapsed);
+            }
+        }
+        for shake in [&mut self.screen_shake, &mut self.layer_shake]
+            .into_iter()
+            .flatten()
+        {
+            shake.start = shake.start.saturating_add(elapsed);
+        }
+        if let Some(hik) = &mut self.hik {
+            hik.resume_after(elapsed);
+        }
+        if let Some(scroll) = &mut self.haikei_scroll {
+            scroll.start = scroll.start.saturating_add(elapsed);
+        }
+        if let Some(flash) = &mut self.flash {
+            flash.start = flash.start.saturating_add(elapsed);
+        }
+        self.snm.resume_after(elapsed);
+        self.refresh_requested = true;
+        self.dirty = true;
+    }
+
     pub fn new(gameexe: &Gameexe, fonts: FontSet) -> Self {
         let (width, height) = screen_size(gameexe);
         let mut colours = vec![[255, 255, 255]; 256];
@@ -300,16 +353,20 @@ impl Graphics {
             object_settings,
             default_object_settings,
             draw_mode: DrawMode::Auto,
+            mmx: true,
+            mmx_enabled: gameexe.int_or("MMX_ENABLE", 1) != 0,
             refresh_requested: false,
             dirty: true,
             stack: Vec::new(),
+            keep: None,
+            wipe_with_window: false,
             screen_shake: None,
             layer_shake: None,
             transition_frame: None,
             interface_hidden: false,
             ccom_hidden_objects: Default::default(),
             ccom_hide_buttons: false,
-            paused_animations: HashMap::new(),
+            quake_excluded: Default::default(),
             queued_animations: Vec::new(),
             preloaded: HashMap::new(),
             capture: None,
@@ -506,6 +563,8 @@ impl Graphics {
         let object = self.object_mut(r)?;
         object.data = None;
         object.animation = None;
+        object.kept = None;
+        object.animation_pause = None;
         object.mutators.clear();
         if clear_params {
             object.params = Default::default();
@@ -609,10 +668,11 @@ impl Graphics {
             let Ok(object) = self.object_mut(r) else {
                 continue;
             };
-            let ready = match due {
-                Some(due) => now >= due,
-                None => !object.is_animating(),
-            };
+            let ready = object.animation_pause.is_none()
+                && match due {
+                    Some(due) => now >= due,
+                    None => !object.is_animating(),
+                };
             if ready {
                 animation.start = due.unwrap_or(now).min(now);
                 object.animation = Some(animation);
@@ -704,6 +764,7 @@ impl Graphics {
         }
         order.sort();
         let screen = self.screen_rect();
+        let mmx = self.mmx_enabled && show.mmx && self.mmx;
         let mut ctx = RenderContext {
             fonts: &mut self.fonts,
             colours: &self.colours,
@@ -714,7 +775,11 @@ impl Graphics {
             let Some(object) = &self.fg[index] else {
                 continue;
             };
-            ctx.now = self.paused_animations.get(&index).copied().unwrap_or(now);
+            let offset = if self.quake_excluded.contains(&(index as i32)) {
+                (0, 0)
+            } else {
+                offset
+            };
             let tone = self
                 .object_tones
                 .get(&index)
@@ -725,45 +790,82 @@ impl Graphics {
                 if let Some(image) = toned.image_mut() {
                     *image = self.tone_curves.apply(image, table);
                 }
-                toned.params.x += offset.0;
-                toned.params.y += offset.1;
-                toned.render(frame, &mut ctx, None);
-            } else if offset == (0, 0) {
-                object.render(frame, &mut ctx, None);
+                toned.render_offset(frame, &mut ctx, None, offset, mmx);
             } else {
-                let mut shifted = object.clone();
-                shifted.params.x += offset.0;
-                shifted.params.y += offset.1;
-                shifted.render(frame, &mut ctx, None);
+                object.render_offset(frame, &mut ctx, None, offset, mmx);
             }
         }
     }
 
-    /// `OBJFRONTANM_PAUSE` / `_PAUSEALL`.
     pub fn pause_animation(&mut self, index: usize, now: u64) {
-        self.paused_animations.entry(index).or_insert(now);
+        if let Some(Some(o)) = self.fg.get_mut(index) {
+            o.animation_control(1, now);
+        }
     }
 
-    /// `OBJFRONTANM_RESUME` / `_RESUMEALL`: continue from where it stopped.
     pub fn resume_animation(&mut self, index: usize, now: u64) {
-        if let Some(since) = self.paused_animations.remove(&index)
-            && let Some(Some(object)) = self.fg.get_mut(index)
-            && let Some(animation) = &mut object.animation
-        {
-            animation.start += now.saturating_sub(since);
+        if let Some(Some(o)) = self.fg.get_mut(index) {
+            o.animation_control(2, now);
         }
+    }
+
+    pub(crate) fn animation_control(&mut self, r: ObjectRef, op: u16, now: u64) -> Result<()> {
+        if self.object(r).is_none() {
+            return Ok(());
+        }
+        let shift = self
+            .object(r)
+            .and_then(|o| o.animation_pause)
+            .map(|p| now.saturating_sub(p));
+        if op == 2
+            && let Some(shift) = shift
+        {
+            for (target, due, _) in &mut self.queued_animations {
+                if *target == r
+                    && let Some(due) = due
+                {
+                    *due = due.saturating_add(shift);
+                }
+            }
+        }
+        if op == 0 || (op == 6 && self.object(r).is_some_and(|o| o.kept.is_some())) {
+            self.queued_animations.retain(|(target, ..)| *target != r);
+        }
+        self.object_mut(r)?.animation_control(op, now);
+        Ok(())
     }
 
     // ---- savepoints and saves --------------------------------------------
 
     pub fn take_savepoint(&mut self) {
+        fn saved(layer: &[Option<Object>]) -> Vec<Option<Object>> {
+            layer
+                .iter()
+                .map(|slot| {
+                    let mut object = slot.clone()?;
+                    if !object.params.save_children
+                        && let Some(ObjectData::Parent(children)) = &mut object.data
+                    {
+                        children.clear();
+                    }
+                    Some(object)
+                })
+                .collect()
+        }
         self.snapshot = GraphicsSnapshot {
             dcs: self.dcs.clone(),
-            fg: self.fg.clone(),
-            bg: self.bg.clone(),
+            fg: saved(&self.fg),
+            bg: saved(&self.bg),
             stack: self.stack.clone(),
+            keep: self.keep.clone(),
+            wipe_with_window: self.wipe_with_window,
             hik: self.hik.as_ref().map(|hik| (hik.name.clone(), hik.offset)),
         };
+    }
+
+    pub(crate) fn clear_stack(&mut self) {
+        self.stack.clear();
+        self.keep = None;
     }
 
     pub fn reset(&mut self) {
@@ -773,10 +875,14 @@ impl Graphics {
         self.dcs[1] = Some(Rc::new(Surface::new(w, h)));
         self.fg = vec![None; OBJECT_COUNT];
         self.bg = vec![None; OBJECT_COUNT];
-        self.stack.clear();
+        self.queued_animations.clear();
+        self.quake_excluded.clear();
+        self.clear_stack();
+        self.wipe_with_window = false;
         self.screen_shake = None;
         self.layer_shake = None;
         self.transition_frame = None;
+        self.thumbnail = None;
         self.interface_hidden = false;
         self.hik = None;
         self.snm = Default::default();
@@ -796,7 +902,12 @@ impl Graphics {
                 mutator.finish(&mut object.params);
             }
             if let Some(animation) = &mut object.animation {
-                animation.start = now;
+                animation.start = if let Some(paused) = object.animation_pause {
+                    object.animation_pause = Some(now);
+                    now.saturating_sub(paused.saturating_sub(animation.start))
+                } else {
+                    now
+                };
             }
             if let Some(ObjectData::Parent(children)) = &mut object.data {
                 for child in children.iter_mut().flatten() {
@@ -844,6 +955,21 @@ impl Graphics {
         w.str(&name);
         w.i32(x);
         w.i32(y);
+        w.str("object-controls-v1");
+        for object in snapshot.fg.iter().chain(&snapshot.bg).flatten() {
+            crate::object_io::write_controls(w, object);
+        }
+        if snapshot.keep.is_some() || snapshot.wipe_with_window {
+            w.str("keep-v1");
+            w.bool(snapshot.wipe_with_window);
+            w.bool(snapshot.keep.is_some());
+            if let Some((frame, position)) = &snapshot.keep {
+                w.len(*position);
+                w.i32(frame.width);
+                w.i32(frame.height);
+                w.bytes(&compress(&frame.rgba));
+            }
+        }
     }
 
     pub fn load(&mut self, r: &mut Reader, resources: &Resources) -> Result<()> {
@@ -899,6 +1025,40 @@ impl Graphics {
                 self.hik = Some(renderer);
             }
         }
+        if !r.is_empty() {
+            anyhow::ensure!(
+                r.str()? == "object-controls-v1",
+                "unknown graphics extension"
+            );
+            for object in self.fg.iter_mut().chain(&mut self.bg).flatten() {
+                crate::object_io::read_controls(r, object)?;
+            }
+        }
+        self.keep = None;
+        self.wipe_with_window = false;
+        if !r.is_empty() {
+            anyhow::ensure!(r.str()? == "keep-v1", "unknown keep extension");
+            self.wipe_with_window = r.bool()?;
+            if r.bool()? {
+                let position = r.len()?;
+                let (width, height) = (r.i32()?, r.i32()?);
+                let len = usize::try_from(width)?
+                    .checked_mul(usize::try_from(height)?)
+                    .and_then(|n| n.checked_mul(4))
+                    .context("invalid keep dimensions")?;
+                let rgba = decompress(r.bytes()?)?;
+                anyhow::ensure!(len > 0 && rgba.len() == len, "invalid keep pixels");
+                self.keep = Some((
+                    Rc::new(Surface {
+                        width,
+                        height,
+                        rgba,
+                    }),
+                    position,
+                ));
+            }
+            anyhow::ensure!(r.is_empty(), "extra keep records");
+        }
         self.transition_frame = None;
         self.dirty = true;
         self.take_savepoint();
@@ -912,6 +1072,7 @@ pub struct ShowFlags {
     pub object1: bool,
     pub object2: bool,
     pub weather: bool,
+    pub mmx: bool,
 }
 
 impl Default for ShowFlags {
@@ -920,6 +1081,7 @@ impl Default for ShowFlags {
             object1: true,
             object2: true,
             weather: true,
+            mmx: true,
         }
     }
 }

@@ -17,46 +17,67 @@ pub fn select(machine: &mut Machine, command: &Command) -> Result<Next> {
     let CommandKind::Select(element) = &command.kind else {
         return machine.unimplemented(command);
     };
+    // Classic 443A60 and Max 4CDF90/50BC90 add decimal 10 for cancel.
+    // Neither registers 0x10. Never create a savepoint for an unknown form.
+    let op = command.op.opcode;
+    if !matches!(op, 0..=3 | 10..=13) {
+        return machine.unimplemented(command);
+    }
     savepoint(machine);
-    match command.op.opcode {
-        0 => select::window_select(machine, element, true)?,
-        1 => select::window_select(machine, element, false)?,
-        2 | 3 => select::button_select(machine, element)?,
-        _ => {
-            // `select_??` (10): treat as a plain window selection.
-            machine.note_unimplemented(format!("select variant {}", command.op));
-            select::window_select(machine, element, false)?;
+    select::script_select(machine, element, op)?;
+    Ok(Next::Advance)
+}
+
+fn end_polling(m: &mut Machine) {
+    if let Some(mut p) = m.sys.polled_buttons.take() {
+        if p.latch && (0..10).contains(&p.group) {
+            let index = p.group as usize;
+            m.sys.button_groups[index] = Some(p);
+        } else {
+            p.finish(&mut m.sys);
         }
     }
-    Ok(Next::Advance)
 }
 
 pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
     if matches!(command.kind, CommandKind::Select(_)) {
         return select(machine, command);
     }
+    let max = machine.profile == crate::engine::Profile::Max;
     match command.op.opcode {
         4 | 14 => {
             savepoint(machine);
             let group = machine.int_param_or(command, 0, 0)?;
-            let op = ObjectButtonSelect::new(group, command.op.opcode == 14);
+            end_polling(machine);
+            select::reset_buttons(&mut machine.sys, Some(group));
+            let mut op = ObjectButtonSelect::new(group, command.op.opcode == 14);
+            op.latch = max;
             machine.push_long_op(Box::new(op));
         }
-        // objbtn_init: nothing to prepare.
-        20 => {}
-        // select_btnobjinitall / select_btnobjend
-        21 | 23 => {
-            if let Some(mut polled) = machine.sys.polled_buttons.take() {
-                polled.finish(&mut machine.sys);
+        // 50BC90: per-group reset and global reset are separate from END.
+        20 => {
+            let group = machine.int_param_or(command, 0, 0)?;
+            if !max || (0..10).contains(&group) {
+                select::reset_buttons(&mut machine.sys, Some(group));
             }
         }
-        // select_btnobjstart(group) / _with_right_click(group)
+        21 => select::reset_buttons(&mut machine.sys, None),
+        23 => end_polling(machine),
         22 | 122 => {
             let group = machine.int_param_or(command, 0, 0)?;
-            if let Some(mut polled) = machine.sys.polled_buttons.take() {
-                polled.finish(&mut machine.sys);
+            let sound = machine.int_param_or(command, 1, -1)?;
+            end_polling(machine);
+            if max && !(0..10).contains(&group) {
+                return Ok(Next::Advance);
             }
-            let mut polled = crate::select::PolledButtons::new(group);
+            let mut polled = machine
+                .sys
+                .button_groups
+                .get_mut(group as usize)
+                .and_then(Option::take)
+                .unwrap_or_else(|| crate::select::PolledButtons::new(group));
+            polled.latch = max;
+            polled.cancel_sound = (sound >= 0).then_some(sound);
             polled.right_click = command.op.opcode == 122;
             polled.update(&mut machine.sys);
             machine.sys.polled_buttons = Some(polled);
@@ -71,7 +92,8 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         // select_btnobjnow_push (_left, _right) / _decide (_left, _right)
         31 | 33 | 35 => {
-            let right = [None, Some(false), Some(true)][usize::from((command.op.opcode - 31) / 2)];
+            let right = [max.then_some(false), Some(false), Some(true)]
+                [usize::from((command.op.opcode - 31) / 2)];
             machine.store = machine
                 .sys
                 .polled_buttons
@@ -79,7 +101,8 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 .map_or(-1, |p| p.pushed(right));
         }
         32 | 34 | 36 => {
-            let right = [None, Some(false), Some(true)][usize::from((command.op.opcode - 32) / 2)];
+            let right = [max.then_some(false), Some(false), Some(true)]
+                [usize::from((command.op.opcode - 32) / 2)];
             machine.store = machine
                 .sys
                 .polled_buttons

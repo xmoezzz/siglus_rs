@@ -24,6 +24,7 @@ pub struct Glyph {
 
 pub struct FontSet {
     faces: Vec<FontVec>,
+    primary: usize,
     cache: HashMap<(char, u32, bool), Option<Rc<Glyph>>>,
 }
 
@@ -79,6 +80,7 @@ impl FontSet {
     pub fn empty() -> Self {
         Self {
             faces: Vec::new(),
+            primary: 0,
             cache: HashMap::new(),
         }
     }
@@ -86,6 +88,7 @@ impl FontSet {
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
             faces: load_faces(bytes),
+            primary: 0,
             cache: HashMap::new(),
         }
     }
@@ -114,6 +117,7 @@ impl FontSet {
         }
         Self {
             faces,
+            primary: 0,
             cache: HashMap::new(),
         }
     }
@@ -122,11 +126,28 @@ impl FontSet {
         self.faces.is_empty()
     }
 
+    pub(crate) fn face_count(&self) -> usize {
+        self.faces.len()
+    }
+    pub(crate) fn primary(&self) -> usize {
+        self.primary
+    }
+    pub(crate) fn select_face(&mut self, index: usize) {
+        if index < self.faces.len() && index != self.primary {
+            self.primary = index;
+            self.cache.clear();
+        }
+    }
+
     fn face_for(&self, character: char) -> Option<&FontVec> {
+        let primary = self.faces.get(self.primary)?;
+        if primary.glyph_id(character).0 != 0 {
+            return Some(primary);
+        }
         self.faces
             .iter()
             .find(|face| face.glyph_id(character).0 != 0)
-            .or_else(|| self.faces.first())
+            .or(Some(primary))
     }
 
     /// Rasterises `character` at `pixels` (the full-width cell size).
@@ -192,7 +213,7 @@ impl FontSet {
 
     /// Distance from the top of a `pixels`-high cell to the baseline.
     pub fn ascent(&self, pixels: u32) -> f32 {
-        match self.faces.first() {
+        match self.faces.get(self.primary) {
             Some(face) => {
                 let scaled = face.as_scaled(PxScale::from(pixels.max(1) as f32));
                 let (ascent, descent) = (scaled.ascent(), -scaled.descent());

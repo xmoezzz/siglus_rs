@@ -7,7 +7,7 @@
 //! list, [`derive_xor2_key`] recovers the key statistically from the
 //! scenarios themselves.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 const XOR_MASK: [u8; 256] = [
     0x8b, 0xe5, 0x5d, 0xc3, 0xa1, 0xe0, 0x30, 0x44, 0x00, 0x85, 0xc0, 0x74, 0x09, 0x5f, 0x5e, 0x33,
@@ -297,6 +297,62 @@ pub fn derive_xor2_key(codes: &[Vec<u8>]) -> Option<Xor2Key> {
     Some(Xor2Key { segments })
 }
 
+pub(crate) fn word(src: &[u8], offset: usize) -> Result<usize> {
+    let data = src
+        .get(offset..)
+        .and_then(|s| s.get(..4))
+        .context("truncated RealLive block")?;
+    Ok(u32::from_le_bytes(data.try_into().unwrap()) as usize)
+}
+
+/// Non-scenario blocks used by area maps and native save data. The
+/// PACK (407140) and length-prefixed (40A2C0) variants differ in flag
+/// order and distance bias. Both permit overlapping copies.
+pub(crate) fn unpack_resource(bytes: &[u8], limit: usize) -> anyhow::Result<Vec<u8>> {
+    use anyhow::ensure;
+    let pack = bytes.starts_with(b"PACK");
+    let (mut pos, end, size) = if pack {
+        (16, word(bytes, 12)?, word(bytes, 8)?)
+    } else {
+        (8, word(bytes, 0)?, word(bytes, 4)?)
+    };
+    ensure!(
+        size <= limit && end >= pos && end <= bytes.len() && size <= end.saturating_mul(9),
+        "invalid RealLive resource length"
+    );
+    let mut out = Vec::with_capacity(size);
+    let src = &bytes[..end];
+    while out.len() < size {
+        let flags = *src.get(pos).context("missing RealLive flags")?;
+        pos += 1;
+        for i in 0..8 {
+            if out.len() == size {
+                break;
+            }
+            let bit = if pack { 7 - i } else { i };
+            let byte = *src.get(pos).context("truncated RealLive resource")?;
+            pos += 1;
+            if flags & (1 << bit) != 0 {
+                out.push(byte);
+            } else {
+                let hi = *src.get(pos).context("short RealLive reference")?;
+                pos += 1;
+                let raw = u16::from_le_bytes([byte, hi]) as usize;
+                let distance = (raw >> 4) + usize::from(pack);
+                let count = (raw & 15) + 2;
+                ensure!(
+                    distance > 0 && distance <= out.len() && count <= size - out.len(),
+                    "invalid RealLive reference"
+                );
+                for _ in 0..count {
+                    out.push(out[out.len() - distance]);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +405,32 @@ mod tests {
         let mut again = vec![0u8; 1024];
         derived.apply(&mut again);
         assert_eq!(probe, again);
+    }
+
+    #[test]
+    fn resource_runs_overlap_with_each_flag_order_and_reject_invalid_distances() {
+        for pack in [false, true] {
+            let mut data = if pack {
+                b"PACK\0\0\0\0".to_vec()
+            } else {
+                12u32.to_le_bytes().to_vec()
+            };
+            data.extend_from_slice(&6u32.to_le_bytes());
+            if pack {
+                data.extend_from_slice(&20u32.to_le_bytes());
+            }
+            data.extend_from_slice(&[
+                if pack { 128 } else { 1 },
+                b'z',
+                if pack { 3 } else { 19 },
+                0,
+            ]);
+            assert_eq!(unpack_resource(&data, 6).unwrap(), b"zzzzzz");
+            assert!(unpack_resource(&data, 5).is_err());
+            let pos = data.len() - 2;
+            data[pos] = 35;
+            assert!(unpack_resource(&data, 6).is_err());
+            assert!(unpack_resource(&data[..pos], 6).is_err());
+        }
     }
 }

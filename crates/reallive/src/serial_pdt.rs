@@ -196,6 +196,15 @@ pub struct SerialPdts {
 }
 
 impl SerialPdts {
+    pub(crate) fn resume_after(&mut self, elapsed: u64) {
+        for slot in self.fg.values_mut().chain(self.bg.values_mut()) {
+            slot.start = slot.start.saturating_add(elapsed);
+            if let Some(Some(at)) = &mut slot.paused {
+                *at = at.saturating_add(elapsed);
+            }
+        }
+    }
+
     pub fn layer(&mut self, back: bool) -> &mut BTreeMap<i32, SerialPdt> {
         if back { &mut self.bg } else { &mut self.fg }
     }

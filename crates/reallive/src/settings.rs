@@ -30,6 +30,7 @@ pub mod syscom {
     pub const OPEN_MANUAL_PATH: i32 = 24;
     pub const SET_SKIP_MODE: i32 = 25;
     pub const AUTO_MODE: i32 = 26;
+    pub const READ_JUMP_CONTINUE: i32 = 27;
     pub const MENU_RETURN: i32 = 28;
     pub const EXIT_GAME: i32 = 29;
     pub const HIDE_MENU: i32 = 30;
@@ -63,6 +64,7 @@ pub mod syscom {
             OPEN_MANUAL_PATH => "マニュアル",
             SET_SKIP_MODE => "既読スキップ",
             AUTO_MODE => "オートモード",
+            READ_JUMP_CONTINUE => "既読文章の早送り継続",
             MENU_RETURN => "タイトルに戻る",
             EXIT_GAME => "ゲーム終了",
             HIDE_MENU => "メニューを閉じる",
@@ -132,6 +134,11 @@ pub struct Settings {
     pub message_no_wait: bool,
     /// Text only, text and voice, voice only.
     pub koe_mode: i32,
+    /// Indexed by the CtrlNo operand, not the #KOEONOFF switch group.
+    pub koe_control_volume: [u8; 64],
+    /// Normal, auto mode, and message replay respectively.
+    pub koe_speed_enabled: [bool; 3],
+    pub koe_speed_percent: i32,
     pub bgm_koe_fade: bool,
     pub bgm_koe_fade_vol: i32,
     /// BGM, KOE, PCM, SE volumes (0-255).
@@ -146,14 +153,22 @@ pub struct Settings {
     pub window_attr: WindowAttr,
     pub show_object: [bool; 2],
     pub show_weather: bool,
+    pub mmx: bool,
     pub classify_text: bool,
     pub generic: [i32; 2],
     /// 1 windowed, 0 full screen.
     pub screen_mode: i32,
     pub cursor_mono: bool,
     pub skip_animations: bool,
+    pub wheel_advances_text: bool,
+    pub keep_voice_on_advance: bool,
+    pub click_skips_wipe: bool,
+    pub skip_unread: bool,
+    pub hide_system_buttons: bool,
+    /// WAIT yields the real-time host thread, without changing its priority.
     pub low_priority: bool,
     pub confirm_save_load: bool,
+    /// SOUND keeps the primary stream running through idle intervals.
     pub reduce_distortion: bool,
     pub sound_quality: i32,
     /// Per-character voice switches (`SetUseKoe`), keyed by character id.
@@ -174,6 +189,9 @@ impl Settings {
             message_speed: exe.int_or("INIT_MESSAGE_SPEED", 30),
             message_no_wait: flag("INIT_MESSAGE_SPEED_MOD", false),
             koe_mode: exe.int_or("INIT_KOEMODE", 0),
+            koe_control_volume: [255; 64],
+            koe_speed_enabled: [false; 3],
+            koe_speed_percent: 200,
             bgm_koe_fade: flag("INIT_BGMKOEFADE", true),
             bgm_koe_fade_vol: exe.int_or("INIT_BGMKOEFADEVOL", 128),
             volume: [
@@ -199,6 +217,7 @@ impl Settings {
                 flag("INIT_OBJECT1_ONOFF_MOD", true),
                 flag("INIT_OBJECT2_ONOFF_MOD", true),
             ],
+            mmx: true,
             show_weather: flag("INIT_WEATHER_ONOFF_MOD", true),
             classify_text: flag("INIT_CLASSIFYTEXT_MOD", false),
             generic: [
@@ -208,11 +227,27 @@ impl Settings {
             screen_mode: exe.int_or("INIT_SCREENMODE", 1),
             cursor_mono: false,
             skip_animations: false,
+            wheel_advances_text: false,
+            keep_voice_on_advance: false,
+            click_skips_wipe: false,
+            skip_unread: false,
+            hide_system_buttons: false,
             low_priority: false,
             confirm_save_load: true,
             reduce_distortion: false,
-            sound_quality: 5,
-            use_koe: Default::default(),
+            sound_quality: crate::sound::default_mode(exe),
+            use_koe: exe
+                .filter("KOEONOFF.")
+                .filter_map(|entry| {
+                    let id = entry.key_number(1)?;
+                    let enabled = match *entry.key_parts().get(3)? {
+                        "ON" => true,
+                        "OFF" => false,
+                        _ => return None,
+                    };
+                    Some((id, enabled))
+                })
+                .collect(),
             waku_all: 0,
         }
     }
@@ -229,6 +264,8 @@ pub struct Syscom {
     pub skip_mode_allowed: bool,
     /// The main game's skip mode (`SetSkipMode`/`SetLocalSkipMode`).
     pub skip_mode: bool,
+    /// Arm automatic resumption on reaching already-read text.
+    pub read_jump_continue: bool,
 }
 
 impl Syscom {
@@ -247,6 +284,7 @@ impl Syscom {
             menu_enabled: exe.int("SYSCOM_USE") != Some(0),
             skip_mode_allowed: true,
             skip_mode: false,
+            read_jump_continue: false,
         }
     }
 

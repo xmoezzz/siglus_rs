@@ -1,10 +1,10 @@
 //! String functions (module 1:10).
 //!
 //! Strings are stored decoded. Lengths and offsets that RealLive measures
-//! in Shift-JIS bytes (`strlen`, `strpos`, `strcpy`'s count) are measured
+//! in Shift-JIS bytes (`strlen`, `strcpy`'s count) are measured
 //! in half-width cells here, which is the same number for Japanese text
 //! and stays meaningful for other encodings; character counts
-//! (`strcharlen`, `strsub`) count characters.
+//! (`strcharlen`, `strsub`, `strpos`, `strlpos`) count characters.
 
 use anyhow::{Result, bail};
 
@@ -21,11 +21,6 @@ pub fn truncate_cells(text: &str, cells: usize) -> String {
             used <= cells
         })
         .collect()
-}
-
-/// Cell offset of the character at char index `chars`.
-fn cells_before(text: &str, chars: usize) -> usize {
-    text.chars().take(chars).map(cell_width).sum()
 }
 
 /// Number formatting shared by the `itoa` family: `width` pads with
@@ -220,51 +215,47 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
             machine.set_target(dest, digit)?;
             machine.store = digits.len() as i32;
         }
-        // strpos / strlpos
+        // In 44EBA0 each step consumes one single- or double-byte character.
         (30 | 31, _) => {
             let haystack = machine.str_param(command, 0)?;
             let needle = machine.str_param(command, 1)?;
-            let found = if op.opcode == 30 {
+            let found = if needle.is_empty() {
+                None
+            } else if op.opcode == 30 {
                 haystack.find(&needle)
             } else {
                 haystack.rfind(&needle)
             };
-            machine.store = found.map_or(-1, |byte| {
-                cells_before(&haystack, haystack[..byte].chars().count()) as i32
-            });
+            machine.store = found.map_or(-1, |byte| haystack[..byte].chars().count() as i32);
         }
-        // STRFIND / STRFIND_REAL(s, first, last): the first string
-        // variable (strS) holding `s` (ignoring case, or exactly), written
-        // to both outputs; `store` is 1 when found. (Only the signature is
-        // known; this reading is a guess.)
+        // 522A11 / 522AFD: both references are inputs. Search from the
+        // smaller absolute index, including both ends. The native comparison
+        // skips Shift-JIS trail bytes while folding lowercase ASCII.
         (32 | 33, _) => {
             let needle = machine.str_param(command, 0)?;
-            let exact = command.op.opcode == 33;
-            let mut found = None;
-            for index in 0..crate::memory::BANK_SIZE as i32 {
-                let target = StrTarget {
-                    bank: crate::expr::bank::STR_S,
-                    index,
-                };
-                let value = machine.read_string(target)?;
-                let hit = if exact {
-                    value == needle
+            let first = machine.str_target_param(command, 1)?;
+            let last = machine.str_target_param(command, 2)?;
+            machine.store = -1;
+            if first.bank == last.bank && !needle.is_empty() {
+                let limit = if first.bank == crate::expr::bank::STR_K {
+                    16
                 } else {
-                    value.eq_ignore_ascii_case(&needle)
+                    crate::memory::BANK_SIZE as i32
                 };
-                if hit {
-                    found = Some(index);
-                    break;
+                let lo = first.index.min(last.index).max(0);
+                let hi = first.index.max(last.index).min(limit - 1);
+                for index in lo..=hi {
+                    let text = machine
+                        .memory
+                        .string(first.bank, index, &machine.frame().vars)?;
+                    if (op.opcode == 32 && text.eq_ignore_ascii_case(&needle)) || text == needle {
+                        machine.store = index;
+                        break;
+                    }
                 }
             }
-            for at in 1..command.params.len().min(3) {
-                let target = machine.int_target_param(command, at)?;
-                machine.set_target(target, found.unwrap_or(-1))?;
-            }
-            machine.store = i32::from(found.is_some());
         }
-        // STRCOPY_BUFSIZE(dest, src, size) / STRSET_BUFSIZE(buf, size): as
-        // if through a C buffer of `size` bytes (terminator included).
+        // STRCOPY_BUFSIZE / STRSET_BUFSIZE count payload bytes only.
         (40 | 41, _) => {
             let dest = machine.str_target_param(command, 0)?;
             let (text, size) = if command.op.opcode == 40 {
@@ -275,19 +266,8 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
             } else {
                 (machine.read_string(dest)?, machine.int_param(command, 1)?)
             };
-            let mut bytes = 0;
-            let fitted: String = text
-                .chars()
-                .take_while(|c| {
-                    bytes += if c.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(c) {
-                        1
-                    } else {
-                        2
-                    };
-                    bytes < size.max(1)
-                })
-                .collect();
-            set(machine, dest, fitted)?;
+            let fitted = machine.nls().prefix_bytes(&text, size.max(0) as usize);
+            set(machine, dest, fitted.to_owned())?;
         }
         // strout(s) / intout(n)
         (100, 0) => {

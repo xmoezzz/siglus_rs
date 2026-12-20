@@ -36,7 +36,16 @@ pub fn evaluate(machine: &mut Machine, select: &Select) -> Result<(Vec<Choice>, 
     let mut choices = Vec::new();
     let mut cursor = None;
     for (index, option) in select.options.iter().enumerate() {
-        let text = machine.eval_str(&option.text)?;
+        let text = match &option.text {
+            crate::expr::Expr::Complex(parts) => {
+                let mut label = String::new();
+                for part in parts {
+                    label.push_str(&machine.eval_str(part)?);
+                }
+                label
+            }
+            other => machine.eval_str(other)?,
+        };
         let mut choice = Choice {
             index,
             text,
@@ -45,6 +54,7 @@ pub fn evaluate(machine: &mut Machine, select: &Select) -> Result<(Vec<Choice>, 
             colour: None,
         };
         let mut hidden = false;
+        let mut wants_cursor = false;
         for condition in &option.conditions {
             let applies = match &condition.condition {
                 Some(expression) => machine.eval_int(expression)? != 0,
@@ -70,11 +80,16 @@ pub fn evaluate(machine: &mut Machine, select: &Select) -> Result<(Vec<Choice>, 
                     choice.blank = true;
                     choice.enabled = false;
                 }
-                select_effect::CURSOR => cursor = Some(choices.len()),
-                other => machine.note_unimplemented(format!("select effect {:?}", other as char)),
+                select_effect::CURSOR => wants_cursor = true,
+                other => machine.unsupported(format!("select effect {:?}", other as char))?,
             }
         }
         if !hidden {
+            // Conditions can follow CURSOR. Do not transfer focus to the
+            // next row, or past the last row, when HIDE removes this one.
+            if wants_cursor && choice.enabled {
+                cursor = Some(choices.len());
+            }
             choices.push(choice);
         }
     }
@@ -133,7 +148,13 @@ impl Selection {
         })
     }
 
-    fn step(&mut self, sys: &mut System) -> Step {
+    fn step(
+        &mut self,
+        sys: &mut System,
+        accept: bool,
+        down: &mut Option<usize>,
+        pointer_changed: bool,
+    ) -> Step {
         let count = self.items.len();
         let selectable = |items: &[Item], i: usize| items[i].choice.enabled;
         let move_by = |items: &[Item], from: Option<usize>, delta: isize| -> Option<usize> {
@@ -148,7 +169,7 @@ impl Selection {
         };
         let mouse = sys.input.mouse;
         let hovered = self.hit(sys, mouse).filter(|&i| selectable(&self.items, i));
-        if hovered.is_some() && hovered != self.highlighted {
+        if pointer_changed && hovered.is_some() && hovered != self.highlighted {
             sys.play_se(0);
             self.highlighted = hovered;
         }
@@ -176,14 +197,15 @@ impl Selection {
                     }
                 }
                 InputEvent::Press(Button::Left) => {
-                    self.pressed = true;
-                    if let Some(i) = hovered {
+                    *down = hovered.filter(|_| accept);
+                    self.pressed = down.is_some();
+                    if let Some(i) = *down {
                         self.highlighted = Some(i);
                     }
                 }
                 InputEvent::Release(Button::Left) => {
                     self.pressed = false;
-                    if let Some(i) = hovered {
+                    if let Some(i) = down.take().filter(|&i| Some(i) == hovered && accept) {
                         result = Step::Chosen(i);
                     }
                 }
@@ -345,6 +367,12 @@ pub struct SelectOp {
     selection: Selection,
     /// `select_w`: the window to restore afterwards.
     restore_window: Option<usize>,
+    opcode: u16,
+    ready_at: u64,
+    last_pointer: Option<(i32, i32)>,
+    down: Option<usize>,
+    // Selected item, next 50 ms tick and number of half-cycles remaining.
+    flash: Option<(usize, u64, i32)>,
 }
 
 impl SelectOp {
@@ -354,15 +382,35 @@ impl SelectOp {
         items: Vec<Item>,
         cursor: Option<usize>,
         restore_window: Option<usize>,
+        opcode: u16,
+        move_mouse: bool,
     ) -> Self {
         let sys = &mut machine.sys;
         // Skip mode stops at choices.
         sys.syscom.skip_mode = false;
         let highlighted = cursor.or_else(|| items.iter().position(|item| item.choice.enabled));
+        // 4B0480 places the pointer half a row height from the left.
+        if move_mouse && let Some(i) = highlighted {
+            let origin = match layout {
+                Layout::Window(window) => {
+                    let r = textout::geometry(sys, window).text;
+                    (r.x, r.y)
+                }
+                Layout::Buttons(_) => (0, 0),
+            };
+            let r = items[i].rect;
+            sys.input.mouse = (origin.0 + r.x + r.h.min(r.w) / 2, origin.1 + r.y + r.h / 2);
+            sys.warp_cursor = Some(sys.input.mouse);
+        }
+        let wait = if selection_switch(sys, 222) {
+            sys.gameexe.int_or("SEL_WAIT", 0).clamp(0, 5000)
+        } else {
+            0
+        };
         let selection = Selection {
             layout,
             items,
-            highlighted: if sys.input.key_mouse || cursor.is_some() {
+            highlighted: if move_mouse || sys.input.key_mouse || cursor.is_some() {
                 highlighted
             } else {
                 None
@@ -373,8 +421,51 @@ impl SelectOp {
         Self {
             selection,
             restore_window,
+            opcode,
+            ready_at: sys.now().saturating_add(wait as u64),
+            last_pointer: None,
+            down: None,
+            flash: None,
         }
     }
+
+    fn finish(&self, sys: &mut System) {
+        sys.selection = None;
+        let close = selection_switch(sys, 226);
+        if close && matches!(self.opcode % 10, 0 | 2) {
+            for index in 0..sys.text.states.len() {
+                textout::close_window(sys, index);
+            }
+        }
+        if let Some(restore) = self.restore_window {
+            sys.text.active = restore;
+        }
+        sys.gfx.refresh_requested = true;
+    }
+}
+
+pub(crate) fn selection_switch(sys: &System, op: u16) -> bool {
+    let (key, default) = match op {
+        220 => ("SEL_FLUSH_USE", 0),
+        222 => ("SEL_WAIT_USE", 0),
+        224 => ("SEL_MOUSESET", 0),
+        226 => ("SEL_WINDOWCLOSE", 1),
+        230 => ("SEL_WINDOWCLEAR", 1),
+        _ => unreachable!(),
+    };
+    sys.remembered
+        .get(&op)
+        .copied()
+        .unwrap_or_else(|| sys.gameexe.int_or(key, default))
+        != 0
+}
+
+fn buttons_hidden(sys: &System) -> bool {
+    sys.gfx.ccom_hide_buttons
+        || sys
+            .remembered
+            .get(&(crate::modules::sys_max::CCOM_SWITCHES + 3))
+            == Some(&0)
 }
 
 impl LongOp for SelectOp {
@@ -383,10 +474,52 @@ impl LongOp for SelectOp {
             crate::backlog::handle_input(&mut machine.sys);
             return Ok(false);
         }
-        let step = self.selection.step(&mut machine.sys);
-        machine.sys.selection = Some(self.selection.clone());
+        let sys = &mut machine.sys;
+        let now = sys.now();
+        if let Some((item, next, left)) = &mut self.flash {
+            sys.input.events.clear();
+            if now >= *next {
+                // 4B0C20 flips the highlight once per tick and restores
+                // it before returning control to the script.
+                *next = now.saturating_add(50);
+                *left -= 1;
+                if *left <= 0 {
+                    self.finish(sys);
+                    return Ok(true);
+                }
+                self.selection.highlighted = (*left % 2 == 1).then_some(*item);
+                sys.selection = Some(self.selection.clone());
+                sys.gfx.refresh_requested = true;
+            }
+            return Ok(false);
+        }
+        if matches!(self.selection.layout, Layout::Buttons(_)) && buttons_hidden(sys) {
+            self.down = None;
+            self.selection.pressed = false;
+            sys.input.events.clear();
+            return Ok(false);
+        }
+        let pointer = sys.input.mouse;
+        let old = self.last_pointer.replace(pointer);
+        if old.is_some_and(|p| p != pointer) {
+            self.ready_at = now;
+        }
+        let ready = now >= self.ready_at;
+        let step = self
+            .selection
+            .step(sys, ready, &mut self.down, old != Some(pointer));
+        sys.gfx.refresh_requested = true;
+        sys.selection = Some(self.selection.clone());
+        if !ready {
+            return Ok(false);
+        }
         match step {
             Step::Continue => Ok(false),
+            Step::Menu if (10..=13).contains(&self.opcode) => {
+                machine.store = -1;
+                self.finish(&mut machine.sys);
+                Ok(true)
+            }
             Step::Menu => {
                 if !crate::modules::menu::invoke_cancel_call(machine)? {
                     crate::modules::menu::open_context_menu(machine)?;
@@ -396,7 +529,6 @@ impl LongOp for SelectOp {
             Step::Chosen(i) => {
                 let choice = self.selection.items[i].choice.clone();
                 machine.sys.play_se(1);
-                machine.sys.selection = None;
                 if machine.selpoint_auto {
                     crate::save::remember_selection(machine);
                 }
@@ -411,14 +543,17 @@ impl LongOp for SelectOp {
                     .lines
                     .push(format!("→ {}", choice.text));
                 sys.text.commit_page();
-                match (&self.selection.layout, self.restore_window) {
-                    (Layout::Window(window), Some(restore)) => {
-                        textout::close_window(sys, *window);
-                        sys.text.active = restore;
-                    }
-                    (Layout::Window(window), None) => textout::clear_window(sys, *window),
-                    _ => {}
+                let count = sys.gameexe.int_or("SEL_FLUSH_CNT", 0).clamp(0, 20);
+                if matches!(self.selection.layout, Layout::Window(_))
+                    && count > 0
+                    && selection_switch(sys, 220)
+                {
+                    self.selection.highlighted = Some(i);
+                    sys.selection = Some(self.selection.clone());
+                    self.flash = Some((i, now.saturating_add(50), 2 * count + 1));
+                    return Ok(false);
                 }
+                self.finish(sys);
                 Ok(true)
             }
         }
@@ -431,6 +566,14 @@ impl LongOp for SelectOp {
 
 /// `select` / `select_w`: options in a text window.
 pub fn window_select(machine: &mut Machine, select: &Select, separate_window: bool) -> Result<()> {
+    script_select(machine, select, if separate_window { 0 } else { 1 })
+}
+
+pub(crate) fn script_select(machine: &mut Machine, select: &Select, opcode: u16) -> Result<()> {
+    if opcode % 10 >= 2 {
+        return button_select_variant(machine, select, opcode);
+    }
+    let separate_window = opcode % 10 == 0;
     let (choices, cursor) = evaluate(machine, select)?;
     let active = machine.sys.text.active;
     let mut restore = None;
@@ -450,19 +593,38 @@ pub fn window_select(machine: &mut Machine, select: &Select, separate_window: bo
                     textout::close_window(&mut machine.sys, index);
                 }
             }
-            textout::clear_window(&mut machine.sys, window);
             machine.sys.text.active = window;
         }
     }
+    if selection_switch(&machine.sys, 230) {
+        textout::clear_window(&mut machine.sys, window);
+    }
+    let move_mouse = machine
+        .gameexe
+        .int(&format!("WINDOW.{window:03}.SELCOM_MOUSESET"))
+        .filter(|&v| v != -1)
+        .map_or_else(|| selection_switch(&machine.sys, 224), |v| v != 0);
     textout::open_window(&mut machine.sys, window);
     let items = lay_out_in_window(&mut machine.sys, window, choices);
-    let op = SelectOp::new(machine, Layout::Window(window), items, cursor, restore);
+    let op = SelectOp::new(
+        machine,
+        Layout::Window(window),
+        items,
+        cursor,
+        restore,
+        opcode,
+        move_mouse,
+    );
     machine.push_long_op(Box::new(op));
     Ok(())
 }
 
 /// `select_s`: `#SELBTN` buttons.
 pub fn button_select(machine: &mut Machine, select: &Select) -> Result<()> {
+    button_select_variant(machine, select, 2)
+}
+
+fn button_select_variant(machine: &mut Machine, select: &Select, opcode: u16) -> Result<()> {
     let (choices, cursor) = evaluate(machine, select)?;
     let requested = match &select.window {
         Some(expression) => machine.eval_int(expression)?,
@@ -479,7 +641,20 @@ pub fn button_select(machine: &mut Machine, select: &Select) -> Result<()> {
         0
     };
     let (style, items) = lay_out_buttons(&mut machine.sys, set, choices);
-    let op = SelectOp::new(machine, Layout::Buttons(style), items, cursor, None);
+    let move_mouse = machine
+        .gameexe
+        .int(&format!("SELBTN.{set:03}.MOUSESET"))
+        .filter(|&v| v != -1)
+        .map_or_else(|| selection_switch(&machine.sys, 224), |v| v != 0);
+    let op = SelectOp::new(
+        machine,
+        Layout::Buttons(style),
+        items,
+        cursor,
+        None,
+        opcode,
+        move_mouse,
+    );
     machine.push_long_op(Box::new(op));
     Ok(())
 }
@@ -537,7 +712,7 @@ pub fn draw_window_items(
 
 /// Draws `#SELBTN` buttons.
 pub fn draw_buttons(sys: &mut System, frame: &mut Surface) {
-    if sys.gfx.ccom_hide_buttons {
+    if buttons_hidden(sys) {
         return;
     }
     let Some(selection) = sys.selection.clone() else {
@@ -605,6 +780,7 @@ pub fn draw_buttons(sys: &mut System, frame: &mut Surface) {
 /// `select_objbtn(group)`: waits for a click on a button object.
 #[derive(Debug)]
 pub struct ObjectButtonSelect {
+    pub(crate) latch: bool,
     group: i32,
     cancelable: bool,
     hovered: Option<(ObjectRef, i32)>,
@@ -616,6 +792,7 @@ impl ObjectButtonSelect {
         Self {
             group,
             cancelable,
+            latch: false,
             hovered: None,
             pressed: false,
         }
@@ -694,11 +871,51 @@ fn set_button_state(sys: &mut System, reference: ObjectRef, state: i32) {
     }
 }
 
+/// Reset even hidden buttons. Hit testing deliberately excludes them.
+pub(crate) fn reset_buttons(sys: &mut System, group: Option<i32>) {
+    fn reset(o: &mut crate::object::Object, group: Option<i32>) {
+        let b = &mut o.params.button;
+        if b.is_button != 0 && group.is_none_or(|g| g == b.group) {
+            b.state = 0;
+        }
+        if let Some(ObjectData::Parent(children)) = &mut o.data {
+            for child in children.iter_mut().flatten() {
+                reset(child, group);
+            }
+        }
+    }
+    for o in sys.gfx.fg.iter_mut().flatten() {
+        reset(o, group);
+    }
+    for (i, saved) in sys.button_groups.iter_mut().enumerate() {
+        if group.is_none_or(|g| g == i as i32) {
+            *saved = None;
+        }
+    }
+    if let Some(p) = sys
+        .polled_buttons
+        .as_mut()
+        .filter(|p| group.is_none_or(|g| g == p.group))
+    {
+        *p = PolledButtons {
+            group: p.group,
+            right_click: p.right_click,
+            latch: p.latch,
+            cancel_sound: p.cancel_sound,
+            ..Default::default()
+        };
+    }
+    sys.gfx.dirty = true;
+}
+
 /// `select_btnobjstart`..`select_btnobjend`: a button-object selection
 /// the script polls (`select_btnobjnow_hit`, `select_btnobjnow_decide`)
 /// instead of waiting for it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PolledButtons {
+    pub(crate) latch: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) cancel_sound: Option<i32>,
     pub group: i32,
     hovered: Option<(ObjectRef, i32)>,
     /// The button held down, and whether with the right button.
@@ -720,6 +937,23 @@ impl PolledButtons {
 
     /// Per frame: hover highlighting and clicks.
     pub fn update(&mut self, sys: &mut System) {
+        if self.latch {
+            if self.decided.is_some() || self.cancelled {
+                return;
+            }
+            if sys.input.events.iter().any(|e| {
+                matches!(e, InputEvent::KeyDown(Key::Escape))
+                    || (!self.right_click && matches!(e, InputEvent::Press(Button::Right)))
+            }) {
+                self.cancelled = true;
+                self.pushed = None;
+                self.finish(sys);
+                if let Some(sound) = self.cancel_sound {
+                    sys.play_se(sound);
+                }
+                return;
+            }
+        }
         let hit = hit_button(sys, self.group);
         if hit != self.hovered {
             if let Some((slot, _)) = self.hovered {
@@ -758,8 +992,10 @@ impl PolledButtons {
             if matches!(event, InputEvent::Press(_)) {
                 set_button_state(sys, slot, 2);
                 self.pushed = Some((slot, number, right));
-            } else if self.decided.is_none() {
-                set_button_state(sys, slot, 1);
+            } else if self.decided.is_none()
+                && (!self.latch || self.pushed == Some((slot, number, right)))
+            {
+                set_button_state(sys, slot, if self.latch { 2 } else { 1 });
                 sys.play_se(1);
                 self.pushed = None;
                 self.decided = Some((number, right));
@@ -781,8 +1017,17 @@ impl PolledButtons {
         }
     }
 
-    /// Collects a click (`None`: with either button), or -1.
+    /// Max keeps the result until SELBTNOBJINIT. Older scripts consume it.
     pub fn take_decided(&mut self, right: Option<bool>) -> i32 {
+        if self.latch {
+            if self.cancelled {
+                return -1;
+            }
+            return self
+                .decided
+                .filter(|(_, r)| right.is_none_or(|want| want == *r))
+                .map_or(-2, |(number, _)| number);
+        }
         match self.decided {
             Some((number, r)) if right.is_none_or(|want| want == r) => {
                 self.decided = None;
@@ -804,6 +1049,9 @@ impl ObjectButtonSelect {
     fn update(&mut self, sys: &mut System) -> Option<i32> {
         let hit = hit_button(sys, self.group);
         if hit != self.hovered {
+            if self.latch {
+                self.pressed = false;
+            }
             if let Some((slot, _)) = self.hovered {
                 set_button_state(sys, slot, 0);
             }
@@ -825,9 +1073,11 @@ impl ObjectButtonSelect {
                     }
                 }
                 InputEvent::Release(Button::Left) => {
-                    self.pressed = false;
-                    if let Some((slot, number)) = hit {
-                        set_button_state(sys, slot, 0);
+                    let pressed = std::mem::take(&mut self.pressed);
+                    if let Some((slot, number)) = hit
+                        && (pressed || !self.latch)
+                    {
+                        set_button_state(sys, slot, if self.latch { 2 } else { 0 });
                         result = Some(number);
                     }
                 }
@@ -847,7 +1097,9 @@ impl ObjectButtonSelect {
             if number >= 0 {
                 sys.play_se(1);
             }
-            if let Some((reference, _)) = self.hovered.take() {
+            if let Some((reference, _)) = self.hovered.take()
+                && (!self.latch || number < 0)
+            {
                 set_button_state(sys, reference, 0);
             }
         }

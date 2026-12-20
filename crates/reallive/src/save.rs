@@ -4,15 +4,20 @@
 //! call stack, and the state of each subsystem in named sections. The
 //! global file stores global memory, read-text flags and settings.
 
+mod native;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::bytecode::Command;
 use crate::expr::Expr;
+use crate::graphics::ObjectRef;
 use crate::machine::{Frame, FrameKind, Machine};
 use crate::memory::{LocalMemory, Memory};
+use crate::object::{OBJECT_COUNT, ObjectData};
 use crate::serial::{Reader, Writer, fill};
+use crate::surface::Surface;
 
 const SLOT_MAGIC: &[u8; 8] = b"RLRSSAV1";
 const GLOBAL_MAGIC: &[u8; 8] = b"RLRSGLB1";
@@ -136,6 +141,7 @@ pub fn serialize_slot(machine: &Machine) -> Vec<u8> {
         w.bool(machine.sys.syscom.skip_mode);
     });
     machine.save_subsystems(&mut w);
+    write_object_thumbnails(&mut w, &machine.sys.gfx.snapshot);
     let extra = SlotExtra {
         message: current_message(machine),
         ..SlotExtra::default()
@@ -170,16 +176,109 @@ fn thumbnail_of(screen: &crate::surface::Surface) -> crate::surface::Surface {
 /// The picture saved with slot `slot` (`OBJ*LOADTHUMBNAIL`).
 pub fn slot_thumbnail(machine: &Machine, slot: i32) -> Option<crate::surface::Surface> {
     let bytes = slot_bytes(machine, slot)?;
+    if !bytes.starts_with(SLOT_MAGIC) {
+        return native::Slot::parse(machine, &bytes).ok()?.thumbnail().ok();
+    }
     let sections = slot_sections(&bytes).ok()?;
     let (_, body) = sections.into_iter().find(|(name, _)| name == "thumbnail")?;
     let mut r = Reader::new(body);
-    let (width, height) = (r.i32().ok()?, r.i32().ok()?);
-    let rgba = r.bytes().ok()?.to_vec();
-    (rgba.len() == (width.max(0) * height.max(0) * 4) as usize).then_some(crate::surface::Surface {
+    let image = read_picture(&mut r).ok()?;
+    r.is_empty().then_some(image)
+}
+
+fn read_picture(r: &mut Reader) -> Result<Surface> {
+    let width = r.i32()?;
+    let height = r.i32()?;
+    let rgba = r.bytes()?;
+    // Surface uses signed pixel offsets. Reject invalid dimensions before
+    // allocating or letting them wrap to a plausible byte count.
+    anyhow::ensure!(
+        width > 0
+            && height > 0
+            && width
+                .checked_mul(height)
+                .and_then(|n| n.checked_mul(4))
+                .is_some_and(|n| n as usize == rgba.len()),
+        "reallive: invalid thumbnail dimensions"
+    );
+    Ok(Surface {
         width,
         height,
-        rgba,
+        rgba: rgba.to_vec(),
     })
+}
+
+// LOADTHUMBNAIL creates a snapshot, not a reference to a live save slot.
+// RLRSSAV1 readers ignore unknown sections. Keep the original graphics
+// layout and store captured pixels by layer/object/child, since two loads
+// of the same slot can refer to different pictures.
+const PICTURES: &str = "object-thumbnails-v1";
+
+fn write_object_thumbnails(w: &mut Writer, snapshot: &crate::graphics::GraphicsSnapshot) {
+    let mut pictures = Writer::new();
+    let mut write = |bg, buf: usize, child: i32, data: &Option<ObjectData>| {
+        let Some(ObjectData::File { name, image }) = data else {
+            return;
+        };
+        let Some(slot) = thumbnail_number(name) else {
+            return;
+        };
+        pictures.bool(bg);
+        pictures.i32(buf as i32);
+        pictures.i32(child);
+        pictures.i32(slot);
+        pictures.i32(image.width());
+        pictures.i32(image.height());
+        pictures.bytes(&image.surface.rgba);
+    };
+    for (bg, layer) in [(false, &snapshot.fg), (true, &snapshot.bg)] {
+        for (buf, object) in layer.iter().enumerate() {
+            let Some(object) = object else { continue };
+            if let Some(ObjectData::Parent(children)) = &object.data {
+                for (index, child) in children.iter().enumerate() {
+                    if let Some(child) = child {
+                        write(bg, buf, index as i32, &child.data);
+                    }
+                }
+            } else {
+                write(bg, buf, -1, &object.data);
+            }
+        }
+    }
+    if !pictures.bytes.is_empty() {
+        w.str(PICTURES);
+        w.bytes(&pictures.bytes);
+    }
+}
+
+pub(crate) fn thumbnail_number(name: &str) -> Option<i32> {
+    name.strip_prefix("#thumbnail")?.parse().ok()
+}
+
+fn read_object_thumbnails(bytes: &[u8]) -> Result<Vec<(ObjectRef, i32, Surface)>> {
+    let mut r = Reader::new(bytes);
+    let mut pictures = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    while !r.is_empty() {
+        let bg = r.u8()?;
+        let buf = r.i32()?;
+        let child = r.i32()?;
+        let slot = r.i32()?;
+        anyhow::ensure!(
+            bg <= 1
+                && (0..OBJECT_COUNT as i32).contains(&buf)
+                && (-1..OBJECT_COUNT as i32).contains(&child)
+                && seen.insert((bg, buf, child)),
+            "reallive: invalid thumbnail object"
+        );
+        let target = ObjectRef {
+            bg: bg != 0,
+            buf,
+            child: (child >= 0).then_some(child),
+        };
+        pictures.push((target, slot, read_picture(&mut r)?));
+    }
+    Ok(pictures)
 }
 
 /// What RealLiveMax keeps with a save besides the game: three comments,
@@ -217,6 +316,9 @@ pub fn current_message(machine: &Machine) -> String {
 
 pub fn slot_extra(machine: &Machine, slot: i32) -> Option<SlotExtra> {
     let bytes = slot_bytes(machine, slot)?;
+    if !bytes.starts_with(SLOT_MAGIC) {
+        return Some(native::Slot::parse(machine, &bytes).ok()?.extra());
+    }
     let sections = slot_sections(&bytes).ok()?;
     match sections.into_iter().find(|(name, _)| name == "extra") {
         Some((_, body)) => SlotExtra::read(&mut Reader::new(body)).ok(),
@@ -224,7 +326,23 @@ pub fn slot_extra(machine: &Machine, slot: i32) -> Option<SlotExtra> {
     }
 }
 
+fn ensure_writable(machine: &Machine, slot: i32) -> Result<()> {
+    let protected = if let Some(bytes) = machine.saved_in_memory.get(&slot) {
+        !bytes.starts_with(SLOT_MAGIC)
+    } else if machine.sys.options.persist && game_fs::is_file(slot_path(machine, slot)) {
+        game_fs::read_head(slot_path(machine, slot), SLOT_MAGIC.len()) != SLOT_MAGIC.as_slice()
+    } else {
+        false
+    };
+    anyhow::ensure!(
+        !protected,
+        "reallive: refusing to modify foreign or original save {slot}"
+    );
+    Ok(())
+}
+
 fn write_slot_bytes(machine: &mut Machine, slot: i32, bytes: Vec<u8>) -> Result<()> {
+    ensure_writable(machine, slot)?;
     if !machine.sys.options.persist {
         machine.saved_in_memory.insert(slot, bytes);
         return Ok(());
@@ -253,6 +371,7 @@ pub fn set_slot_extra(machine: &mut Machine, slot: i32, extra: &SlotExtra) -> Re
 
 /// `DELETE_SAVEDATA`.
 pub fn delete_slot(machine: &mut Machine, slot: i32) -> Result<()> {
+    ensure_writable(machine, slot)?;
     machine.saved_in_memory.remove(&slot);
     let path = slot_path(machine, slot);
     if machine.sys.options.persist && game_fs::is_file(&path) {
@@ -263,6 +382,8 @@ pub fn delete_slot(machine: &mut Machine, slot: i32) -> Result<()> {
 
 /// `COPY_SAVEDATA` / `SWAP_SAVEDATA`.
 pub fn copy_slot(machine: &mut Machine, from: i32, to: i32, swap: bool) -> Result<()> {
+    ensure_writable(machine, from)?;
+    ensure_writable(machine, to)?;
     let source = slot_bytes(machine, from);
     let dest = slot_bytes(machine, to);
     match source {
@@ -280,7 +401,30 @@ pub fn copy_slot(machine: &mut Machine, from: i32, to: i32, swap: bool) -> Resul
 
 /// The header of a slot, saved to disk or kept in memory.
 pub fn any_slot_header(machine: &Machine, slot: i32) -> Option<SaveHeader> {
-    read_header(&slot_bytes(machine, slot)?).ok()
+    slot_listing(machine, slot).0
+}
+
+/// Read each slot once when building the menu. A foreign, unreadable or
+/// damaged slot is never an empty destination, even without a usable title.
+pub(crate) fn slot_listing(machine: &Machine, slot: i32) -> (Option<SaveHeader>, bool) {
+    let Some(bytes) = slot_bytes(machine, slot) else {
+        return (
+            None,
+            machine.sys.options.persist && game_fs::is_file(slot_path(machine, slot)),
+        );
+    };
+    if bytes.starts_with(SLOT_MAGIC) {
+        let header = read_header(&bytes).ok();
+        let disabled = header.is_none();
+        (header, disabled)
+    } else {
+        (
+            native::Slot::parse(machine, &bytes)
+                .and_then(|s| s.header())
+                .ok(),
+            true,
+        )
+    }
 }
 
 fn slot_sections(bytes: &[u8]) -> Result<Vec<(String, &[u8])>> {
@@ -311,13 +455,15 @@ pub fn read_header(bytes: &[u8]) -> Result<SaveHeader> {
 }
 
 pub fn slot_header(machine: &Machine, slot: i32) -> Option<SaveHeader> {
-    let bytes = game_fs::read(slot_path(machine, slot)).ok()?;
-    read_header(&bytes).ok()
+    any_slot_header(machine, slot)
 }
 
 /// The local memory stored in a slot (`GetSaveFlag`).
 pub fn slot_memory(machine: &Machine, slot: i32) -> Option<LocalMemory> {
-    let bytes = game_fs::read(slot_path(machine, slot)).ok()?;
+    let bytes = slot_bytes(machine, slot)?;
+    if !bytes.starts_with(SLOT_MAGIC) {
+        return native::Slot::parse(machine, &bytes).ok()?.memory().ok();
+    }
     let sections = slot_sections(&bytes).ok()?;
     let (_, body) = sections.into_iter().find(|(name, _)| name == "memory")?;
     let mut local = LocalMemory::default();
@@ -340,6 +486,7 @@ pub fn save_slot(machine: &mut Machine, slot: i32) -> Result<()> {
 }
 
 fn save_slot_inner(machine: &mut Machine, slot: i32) -> Result<()> {
+    ensure_writable(machine, slot)?;
     if !machine.sys.options.persist {
         machine
             .saved_in_memory
@@ -360,16 +507,35 @@ fn slot_bytes(machine: &Machine, slot: i32) -> Option<Vec<u8>> {
     if let Some(bytes) = machine.saved_in_memory.get(&slot) {
         return Some(bytes.clone());
     }
+    if !machine.sys.options.persist {
+        return None;
+    }
     game_fs::read(slot_path(machine, slot)).ok()
 }
 
 pub fn slot_exists(machine: &Machine, slot: i32) -> bool {
-    machine.saved_in_memory.contains_key(&slot) || game_fs::is_file(slot_path(machine, slot))
+    slot_header(machine, slot).is_some()
 }
 
 /// Restores a serialized game. Execution resumes at the savepoint.
 pub fn restore(machine: &mut Machine, bytes: &[u8]) -> Result<()> {
+    if !bytes.starts_with(SLOT_MAGIC) {
+        native::Slot::parse(machine, bytes)?;
+        bail!(
+            "reallive: v10002 native slots support queries only, full scene restore is unavailable"
+        );
+    }
     let sections = slot_sections(bytes)?;
+    let mut extra = sections.iter().filter(|(name, _)| name == PICTURES);
+    let pictures = extra
+        .next()
+        .map(|(_, bytes)| read_object_thumbnails(bytes))
+        .transpose()?
+        .unwrap_or_default();
+    anyhow::ensure!(
+        extra.next().is_none(),
+        "reallive: duplicate thumbnail section"
+    );
     let mut local = LocalMemory::default();
     let mut stack = None;
     for (name, body) in &sections {
@@ -392,6 +558,21 @@ pub fn restore(machine: &mut Machine, bytes: &[u8]) -> Result<()> {
     machine.stack = stack;
     machine.halted = false;
     machine.load_subsystems(&sections)?;
+    for (target, slot, surface) in pictures {
+        let gfx = &mut machine.sys.gfx;
+        // Never create an object from a stale attachment or overwrite a
+        // different kind of object.
+        if let Some(ObjectData::File { name, .. }) =
+            gfx.object(target).and_then(|o| o.data.as_ref())
+            && thumbnail_number(name) == Some(slot)
+        {
+            let image = std::rc::Rc::new(crate::image::Image::from_surface(surface));
+            gfx.object_mut(target)?.data = Some(ObjectData::File {
+                name: format!("#thumbnail{slot}"),
+                image,
+            });
+        }
+    }
     machine.mark_savepoint();
     machine.just_loaded = true;
     Ok(())
@@ -470,9 +651,40 @@ pub fn load_global(machine: &mut Machine) -> Result<()> {
     Ok(())
 }
 
+/// Amend only the stored local flags, retaining the original stack, graphics
+/// and variable-sized sections of the in-memory selection snapshot.
+pub(crate) fn edit_selection_memory(
+    bytes: &mut Vec<u8>,
+    update: impl FnOnce(&mut LocalMemory) -> Result<()>,
+) -> Result<()> {
+    let sections = slot_sections(bytes)?;
+    let mut local = LocalMemory::default();
+    let body = sections
+        .iter()
+        .find(|(name, _)| name == "memory")
+        .ok_or_else(|| anyhow!("reallive: selection missing memory"))?
+        .1;
+    read_local(&mut Reader::new(body), &mut local)?;
+    update(&mut local)?;
+    let mut w = Writer::new();
+    w.bytes.extend_from_slice(SLOT_MAGIC);
+    for (name, body) in sections {
+        if name == "memory" {
+            w.section("memory", |w| write_local(w, &local));
+        } else {
+            w.str(&name);
+            w.bytes(body);
+        }
+    }
+    *bytes = w.bytes;
+    Ok(())
+}
+
 /// Saves the selection point for `ReturnPrevSelect`.
 pub fn remember_selection(machine: &mut Machine) {
-    machine.previous_selection = Some(serialize_slot(machine));
+    if machine.special.is_none() && !machine.memory.has_dynamic() {
+        machine.previous_selection = Some(serialize_slot(machine));
+    }
 }
 
 /// `ReturnPrevSelect`: returns true when a jump took place.
@@ -511,13 +723,7 @@ pub fn sys_query(machine: &mut Machine, command: &Command) -> Result<()> {
         return Ok(());
     }
     if opcode == 1414 {
-        let Some(local) = slot_bytes(machine, slot).and_then(|bytes| {
-            let sections = slot_sections(&bytes).ok()?;
-            let (_, body) = sections.into_iter().find(|(name, _)| name == "memory")?;
-            let mut local = LocalMemory::default();
-            read_local(&mut Reader::new(body), &mut local).ok()?;
-            Some(local)
-        }) else {
+        let Some(local) = slot_memory(machine, slot) else {
             machine.store = 0;
             return Ok(());
         };
@@ -572,7 +778,7 @@ pub fn sys_query(machine: &mut Machine, command: &Command) -> Result<()> {
         machine.store = 1;
         return Ok(());
     }
-    let header = slot_bytes(machine, slot).and_then(|bytes| read_header(&bytes).ok());
+    let header = slot_header(machine, slot);
     let Some(header) = header else {
         machine.store = 0;
         return Ok(());
@@ -627,6 +833,9 @@ impl Machine {
     /// Clears execution and presentation state before a load or a return
     /// to the menu.
     pub fn reset_for_load(&mut self) {
+        crate::modules::special::discard(self);
+        self.sys.in_menu = false;
+        self.memory.clear_dynamic();
         self.clear_long_ops();
         self.in_interrupt = false;
         self.sys.reset_presentation();

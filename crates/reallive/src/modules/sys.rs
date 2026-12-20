@@ -47,6 +47,9 @@ pub fn dispatch_event_loop(machine: &mut Machine, command: &Command) -> Result<N
             let op = crate::ui::MessageBox::new(title, message, command.op.overload == 1);
             machine.push_long_op(Box::new(op));
         }
+        op @ (1000 | 1010 | 1100..=1102) if machine.profile == crate::engine::Profile::Max => {
+            super::special::ready(machine, op)
+        }
         // ShowBackground: hide the text windows until a click.
         1000 => crate::modules::msg::show_background(machine)?,
         1100 => machine.sys.syscom.skip_mode = true,
@@ -78,18 +81,7 @@ pub fn dispatch_event_loop(machine: &mut Machine, command: &Command) -> Result<N
                 }
             }
         }
-        // CCOM_LOCAL_FLAG_EXCOPY(var): copies the variable's value at the
-        // last savepoint into it (what a load would restore).
-        2000 => {
-            for index in 0..command.params.len() {
-                let target = machine.int_target_param(command, index)?;
-                if let IntTarget::Mem(reference) = target {
-                    if let Some(value) = machine.memory.savepoint_int(reference) {
-                        machine.set_target(target, value)?;
-                    }
-                }
-            }
-        }
+        2000..=2005 => super::special::copy_local(machine, command)?,
         // CHECK_JUST_AFTER_LOAD
         3001 => machine.store = i32::from(std::mem::take(&mut machine.just_loaded)),
         _ => return crate::modules::sys_max::event_loop(machine, command),
@@ -413,6 +405,11 @@ fn set_attr_component(attr: &mut WindowAttr, component: usize, value: i32) {
 pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
     let op = command.op;
     let now = machine.sys.now();
+    if machine.profile == crate::engine::Profile::Max
+        && matches!(op.opcode, 101 | 104 | 106 | 131 | 132)
+    {
+        machine.sys.mouse_clear();
+    }
     match op.opcode {
         // title(text)
         0 => machine.sys.title = machine.str_param(command, 0)?,
@@ -486,7 +483,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         // KEYWAIT: until a click or key.
         106 => {
-            let wait = Wait::event(WaitEvent::None).cancellable();
+            let wait = Wait::event(WaitEvent::None).cancellable().unskippable();
             machine.push_long_op(Box::new(wait));
         }
         // CLEAR_KEYTABLE([code...]): forget presses (of those keys).
@@ -521,7 +518,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
             write_consecutive(machine, target, &values)?;
         }
         // FlushClick
-        130 => machine.sys.input.flush_clicks(),
+        130 => machine.sys.mouse_clear(),
         // GetClick(x, y) / WaitClick(time, x, y)
         131 => {
             let x = machine.int_target_param(command, 0)?;
@@ -560,10 +557,16 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         335 => machine.sys.read_jump_cancel = true,
         336 => machine.sys.read_jump_cancel = false,
         // SET_CTRLKEY_ENABLE / SET_CTRLKEY_DISENABLE
-        358 => machine.sys.ctrl_key_skip = true,
-        359 => machine.sys.ctrl_key_skip = false,
+        358 => machine.sys.ctrl_enabled = true,
+        359 => machine.sys.ctrl_enabled = false,
         // SET_P_CURSORNO(id)
-        366 => machine.sys.key_cursor = machine.int_param(command, 0)?,
+        366 => {
+            let index = machine.int_param(command, 0)?;
+            if (0..32).contains(&index) {
+                machine.sys.page_cursor = index;
+                machine.sys.gfx.refresh_requested = true;
+            }
+        }
         // SET_WINDOW_DISP_ON / _OFF([window])
         480 | 481 => {
             let off = op.opcode == 481;
@@ -630,19 +633,34 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         // EnableSkipMode / DisableSkipMode
         330 => machine.sys.syscom.skip_mode_allowed = true,
-        331 => machine.sys.syscom.skip_mode_allowed = false,
+        331 => {
+            machine.sys.syscom.skip_mode_allowed = false;
+            machine.sys.syscom.skip_mode = false;
+        }
         // LocalSkipMode / SetLocalSkipMode / ClearLocalSkipMode
         332 => machine.store = i32::from(machine.sys.syscom.skip_mode),
-        333 => machine.sys.syscom.skip_mode = true,
+        333 => {
+            if machine.sys.syscom.skip_mode_allowed && machine.sys.ctrl_key_skip {
+                machine.sys.syscom.skip_mode = true;
+            }
+        }
         334 => machine.sys.syscom.skip_mode = false,
         // CtrlKeySkip / On / Off / CtrlPressed / ShiftPressed
         350 => machine.store = i32::from(machine.sys.ctrl_key_skip),
-        351 => machine.sys.ctrl_key_skip = true,
-        352 => machine.sys.ctrl_key_skip = false,
+        351 | 352 => {
+            machine.sys.ctrl_key_skip = op.opcode == 351;
+            machine.sys.syscom.skip_mode = false;
+        }
         353 => machine.store = i32::from(machine.sys.input.ctrl),
         354 => machine.store = i32::from(machine.sys.input.shift),
         // PauseCursor(index)
-        364 => machine.sys.key_cursor = machine.int_param(command, 0)?,
+        364 => {
+            let index = machine.int_param(command, 0)?;
+            if (0..32).contains(&index) {
+                machine.sys.key_cursor = index;
+                machine.sys.gfx.refresh_requested = true;
+            }
+        }
         // GetWindowPos(window, origin, x, y) / GetDefaultWindowPos
         400 | 403 => {
             let window = machine.int_param(command, 0)?;
@@ -997,14 +1015,11 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         // ContextMenu
         1210 => crate::modules::menu::open_context_menu(machine)?,
-        // CALL_SYSTEMMENU_MOVIESUPPORT / CALL_SYSTEMMENU_MMXSUPPORT: the
-        // original's hardware-support dialogs; nothing to configure here.
-        1218 | 1260 => {}
+        // Report the backend actually available to this player.
+        1218 => crate::ui::MessageBox::inform(machine, "ムービー再生", "MPEG-1 / MPEG-2"),
+        1260 => crate::ui::settings_dialog::open(machine, crate::ui::settings_dialog::MMX_SUPPORT)?,
         // OPEN_FULLSCREEN_SETTING_WINDOW
-        1219 => machine
-            .sys
-            .ui
-            .request(crate::ui::Request::SettingsDialog(syscom::DISPLAY_MODE)),
+        1219 => crate::ui::settings_dialog::open(machine, syscom::DISPLAY_MODE)?,
         // SET_SELPOINTMOD_ON / _OFF, SELPOINT, SET_SELPOINT_CLEAR
         1221 => machine.selpoint_auto = true,
         1222 => machine.selpoint_auto = false,
@@ -1027,7 +1042,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         1214 => {
             let index = machine.int_param(command, 0)?;
-            machine.store = machine.sys.syscom.state(index);
+            machine.store = super::special::menu_state(machine, index);
         }
         // InvokeSyscom(n[, value]) / ReadSyscom(n)
         1215 => {
@@ -1088,44 +1103,64 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         2502 => machine.sys.system_menu_animation = false,
         // Text input boxes
         1700..=1711 => crate::modules::menu::text_input(machine, command)?,
-        // Miscellaneous flags: getters 2000..2009, setters 2050..2059
-        2000..=2009 | 2050..=2059 => {
-            let setter = op.opcode >= 2050;
-            let which = op.opcode % 50;
-            let value = if setter {
-                machine.int_param(command, 0)?
+        // Both Classic (44C910) and Max (51E890) reject these holes
+        // before reading arguments. Max reports dispatch error 10003.
+        2008 | 2058 => anyhow::bail!("reallive: unknown system command {}", op),
+        2009 => machine.store = machine.sys.settings.sound_quality,
+        2059 => {
+            let mode = machine.int_param(command, 0)?;
+            if (0..=7).contains(&mode) {
+                machine.sys.settings.sound_quality = mode;
+                machine.sys.sound.set_output_mode(mode);
+            }
+        }
+        2000..=2007 | 2010..=2011 | 2050..=2057 | 2060..=2061 => {
+            let value = if op.opcode >= 2050 {
+                Some(machine.int_param(command, 0)? != 0)
             } else {
-                0
+                None
             };
             let settings = &mut machine.sys.settings;
-            let slot: Option<&mut bool> = match which {
-                0 => Some(&mut settings.cursor_mono),
-                1 => Some(&mut settings.skip_animations),
-                2 => Some(&mut settings.low_priority),
-                3 => Some(&mut settings.confirm_save_load),
-                4 => Some(&mut settings.reduce_distortion),
-                _ => None,
+            let flag = match op.opcode % 50 {
+                0 => &mut settings.cursor_mono,
+                1 => &mut settings.skip_animations,
+                2 => &mut settings.low_priority,
+                3 => &mut settings.confirm_save_load,
+                4 => &mut settings.reduce_distortion,
+                5 => &mut settings.wheel_advances_text,
+                6 => &mut settings.click_skips_wipe,
+                7 => &mut settings.keep_voice_on_advance,
+                10 => &mut settings.skip_unread,
+                11 => &mut settings.hide_system_buttons,
+                _ => unreachable!(),
             };
-            match (slot, setter) {
-                (Some(flag), true) => *flag = value != 0,
-                (Some(flag), false) => machine.store = i32::from(*flag),
-                (None, true) if which == 9 => settings.sound_quality = value,
-                (None, false) if which == 9 => machine.store = settings.sound_quality,
-                // Undocumented flags (5..=8): remembered as set.
-                (None, setter) => {
-                    let flags = &mut machine.sys.misc_flags;
-                    if flags.len() <= which as usize {
-                        flags.resize(which as usize + 1, 0);
-                    }
-                    if setter {
-                        flags[which as usize] = value;
-                    } else {
-                        machine.store = flags[which as usize];
-                    }
-                }
+            if let Some(value) = value {
+                *flag = value;
+            } else {
+                machine.store = i32::from(*flag);
             }
         }
         // Setting setters (22xx), getters (23xx) and defaults (26xx).
+        // 51E890: the first parameter is a voice control number on both calls.
+        2239 | 2339 => {
+            let control = machine.int_param(command, 0)? as usize;
+            if op.opcode == 2239 {
+                let volume = machine.int_param(command, 1)?.clamp(0, 255);
+                if let Some(slot) = machine.sys.settings.koe_control_volume.get_mut(control) {
+                    *slot = volume as u8;
+                }
+            } else {
+                machine.store = i32::from(
+                    machine
+                        .sys
+                        .settings
+                        .koe_control_volume
+                        .get(control)
+                        .copied()
+                        .unwrap_or(255),
+                );
+            }
+        }
         2221..=2276 | 2321..=2376 | 2600..=2621 => return settings_op(machine, command),
         // save/load menus and slots
         3000..=3003 | 3006..=3009 | 3100..=3103 | 3106..=3109 => {
@@ -1179,6 +1214,7 @@ pub fn read_syscom(machine: &Machine, index: i32) -> i32 {
         syscom::GENERIC_2 => s.generic[1],
         syscom::SET_SKIP_MODE => i32::from(machine.sys.syscom.skip_mode),
         syscom::AUTO_MODE => i32::from(s.auto_mode),
+        syscom::READ_JUMP_CONTINUE => i32::from(machine.sys.syscom.read_jump_continue),
         _ => 0,
     }
 }
@@ -1200,6 +1236,7 @@ pub fn write_syscom(machine: &mut Machine, index: i32, value: i32) {
         syscom::GENERIC_2 => s.generic[1] = value,
         syscom::SET_SKIP_MODE => machine.sys.syscom.skip_mode = value != 0,
         syscom::AUTO_MODE => s.auto_mode = value != 0,
+        syscom::READ_JUMP_CONTINUE => machine.sys.syscom.read_jump_continue = value != 0,
         _ => {}
     }
 }
@@ -1308,7 +1345,11 @@ fn settings_op(machine: &mut Machine, command: &Command) -> Result<Next> {
                 22 => s.generic[1] = value,
                 23 => s.message_speed = value,
                 24 => s.message_no_wait = value != 0,
-                25 => s.koe_mode = value,
+                25 => {
+                    if (0..=2).contains(&value) {
+                        s.koe_mode = value;
+                    }
+                }
                 26 => s.bgm_koe_fade_vol = value,
                 27 => s.bgm_koe_fade = value != 0,
                 30..=33 => s.volume[usize::from(which - 30)] = value.clamp(0, 255),

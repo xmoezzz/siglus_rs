@@ -28,6 +28,8 @@ pub enum WaitEvent {
     Flash,
     /// Until the background has stopped scrolling.
     HaikeiScroll,
+    /// Until all one-shot HIK sequences complete.
+    Haikei,
 }
 
 /// `wait`, `waitC`, `time`, `timeC`, `GetClick`, `WaitClick`.
@@ -121,6 +123,12 @@ impl LongOp for Wait {
             WaitEvent::Koe => !sound.koe_playing(now),
             WaitEvent::PcmEvent(number) => !machine.sys.pcm_events.contains_key(&number),
             WaitEvent::SerialPdt(buf) => !machine.sys.gfx.snm.running(false, buf),
+            WaitEvent::Haikei => !machine
+                .sys
+                .gfx
+                .hik
+                .as_mut()
+                .is_some_and(|h| h.playing(now, done)),
             WaitEvent::HaikeiScroll => machine.sys.gfx.haikei_scroll.is_none(),
             WaitEvent::Flash => machine
                 .sys
@@ -149,6 +157,7 @@ pub struct TransitionOp {
     pub before: std::rc::Rc<crate::surface::Surface>,
     pub after: std::rc::Rc<crate::surface::Surface>,
     pub start: u64,
+    pub(crate) pressed: bool,
 }
 
 impl TransitionOp {
@@ -163,6 +172,7 @@ impl TransitionOp {
             before: std::rc::Rc::new(before),
             after: std::rc::Rc::new(after),
             start: machine.sys.now(),
+            pressed: false,
         }
     }
 }
@@ -171,13 +181,39 @@ impl LongOp for TransitionOp {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
         let now = machine.sys.now();
         let time = self.transition.time.max(0) as u64;
-        let skip = machine.sys.should_fast_forward() || machine.sys.settings.skip_animations;
-        if skip || time == 0 || now >= self.start + time {
+        // A preceding wipe may finish early in CALL_POP. Its queued
+        // window fade becomes active now, even before the old deadline.
+        self.start = self.start.min(now);
+        let sys = &mut machine.sys;
+        // 46E310 arms on press and completes on release. 46E110 and
+        // 494890 apply the user's wipe preference and the script gates.
+        // Own the click here even when it cannot cancel the wipe.
+        use crate::input::{Button, InputEvent};
+        let mut clicked = false;
+        sys.input.events.retain(|event| match event {
+            InputEvent::Press(Button::Left) => {
+                self.pressed = true;
+                false
+            }
+            InputEvent::Release(Button::Left) => {
+                clicked |= std::mem::take(&mut self.pressed);
+                false
+            }
+            _ => true,
+        });
+        let skip = sys.should_fast_forward()
+            || sys.skip_animations()
+            || (clicked
+                && sys.ctrl_key_skip
+                && sys.ctrl_enabled
+                && sys.settings.click_skips_wipe
+                && sys.remembered.get(&2403) != Some(&0));
+        if skip || time == 0 || now.saturating_sub(self.start) >= time {
             machine.sys.gfx.transition_frame = None;
             machine.sys.gfx.dirty = true;
             return Ok(true);
         }
-        let t = (now - self.start) as f64 / time as f64;
+        let t = now.saturating_sub(self.start) as f64 / time as f64;
         let t = crate::effects::eased(self.transition.style, t);
         let frame = crate::effects::render(&self.transition, t, &self.before, &self.after);
         machine.sys.gfx.transition_frame = Some(std::rc::Rc::new(frame));

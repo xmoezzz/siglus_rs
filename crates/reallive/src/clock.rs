@@ -50,6 +50,12 @@ impl Default for Timers {
 }
 
 impl Timers {
+    pub(crate) fn resume_after(&mut self, elapsed: u64) {
+        for (start, _) in self.slots.iter_mut().flatten() {
+            *start = start.saturating_add(elapsed);
+        }
+    }
+
     fn slot(&mut self, layer: usize, counter: i32) -> Option<&mut (u64, i64)> {
         self.slots
             .get_mut(layer)?
@@ -209,6 +215,12 @@ impl Default for FrameCounters {
 }
 
 impl FrameCounters {
+    pub(crate) fn resume_after(&mut self, elapsed: u64) {
+        for counter in self.layers.iter_mut().flatten() {
+            counter.start = counter.start.saturating_add(elapsed);
+        }
+    }
+
     pub fn get_mut(&mut self, layer: usize, counter: i32) -> Option<&mut FrameCounter> {
         self.layers
             .get_mut(layer)?

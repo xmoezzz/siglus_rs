@@ -395,6 +395,24 @@ impl Surface {
         blend: Blend,
         tint: Option<&dyn Fn([u8; 4]) -> [u8; 4]>,
     ) {
+        self.draw_sampled(
+            src, src_rect, transform, clip, opacity, blend, tint, true, false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_sampled(
+        &mut self,
+        src: &Surface,
+        src_rect: Rect,
+        transform: &Transform,
+        clip: Rect,
+        opacity: u8,
+        blend: Blend,
+        tint: Option<&dyn Fn([u8; 4]) -> [u8; 4]>,
+        linear: bool,
+        fast_copy: bool,
+    ) {
         let src_rect = src_rect.intersect(&src.rect());
         if src_rect.is_empty() || opacity == 0 {
             return;
@@ -405,10 +423,27 @@ impl Surface {
             .intersect(&self.rect());
         let op = u32::from(opacity);
         let identity = transform.is_translation();
+        // MMX is a request for accelerated blits. On portable hosts use the
+        // row path when no resampling or per-pixel shading is required.
+        if fast_copy && identity && tint.is_none() && !bounds.is_empty() {
+            let (sx, sy) = transform.inverse(f64::from(bounds.x), f64::from(bounds.y));
+            if sx.fract() == 0.0 && sy.fract() == 0.0 {
+                self.blit(
+                    src,
+                    Rect::new(sx as i32, sy as i32, bounds.w, bounds.h),
+                    bounds.x,
+                    bounds.y,
+                    opacity,
+                    blend,
+                    None,
+                );
+                return;
+            }
+        }
         for ty in bounds.y..bounds.bottom() {
             for tx in bounds.x..bounds.right() {
                 let (fx, fy) = transform.inverse(f64::from(tx) + 0.5, f64::from(ty) + 0.5);
-                let s = if identity {
+                let s = if identity || !linear {
                     let (sx, sy) = (fx.floor() as i32, fy.floor() as i32);
                     if !src_rect.contains(sx, sy) {
                         continue;

@@ -12,6 +12,7 @@ pub mod sel;
 pub mod shk;
 pub mod snm;
 pub mod sound;
+pub(crate) mod special;
 pub mod str;
 pub mod sys;
 pub mod sys_max;
@@ -157,6 +158,10 @@ fn flash(machine: &mut Machine, command: &Command) -> Result<Next> {
     Ok(Next::Advance)
 }
 
+// ADR 0003. Never consult host media or device identity for these queries.
+const SYNTHETIC_DISC_PRESENT: i32 = 1;
+const SYNTHETIC_COMPUTER_ID: i32 = 1;
+
 /// The Os module (1:5).
 fn os(machine: &mut Machine, command: &Command) -> Result<Next> {
     match command.op.opcode {
@@ -169,11 +174,8 @@ fn os(machine: &mut Machine, command: &Command) -> Result<Next> {
                 None => machine.note_unimplemented(format!("shell {name}")),
             }
         }
-        // DUMMYCHECK_DISC(file, key, code): the disc is always there.
-        114 => machine.store = 1,
-        // GET_COMPUTER_ID: a fixed identity (scripts only compare it with
-        // the value they stored before).
-        120 => machine.store = 1,
+        114 => machine.store = SYNTHETIC_DISC_PRESENT,
+        120 => machine.store = SYNTHETIC_COMPUTER_ID,
         _ => return machine.unimplemented(command),
     }
     Ok(Next::Advance)

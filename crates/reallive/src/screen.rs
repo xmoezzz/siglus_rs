@@ -9,6 +9,7 @@ fn show_flags(sys: &System) -> ShowFlags {
         object1: sys.settings.show_object[0],
         object2: sys.settings.show_object[1],
         weather: sys.settings.show_weather,
+        mmx: sys.settings.mmx,
     }
 }
 
@@ -68,7 +69,9 @@ pub fn compose(sys: &mut System) -> Surface {
         None => compose_scene(sys),
     };
     let (screen, ..) = sys.gfx.shake_offsets(now);
-    if screen.dx != 0.0 || screen.dy != 0.0 || screen.zoom != 0.0 {
+    if sys.remembered.get(&crate::modules::sys_max::CCOM_SWITCHES) != Some(&0)
+        && (screen.dx != 0.0 || screen.dy != 0.0 || screen.zoom != 0.0)
+    {
         let mut shaken = Surface::new(frame.width, frame.height);
         let scale = 1.0 + screen.zoom;
         let (w, h) = (f64::from(frame.width), f64::from(frame.height));

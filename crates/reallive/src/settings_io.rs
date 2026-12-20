@@ -44,6 +44,20 @@ pub fn write(w: &mut Writer, sys: &System) {
     }
     w.i32(s.waku_all);
     w.i32s(&sys.syscom.states);
+    w.u32(sys.gfx.fonts.primary() as u32);
+    for volume in s.koe_control_volume {
+        w.u8(volume);
+    }
+    for enabled in s.koe_speed_enabled {
+        w.bool(enabled);
+    }
+    w.i32(s.koe_speed_percent);
+    w.bool(s.mmx);
+    w.bool(s.click_skips_wipe);
+    w.bool(s.skip_unread);
+    w.bool(s.hide_system_buttons);
+    w.bool(s.wheel_advances_text);
+    w.bool(s.keep_voice_on_advance);
 }
 
 pub fn read(r: &mut Reader, sys: &mut System) -> Result<()> {
@@ -77,7 +91,13 @@ pub fn read(r: &mut Reader, sys: &mut System) -> Result<()> {
     s.low_priority = r.bool()?;
     s.confirm_save_load = r.bool()?;
     s.reduce_distortion = r.bool()?;
-    s.sound_quality = r.i32()?;
+    // Older saves could contain an out-of-range setter argument.
+    let mode = r.i32()?;
+    s.sound_quality = if (0..=7).contains(&mode) {
+        mode
+    } else {
+        sys.defaults.sound_quality
+    };
     let count = r.len()?;
     s.use_koe.clear();
     for _ in 0..count {
@@ -88,6 +108,31 @@ pub fn read(r: &mut Reader, sys: &mut System) -> Result<()> {
     s.waku_all = r.i32()?;
     let states = r.i32s()?;
     crate::serial::fill(&mut sys.syscom.states, &states);
+    if !r.is_empty() {
+        sys.gfx.fonts.select_face(r.u32()? as usize);
+    }
+    // Older settings sections ended after the font index.
+    if !r.is_empty() {
+        for volume in &mut s.koe_control_volume {
+            *volume = r.u8()?;
+        }
+        for enabled in &mut s.koe_speed_enabled {
+            *enabled = r.bool()?;
+        }
+        s.koe_speed_percent = r.i32()?.clamp(100, 300);
+    }
+    if !r.is_empty() {
+        s.mmx = r.bool()?;
+    }
+    // Earlier players ended this section at MMX. Script gates are scene state.
+    if !r.is_empty() {
+        s.click_skips_wipe = r.bool()?;
+        s.skip_unread = r.bool()?;
+        s.hide_system_buttons = r.bool()?;
+        s.wheel_advances_text = r.bool()?;
+        s.keep_voice_on_advance = r.bool()?;
+    }
+    sys.sound.set_output_mode(s.sound_quality);
     sys.volumes_changed = true;
     Ok(())
 }

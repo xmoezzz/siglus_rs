@@ -227,3 +227,123 @@ impl Resources {
         (path != self.root).then_some(path)
     }
 }
+
+impl Resources {
+    /// 4C24F0 replaces the extension and 413D70 prefers the loose file.
+    /// The .pak directory indexes the still-compressed .ard blocks.
+    pub(crate) fn cursor_area(&self, name: &str) -> anyhow::Result<Vec<u8>> {
+        use anyhow::{Context, ensure};
+        use std::io::Read;
+        const MAX_STORED: usize = 72 * 1024 * 1024 + 16;
+        let name = name.replace('\\', "/");
+        ensure!(
+            !name.contains([':', '\0']) && !name.split('/').any(|p| matches!(p, "" | "." | "..")),
+            "invalid cursor area name"
+        );
+        let mut path = PathBuf::from(&name);
+        ensure!(path.set_extension("ard"), "invalid cursor area extension");
+        let key = path.to_str().context("invalid cursor area path")?;
+        if let Some(path) = self.find(Kind::Ard, key) {
+            let mut buf = Vec::new();
+            game_fs::open(path)?
+                .take(MAX_STORED as u64 + 1)
+                .read_to_end(&mut buf)?;
+            ensure!(buf.len() <= MAX_STORED, "cursor area too large");
+            return Ok(buf);
+        }
+        let pak = self
+            .root_file("ard.pak")
+            .with_context(|| format!("missing cursor area {key:?}"))?;
+        read_pak_member(&mut game_fs::open(pak)?, self.nls, key, MAX_STORED)
+    }
+}
+
+/// 413B60 loads a length-prefixed directory. 413C80 compares names in
+/// 60-byte records. 413D70 adds the directory length (excluding the
+/// size word) to each relative offset. Never map the entire archive.
+fn read_pak_member(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    nls: Nls,
+    key: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    use crate::compression::word;
+    use anyhow::{Context, ensure};
+    use std::io::SeekFrom;
+    let length = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; 16];
+    reader.read_exact(&mut header)?;
+    let size = word(&header, 0)?;
+    let count = word(&header, 8)?;
+    ensure!(
+        (12..=16 * 1024 * 1024).contains(&size)
+            && 4 + size as u64 <= length
+            && count <= (size - 12) / 60,
+        "invalid RealLive PAK directory"
+    );
+    let wanted = key.to_lowercase();
+    let secondary = nls.sjis_fallback(key).map(|s| s.to_lowercase());
+    let mut entry = None;
+    // Read directory rows in bounded batches even on remote storage.
+    let mut rows = [0u8; 60 * 64];
+    for base in (0..count).step_by(64) {
+        let chunk = &mut rows[..(count - base).min(64) * 60];
+        reader.read_exact(chunk)?;
+        for row in chunk.chunks_exact(60) {
+            let raw = row[..40].split(|&b| b == 0).next().unwrap();
+            let Some(name) = nls
+                .decode_strict(raw)
+                .or_else(|| Nls::Sjis.decode_strict(raw))
+            else {
+                continue;
+            };
+            let name = name.replace('\\', "/").to_lowercase();
+            if name != wanted && secondary.as_ref() != Some(&name) {
+                continue;
+            }
+            ensure!(entry.is_none(), "ambiguous RealLive PAK entry {key:?}");
+            let len = word(row, 40)?;
+            let offset = size as u64 + word(row, 44)? as u64;
+            ensure!(
+                offset >= 4 + size as u64
+                    && len > 0
+                    && len <= limit
+                    && offset + len as u64 <= length,
+                "invalid RealLive PAK extent"
+            );
+            entry = Some((offset, len));
+        }
+    }
+    let (offset, len) = entry.with_context(|| format!("missing RealLive PAK entry {key:?}"))?;
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod pak_tests {
+    use super::*;
+    use std::io::Cursor;
+    #[test]
+    fn pak_rejects_ambiguous_names_truncated_indices_and_invalid_extents() {
+        let mut pak = vec![0; 4 + 12 + 2 * 60 + 3];
+        pak[..4].copy_from_slice(&132u32.to_le_bytes());
+        pak[8] = 2;
+        for offset in [16, 76] {
+            pak[offset..offset + 5].copy_from_slice(b"A.ARD");
+            pak[offset + 40] = 3;
+            pak[offset + 44] = 4;
+        }
+        let read = |data: &[u8]| read_pak_member(&mut Cursor::new(data), Nls::Sjis, "a.ard", 4);
+        assert!(read(&pak).is_err());
+        pak[76] = b'B';
+        assert_eq!(read(&pak).unwrap(), vec![0; 3]);
+        assert!(read(&pak[..120]).is_err());
+        for offset in [0, 5, u32::MAX] {
+            pak[60..64].copy_from_slice(&offset.to_le_bytes());
+            assert!(read(&pak).is_err());
+        }
+    }
+}

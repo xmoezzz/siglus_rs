@@ -15,7 +15,7 @@ use crate::surface::Blend;
 pub fn scr(machine: &mut Machine, command: &Command) -> Result<Next> {
     let gfx = &mut machine.sys.gfx;
     match command.op.opcode {
-        0 => gfx.stack.clear(),
+        0 => gfx.clear_stack(),
         1 => {
             let count = machine.int_param(command, 0)?.max(0);
             for _ in 0..count {
@@ -63,9 +63,9 @@ pub fn scr(machine: &mut Machine, command: &Command) -> Result<Next> {
                 machine.sys.gfx.capture = Some(std::rc::Rc::new(frame));
             }
         }
-        // WAIP_WITH_MESSAGEWINDOW: the text windows are part of every
-        // transition here already.
-        40 => {}
+        // 4DDD60 arms the next wipe. 4D2830 captures the displayed
+        // pixels immediately before that command, not when armed.
+        40 => gfx.wipe_with_window = true,
         // ZEROBANKUPDATEBOX / _RECT(area): show DC 0 (in manual drawing
         // mode, the whole screen is shown).
         50 | 51 => gfx.refresh_requested = true,
@@ -284,10 +284,22 @@ pub fn bgr(machine: &mut Machine, command: &Command) -> Result<Next> {
                 hik.next_animation(now);
             }
         }
-        // HAIKEI_WAIT / HAIKEI_CHECK: background changes run to completion
-        // before the script continues, so none is ever pending.
-        1001 => {}
-        1002 => machine.store = 0,
+        1001 => {
+            let wait = crate::longop::Wait::event(crate::longop::WaitEvent::Haikei);
+            machine.push_long_op(Box::new(wait));
+        }
+        1002 => {
+            let now = machine.sys.now();
+            let skip = machine.sys.should_fast_forward();
+            machine.store = i32::from(
+                machine
+                    .sys
+                    .gfx
+                    .hik
+                    .as_mut()
+                    .is_some_and(|h| h.playing(now, skip)),
+            );
+        }
         // HAIKEI_GET_POS(x, y) / _GET_POSX / _GET_POSY
         1100 => {
             let (x, y) = machine.sys.gfx.haikei_pos;
@@ -358,7 +370,7 @@ fn load_haikei(
         }
     }
     let gfx = &mut machine.sys.gfx;
-    gfx.stack.clear();
+    gfx.clear_stack();
     gfx.haikei_image = image;
     let dc0 = gfx.dc_mut(0)?;
     let rect = dc0.rect();
@@ -373,44 +385,44 @@ fn load_haikei(
     Ok(())
 }
 
-/// Debugging functions: messages go to the diagnostics log; queries answer
-/// "not debugging".
+/// Max 5248E0 with the native debugger disabled. Message boxes with a
+/// result take the affirmative branch (0). Input dialogs leave their
+/// destinations alone. The timing commands run even in retail mode.
 pub fn debug(machine: &mut Machine, command: &Command) -> Result<Next> {
     match command.op.opcode {
-        0..=2 | 10 | 11 | 12 => {
-            let message = match Machine::param_count(command) {
-                0 => String::new(),
-                _ => machine
-                    .str_param(command, 0)
-                    .or_else(|_| machine.int_param(command, 0).map(|v| v.to_string()))?,
+        1..=3 | 20 | 21 => machine.store = 0,
+        40 | 41 => {
+            let index = match command.op.overload {
+                0 => machine.int_param(command, 0)? as usize,
+                1 => 0,
+                _ => return machine.unimplemented(command),
             };
-            machine.report(format!(
-                "SEEN{:04} line {}: debug message: {message}",
-                machine.scene_number(),
-                machine.line
-            ));
-            // OK / Yes.
-            machine.store = 1;
-        }
-        // __DebugMsgBox YESNOCANCEL: yes.
-        3 => machine.store = 1,
-        20 | 21 => machine.store = 0,
-        40 | 41 => machine.store = 0,
-        // The rest only matter in the original's debug build: message
-        // suppression (DEBUG_MESSAGE_NONE_*), window-caption rewriting,
-        // debug keys, timing reports and buffer dumps (__SaveBuffer*).
-        13..=17 | 32 | 50 | 100 | 101 => {}
-        // __DebugInputStr(prompt, buf) / __DebugInputInt(prompt, num): as
-        // if nothing was typed.
-        30 | 31 => {
-            if command.params.len() > 1 {
-                if command.op.opcode == 30 {
-                    let target = machine.str_target_param(command, 1)?;
-                    machine.write_string(target, String::new())?;
-                } else {
-                    let target = machine.int_target_param(command, 1)?;
-                    machine.set_target(target, 0)?;
+            let now = machine.sys.now() as u32;
+            let timer = machine.sys.debug_timers.get_mut(index);
+            if command.op.opcode == 40 {
+                if let Some(timer) = timer {
+                    *timer = now;
                 }
+            } else {
+                machine.store = timer.map_or(0, |start| now.wrapping_sub(*start) as i32);
+            }
+        }
+        // The original guards these dialogs, messages and image dumps
+        // with its debugger flag. There is no host debug UI in this mode.
+        0 | 10 | 30..=32 | 50 | 100 | 101 => {}
+        // Debugger controls (caption, message suppression, keys). Keep separate from the retail window and input policy.
+        11..=17 => {
+            let state = &mut machine.sys.debug_controls;
+            match command.op.opcode {
+                11 => state.message_mode = 2,
+                12 | 13 => state.suppress = command.op.opcode == 12,
+                14 | 15 => state.rewrite = command.op.opcode == 14,
+                16 => state.keys = 0,
+                17 => {
+                    let mode = machine.int_param_or(command, 0, 0)?;
+                    machine.sys.debug_controls.keys = if mode == 1 { 2 } else { 1 };
+                }
+                _ => unreachable!(),
             }
         }
         _ => return machine.unimplemented(command),

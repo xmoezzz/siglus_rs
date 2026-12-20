@@ -233,9 +233,9 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
             let count = machine.sys.text.states.len() as i32;
             machine.sys.text.active = window.clamp(0, count - 1) as usize;
         }
-        // SYSBTN_OPEN / _CLOSE([time]): the floating system buttons, which
-        // this interface does not have.
+        // SYSBTN_OPEN / _CLOSE([time]): visibility of the floating command bar.
         400 | 401 => {
+            machine.sys.gfx.refresh_requested = true;
             machine
                 .sys
                 .remembered
@@ -276,9 +276,20 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
                 }
             }
         }
-        // FLAGINDEX(var): a debugging aid of the original's message
-        // window; nothing to show here.
-        2000 => {}
+        // Max 510D60 returns the evaluated subscript, not the variable's contents.
+        2000 if command.op.overload <= 1 => {
+            let [param] = command.params.as_slice() else {
+                anyhow::bail!("reallive: FLAGINDEX expects one variable")
+            };
+            let crate::expr::Expr::Mem { index, .. } = &param.value else {
+                anyhow::bail!("reallive: FLAGINDEX requires a variable reference")
+            };
+            anyhow::ensure!(
+                param.value.is_string() == (command.op.overload == 1),
+                "reallive: FLAGINDEX operand does not match overload"
+            );
+            machine.store = machine.eval_int(index)?;
+        }
         _ => return machine.unimplemented(command),
     }
     Ok(Next::Advance)
@@ -286,7 +297,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
 
 /// `remembered` keys: the system button bar's state, then its pattern
 /// numbers (user, owner) and mode; the full-screen backlog's patterns.
-const SYSBTN: u16 = 30400;
+pub(crate) const SYSBTN: u16 = 30400;
 const MSGBK_PATTERNS: u16 = 30500;
 
 /// Hides the text windows until the player clicks.

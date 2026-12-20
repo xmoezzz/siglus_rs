@@ -3,9 +3,8 @@
 //! read-flag and bit helpers, save-slot metadata, CG-table queries by
 //! name/list/flag/group, quick save/load, and many switches.
 //!
-//! Switches that only change the original's own UI (hint icons, window
-//! menus, Alt-key menu, MMX use, ...) are remembered so scripts read back
-//! what they set.
+//! UI switches are shared with the player, text and graphics paths. Keep
+//! the script-facing values distinct from object and layer indices.
 
 use anyhow::Result;
 
@@ -17,35 +16,9 @@ use crate::memory::{BANK_Z, IntRef};
 /// Remembered switches: `(setter, getter, default)`; an `ON`/`OFF` pair
 /// is written as setters `n` (1) and `n + 1` (0).
 const REMEMBERED: &[(u16, u16, i32)] = &[
-    // SET/GET_OWNER_AUTOMODE_MOJIWAIT, _MINWAIT
-    (191, 196, 0),
-    (192, 197, 0),
-    // SET/GET_SELCOM_* modes
-    (240, 241, 0),
-    (242, 243, 0),
-    (244, 245, 0),
-    (246, 247, 0),
-    (248, 249, 0),
-    (229, 228, 0),
-    // GET/SET_MOUSEMOVE_USE, _MOUSECURSOR_DISP
-    (251, 250, 1),
-    (253, 252, 1),
-    // SET/GET_RETURNWAIT
-    (341, 340, 0),
-    // SET_RETURNCURSOR_DISP / GET_RETURNCURSOR_DISP
-    (367, 360, 1),
     // SET/GET_HINT_AUTOMODE_DISP, _READJUMP_DISP
     (375, 374, 1),
     (377, 376, 1),
-    // SET/GET_MMX_USE
-    (380, 381, 0),
-    // system flags (22xx setters, 23xx getters) with no counterpart here
-    (2239, 2339, 255),
-    (2280, 2380, 0),
-    (2281, 2381, 0),
-    (2282, 2382, 0),
-    (2283, 2383, 0),
-    (2284, 2384, 100),
 ];
 
 /// `ON`/`OFF` setter pairs remembered under the first opcode.
@@ -110,6 +83,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
         if opcode == setter {
             let value = machine.int_param_or(command, 0, default)?;
             machine.sys.remembered.insert(setter, value);
+            machine.sys.gfx.refresh_requested = true;
         } else {
             machine.store = remembered(machine, setter, default);
         }
@@ -120,10 +94,46 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
         .find(|&&(on, off)| opcode == on || opcode == off)
     {
         machine.sys.remembered.insert(on, i32::from(opcode == on));
+        machine.sys.gfx.refresh_requested = true;
         return Ok(Some(Next::Advance));
     }
     let now = machine.sys.now();
     match opcode {
+        // 516370 queries the script gate, even when the user or Gameexe vetoes it.
+        380 => {
+            machine.sys.gfx.mmx = machine.int_param(command, 0)? != 0;
+            machine.sys.gfx.dirty = true;
+            machine.sys.gfx.refresh_requested = true;
+        }
+        381 => machine.store = i32::from(machine.sys.gfx.mmx),
+        2280 => machine.sys.syscom.read_jump_continue = machine.int_param(command, 0)? != 0,
+        2380 => machine.store = i32::from(machine.sys.syscom.read_jump_continue),
+        2281..=2283 => {
+            let enabled = machine.int_param(command, 0)? != 0;
+            machine.sys.settings.koe_speed_enabled[usize::from(opcode - 2281)] = enabled;
+        }
+        2381..=2383 => {
+            machine.store =
+                i32::from(machine.sys.settings.koe_speed_enabled[usize::from(opcode - 2381)])
+        }
+        2284 => {
+            machine.sys.settings.koe_speed_percent = machine.int_param(command, 0)?.clamp(100, 300)
+        }
+        2384 => machine.store = machine.sys.settings.koe_speed_percent,
+        // Max 515DD0: the MOD commands share the exact ON/OFF fields.
+        240..=249 => {
+            let key = [220, 222, 224, 226, 230][usize::from((opcode - 240) / 2)];
+            if opcode % 2 == 0 {
+                let enabled = machine.int_param(command, 0)? != 0;
+                machine.sys.remembered.insert(key, i32::from(enabled));
+            } else {
+                machine.store = i32::from(crate::select::selection_switch(&machine.sys, key));
+            }
+        }
+        250 => machine.store = i32::from(machine.sys.input.key_mouse),
+        251 => machine.sys.input.key_mouse = machine.int_param(command, 0)? != 0,
+        252 => machine.store = i32::from(machine.sys.cursor_visible),
+        253 => machine.sys.cursor_visible = machine.int_param(command, 0)? != 0,
         // SLEEP: give up the rest of the frame.
         1 => machine.yield_frame = true,
         // TIMEWAITKEY_NOMOUSECLEAR / DONTJUMP_TIMEWAIT(KEY)(_NOMOUSECLEAR):
@@ -142,7 +152,7 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
         }
         // KEYWAIT_NOMOUSECLEAR
         107 => {
-            let wait = Wait::event(WaitEvent::None).cancellable();
+            let wait = Wait::event(WaitEvent::None).cancellable().unskippable();
             machine.push_long_op(Box::new(wait));
         }
         // DBLCLKCLEAR / DBLCLKCHECK(_LEFT/_RIGHT)(x, y, clicked)
@@ -176,24 +186,38 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
             }
         }
         161 => machine.sys.mouse_area = None,
-        // AUTOMODEWAIT...: in auto mode, the pause auto mode gives the page
-        // just shown (clicks end it for the KEY forms); otherwise nothing.
+        // Script-controlled auto wait. 5143B0 discounts time already spent
+        // displaying the text but always leaves the configured minimum.
         180..=185 => {
-            if machine.sys.settings.auto_mode {
-                let chars = machine.sys.text.active_state().chars_since_pause;
-                let s = &machine.sys.settings;
-                let time = s.auto_base_time + s.auto_char_time * chars;
-                let mut wait = Wait::for_ms(machine, time);
-                if matches!(opcode, 181 | 182 | 184 | 185) {
-                    wait = wait.cancellable();
-                }
-                if opcode >= 183 {
-                    wait = wait.unskippable();
-                }
-                machine.push_long_op(Box::new(wait));
-            } else {
-                machine.store = 0;
+            let per_char = remembered(machine, 191, 70) as u64;
+            let minimum = remembered(machine, 192, 300) as u64;
+            let chars = machine.sys.owner_text_count;
+            let count = if chars == 0 { 0 } else { chars.max(7) };
+            let elapsed = now.saturating_sub(machine.sys.owner_text_start.unwrap_or(now));
+            let duration = (u64::from(count) * per_char).saturating_sub(elapsed) + minimum;
+            machine.sys.reset_owner_text();
+            let mut wait = Wait::for_ms(machine, duration.clamp(1, i32::MAX as u64) as i32);
+            // 515B3D/515B8E compare the opcode with 101/104, even here.
+            // In this build all four key forms therefore retain pending input.
+            if matches!(opcode, 181 | 182 | 184 | 185) {
+                wait = wait.cancellable();
             }
+            if opcode >= 183 {
+                wait = wait.unskippable();
+            }
+            machine.push_long_op(Box::new(wait));
+        }
+        190..=192 => {
+            let n = machine.int_param(command, 0)?;
+            let value = match opcode {
+                190 => i32::from(n != 0),
+                191 => n.clamp(0, 500) / 10 * 10,
+                _ => n.clamp(0, 10000) / 100 * 100,
+            };
+            machine.sys.remembered.insert(opcode, value);
+        }
+        195..=197 => {
+            machine.store = remembered(machine, opcode - 5, [0, 70, 300][usize::from(opcode - 195)])
         }
         // SET/GET_WAIP_WINDOWCLOSE_MOD, SET/GET_GRPCOM_WINDOWCLOSE_MOD
         212 => machine.sys.wipe_closes_windows = machine.int_param(command, 0)? != 0,
@@ -207,11 +231,32 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
             machine.memory.global.all_read = false;
         }
         // GET_JUMPSTATE / SET_JUMP_ENABLE / SET_JUMP_DISENABLE (skip mode)
-        355 => machine.store = i32::from(machine.sys.syscom.skip_mode),
-        356 => machine.sys.syscom.skip_mode_allowed = true,
-        357 => machine.sys.syscom.skip_mode_allowed = false,
-        // GET_R_CURSORNO / GET_P_CURSORNO
-        363 | 365 => machine.store = machine.sys.key_cursor,
+        355 => machine.store = i32::from(machine.sys.jump_state()),
+        356 => machine.sys.jump_enabled = true,
+        357 => machine.sys.jump_enabled = false,
+        // 4472F0 normalizes out-of-range cursor ids before selection.
+        228 => machine.store = remembered(machine, 229, machine.gameexe.int_or("SEL_CURSOR", 0)),
+        229 => {
+            let id = machine.int_param(command, 0)?;
+            machine.sys.remembered.insert(
+                229,
+                if id >= 32 || (machine.profile == crate::engine::Profile::Max && id < 0) {
+                    -2
+                } else {
+                    id
+                },
+            );
+        }
+        // 447590: R and P each have a cursor; 361/362 and 367 control
+        // the same visibility read by 360.
+        360 => machine.store = remembered(machine, 361, 1),
+        367 => {
+            let value = machine.int_param(command, 0)?;
+            machine.sys.remembered.insert(361, value);
+            machine.sys.gfx.refresh_requested = true;
+        }
+        363 => machine.store = machine.sys.key_cursor,
+        365 => machine.store = machine.sys.page_cursor,
         // SET_WINDOW_WAKUMOD(window, mod) / SET_WINDOW_ATTRMOD(window, mod)
         417 | 428 => {
             let window = machine.int_param(command, 0)?;
@@ -285,34 +330,63 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
                 config.anm_enabled = value != 0;
             }
         }
-        // READJUMP_START_CHECK: skip mode is on.
-        746 => machine.store = i32::from(machine.sys.syscom.skip_mode),
-        // MESSAGE_ERASE(_CHECK): hide the windows until a click, as the
-        // right button does.
+        // 518B30 queries availability, not whether the action is active.
+        746 => {
+            machine.store =
+                super::special::menu_state(machine, crate::settings::syscom::SET_SKIP_MODE)
+        }
+        751 => {
+            machine.store =
+                super::special::menu_state(machine, crate::settings::syscom::SHOW_BACKGROUND)
+        }
+        756 => machine.store = i32::from(super::special::can_open_backlog(machine)),
+        750 | 755 if machine.special.is_some() => {
+            anyhow::bail!("reallive: use the deferred CCOM command during a special call")
+        }
         750 => crate::modules::msg::show_background(machine)?,
-        751 => machine.store = i32::from(machine.sys.text.hidden_temporarily),
-        // MSGBK_START(_CHECK): open the backlog.
         755 => crate::backlog::open(&mut machine.sys),
-        756 => machine.store = i32::from(machine.sys.text.backlog_view.is_some()),
-        // GET/SET_LAST_KOE_COMMAND(koe, ctrl), KOE_REPLAY(_CHECK),
-        // GET_KOE_REPLAY(koe, ctrl): the last voice, for replaying.
+        // 518B30: last-command records and the replay target are separate.
         780 | 797 => {
-            let (koe, ctrl) = machine.sys.last_koe;
+            let (koe, ctrl) = if opcode == 797 {
+                super::special::replay_source(machine).0
+            } else {
+                let kind = machine.int_param_or(command, 2, 0)?;
+                let context = machine.int_param_or(command, 3, 0)?;
+                let kind = if matches!(kind, 1 | 2) {
+                    kind as usize
+                } else {
+                    0
+                };
+                machine.sys.koe_commands[usize::from(context == 1)][kind]
+            };
             write_ints(machine, command, 0, &[koe, ctrl])?;
-            machine.store = i32::from(koe >= 0);
+            machine.store = i32::from(koe != -1);
         }
         781 => {
             let koe = machine.int_param(command, 0)?;
-            let ctrl = machine.int_param_or(command, 1, 0)?;
-            machine.sys.last_koe = (koe, ctrl);
-        }
-        795 => {
-            let (koe, _) = machine.sys.last_koe;
-            if koe >= 0 {
-                crate::modules::sound::koe_play(machine, koe, None);
+            let ctrl = machine.int_param(command, 1)?;
+            let kind = machine.int_param_or(command, 2, 0)?;
+            let context = machine.int_param_or(command, 3, 0)?;
+            for (i, history) in machine.sys.koe_commands.iter_mut().enumerate() {
+                if context != -1 && usize::from(context == 1) != i {
+                    continue;
+                }
+                if kind == -1 {
+                    history.fill((koe, ctrl));
+                } else {
+                    history[if matches!(kind, 1 | 2) {
+                        kind as usize
+                    } else {
+                        0
+                    }] = (koe, ctrl);
+                }
             }
         }
-        796 => machine.store = i32::from(machine.sys.sound.koe_playing(now)),
+        795 => crate::modules::sound::replay(machine),
+        796 => {
+            let ((id, _), _) = super::special::replay_source(machine);
+            machine.store = i32::from(id != -1);
+        }
         // TIMETABLELEN: index_series with lengths.
         801 => machine.store = crate::modules::sys::index_series(machine, command, true)?,
         // LOG2 / BITSET / BITCLR / BITCHECK(var, bit)
@@ -338,17 +412,22 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
         }
         // GET_LINENO
         1121 => machine.store = machine.line,
-        // GET_RETURNWAIT (the second number for it)
-        342 => machine.store = remembered(machine, 341, 0),
-        // H/I/J_FLAG_ALLOC(count) / _FREE: RealLiveMax's extra variable
-        // banks. Their sizes are kept; this interpreter's bytecode reader
-        // has no bank codes for them, so no script here can address them.
-        3600 | 3610 | 3620 => {
-            let count = machine.int_param(command, 0)?;
-            machine.sys.remembered.insert(opcode, count);
+        // GET_RETURNWAIT / SET_RETURNWAIT / GET_RETURNWAITMOD
+        340 => machine.store = remembered(machine, 341, 0),
+        341 => {
+            let ms = machine.int_param(command, 0)?.max(0);
+            machine.sys.remembered.insert(341, ms);
         }
-        3601 | 3611 | 3621 => {
-            machine.sys.remembered.remove(&(opcode - 1));
+        342 => machine.store = remembered(machine, 343, 0),
+        // Each ALLOC first releases its old bank, including on invalid sizes.
+        3600 | 3601 | 3610 | 3611 | 3620 | 3621 => {
+            let slot = usize::from((opcode - 3600) / 10);
+            let count = if opcode % 10 == 0 {
+                Some(machine.int_param(command, 0)?)
+            } else {
+                None
+            };
+            machine.memory.allocate_dynamic(slot, count)?;
         }
         // SYSTEMMENUSUB: the system command menu.
         1217 => machine.sys.ui.request(crate::ui::Request::SyscomMenu),
@@ -480,27 +559,47 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Option<Next>
         }
         // CG table
         1505..=1510 | 1800..=1853 => cg_table(machine, command)?,
-        // CURSORAREA_*: keyboard navigation areas of the original's UI.
-        1600 | 1601 => {}
+        // The two arguments of GET are input coordinates in this player,
+        // despite the output markers in the later compiler declaration.
+        1600 => {
+            let name = machine.str_param(command, 0)?;
+            machine.sys.ui.area = Default::default();
+            machine.sys.remembered.insert(1602, 1);
+            let bytes = machine.sys.resources.cursor_area(&name)?;
+            machine.sys.ui.area = crate::cursor_area::Area::decode(&bytes)?;
+        }
+        1601 => machine.sys.ui.area = Default::default(),
         1610 => {
-            let (x, y) = machine.sys.input.mouse;
-            write_ints(machine, command, 0, &[x, y])?;
-            machine.store = -1;
+            let point = if command.params.is_empty() {
+                None
+            } else {
+                Some((
+                    machine.int_param(command, 0)?,
+                    machine.int_param(command, 1)?,
+                ))
+            };
+            machine.store = crate::cursor_area::current(machine, point);
         }
-        1620 => machine.store = -1,
+        1620 => {
+            machine.sys.remembered.insert(1602, 1);
+            machine.push_long_op(Box::new(crate::cursor_area::Wait::default()));
+        }
         // EDITBOX_*_GET: key events of text boxes.
-        1712..=1715 => machine.store = 0,
-        // SET_SYSTEM_FLAG_UNREADJUMP / _SYSBTNHIDE
-        2060 | 2061 => {
-            let value = machine.int_param(command, 0)?;
-            machine.sys.remembered.insert(opcode, value);
-        }
+        1712..=1715 => machine.store = machine.sys.ui.edit_event(opcode),
         // GET_SYSTEM_FLAG_WAKUMOD
         2376 => machine.store = machine.sys.settings.waku_all,
         // GET_SYSTEM_FLAG_DEFAULT_*
         2622..=2671 => machine.store = system_default(machine, opcode),
-        // CHECK_SYSTEM_FLAG_DISPLAYMOD(mode): every mode is possible.
-        2700 => machine.store = 1,
+        // CHECK_SYSTEM_FLAG_DISPLAYMOD compares the normalized request
+        // with the mode available at startup. Fullscreen is not a window.
+        2700 => {
+            let requested = match machine.int_param(command, 0)? {
+                m @ 0..=5 => m,
+                _ => 1,
+            };
+            machine.store =
+                i32::from(requested != 0 && machine.sys.window_mode(requested) == requested);
+        }
         // DATASAVE_SAVEPOINT(_SEPLAY)(slot[, message]), save
         3004 | 3005 | 3104 | 3105 => {
             let slot = machine.int_param(command, 0)?;
@@ -580,13 +679,18 @@ fn system_default(machine: &Machine, opcode: u16) -> i32 {
         2650 => d.font_quality,
         2651 => d.font_weight,
         2652 => d.font_shadow,
-        2661 => i32::from(!d.skip_animations),
+        2661 => i32::from(d.skip_animations),
+        2665 => i32::from(d.wheel_advances_text),
+        2667 => i32::from(d.click_skips_wipe),
+        2668 => i32::from(d.keep_voice_on_advance),
+        2670 => i32::from(d.skip_unread),
+        2671 => i32::from(d.hide_system_buttons),
         2663 => i32::from(d.confirm_save_load),
         2666 => d.sound_quality,
-        // character voices on, full volume, normal speed, the rest off
-        2628 | 2660 | 2664 | 2665 => 1,
+        // Character voices on, full volume. Speed-up switches start off.
+        2628 => 1,
         2639 => 255,
-        2643 => 100,
+        2643 => d.koe_speed_percent,
         _ => 0,
     }
 }
@@ -732,8 +836,8 @@ pub const EXBTN_MOD: u16 = 4580;
 const MOUSEACTIONCALL: u16 = 21200;
 /// `CCOM_QUAKE_ON/OFF` by buffer, `CCOM_FULLQUAKE`, `CCOM_SYSBTN`,
 /// `CCOM_HINT`, `CCOM_SELBTN`, `LOADEVENT_G_FLAG_SET`.
-const CCOM_QUAKE: u16 = 12060;
-const CCOM_SWITCHES: u16 = 12080;
+// Independent of per-object quake exclusions.
+pub(crate) const CCOM_SWITCHES: u16 = 12200;
 const LOADEVENT: u16 = 13000;
 
 /// The ids an `(id)` / `()` pair of forms names: one, or all of `count`.
@@ -752,6 +856,8 @@ fn ids(machine: &mut Machine, command: &Command, count: i32) -> Result<std::ops:
 pub fn event_loop(machine: &mut Machine, command: &Command) -> Result<Next> {
     let opcode = command.op.opcode;
     match opcode {
+        100 => super::special::push(machine, command)?,
+        101 => super::special::pop(machine, command)?,
         // INTERRUPT_CHANGE(scenario, entrypoint)
         122 => {
             let scene = machine.int_param(command, 0)?;
@@ -777,7 +883,10 @@ pub fn event_loop(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         // CANCELCALL: the right-click routine, as if right-clicked.
         200 => {
+            let caller = machine.stack.len() - 1;
             if crate::modules::menu::invoke_cancel_call(machine)? {
+                // Unlike a mouse-triggered call, this instruction must be consumed.
+                machine.stack[caller].ip += 1;
                 return Ok(Next::Jumped);
             }
             crate::modules::menu::open_context_menu(machine)?;
@@ -870,8 +979,7 @@ pub fn event_loop(machine: &mut Machine, command: &Command) -> Result<Next> {
             let op = crate::ui::MessageBox::with_buttons(title, message, buttons);
             machine.push_long_op(Box::new(op));
         }
-        // CCOM_MSGBK_START_READY: the backlog opens on demand here.
-        1010 => {}
+        1010 => crate::backlog::open(&mut machine.sys),
         // CCOM_QUAKE_ON / _OFF([buf | first, last])
         1206 | 1207 => {
             let v = machine.int_params_from(command, 0)?;
@@ -881,44 +989,21 @@ pub fn event_loop(machine: &mut Machine, command: &Command) -> Result<Next> {
                 [first, last, ..] => (first, last),
             };
             for buf in first.max(0)..=last.min(99) {
-                machine
-                    .sys
-                    .remembered
-                    .insert(CCOM_QUAKE + buf as u16, i32::from(opcode == 1206));
+                if opcode == 1207 {
+                    machine.sys.gfx.quake_excluded.insert(buf);
+                } else {
+                    machine.sys.gfx.quake_excluded.remove(&buf);
+                }
             }
         }
         // CCOM_FULLQUAKE / _SYSBTN / _HINT / _SELBTN _ON / _OFF
         1208..=1215 => {
+            machine.sys.gfx.refresh_requested = true;
             let key = CCOM_SWITCHES + (opcode - 1208) / 2;
             machine
                 .sys
                 .remembered
                 .insert(key, i32::from(opcode.is_multiple_of(2)));
-        }
-        // CCOM_LOCAL_NAME_EXCOPY(index): the local name as it was at the
-        // savepoint; _NOW keeps the current one (a no-op here).
-        2001 | 2005 => {
-            let index = machine.int_param(command, 0)?.max(0) as usize;
-            let memory = &mut machine.memory;
-            if let Some(saved) = memory.savepoint.local_names.get(index).cloned()
-                && let Some(name) = memory.local.local_names.get_mut(index)
-            {
-                *name = saved;
-            }
-        }
-        2003 => {}
-        // CCOM_LOCAL_FLAG_EXCOPY_NOW(var) keeps the current value;
-        // _SAVEPOINT restores the savepoint's.
-        2002 => {}
-        2004 => {
-            for index in 0..command.params.len() {
-                let target = machine.int_target_param(command, index)?;
-                if let IntTarget::Mem(reference) = target
-                    && let Some(value) = machine.memory.savepoint_int(reference)
-                {
-                    machine.set_target(target, value)?;
-                }
-            }
         }
         // CCOM_SET_WINDOW_EXBTN_ON / _OFF (_NOW, _SAVEPOINT)([button])
         2010..=2015 => {

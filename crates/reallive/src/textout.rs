@@ -370,6 +370,10 @@ pub fn place_char(sys: &mut System, index: usize, c: char, rest: &[char]) -> boo
     });
     state.x += advance(&config, size, c);
     state.chars_since_pause += 1;
+    if sys.owner_text_count == 0 {
+        sys.owner_text_start = Some(sys.clock.now());
+    }
+    sys.owner_text_count = sys.owner_text_count.saturating_add(1);
     if indent_after && config.indent_use {
         state.indent = state.x;
     }
@@ -518,6 +522,7 @@ pub enum PauseKind {
 }
 
 fn finish_pause(sys: &mut System, kind: PauseKind) {
+    sys.reset_owner_text();
     let index = sys.text.active;
     let r_command = sys.text.windows[index].r_command_mod != 0;
     {
@@ -650,7 +655,7 @@ impl LongOp for TextoutOp {
 pub struct PauseOp {
     kind: PauseKind,
     start: u64,
-    skip_start: Option<u64>,
+    return_wait: Option<u64>,
 }
 
 impl PauseOp {
@@ -658,7 +663,15 @@ impl PauseOp {
         Self {
             kind,
             start: machine.sys.now(),
-            skip_start: None,
+            // 443CD0 snapshots the duration at the start of a key wait.
+            // 4AFCC0 treats 60 seconds and above as no automatic return.
+            return_wait: machine
+                .sys
+                .remembered
+                .get(&341)
+                .copied()
+                .filter(|t| (1..60000).contains(t) && machine.sys.remembered.get(&343) == Some(&1))
+                .map(|t| t as u64),
         }
     }
 }
@@ -667,6 +680,11 @@ impl LongOp for PauseOp {
     fn step(&mut self, machine: &mut Machine) -> Result<bool> {
         let now = machine.sys.now();
         machine.sys.text.waiting_since.get_or_insert(self.start);
+        let max = machine.profile == crate::engine::Profile::Max;
+        // 4441A0: 15/205/206 request P, 207 and 210 request R.
+        machine.sys.using_page_cursor = matches!(self.kind, PauseKind::Spause)
+            || (self.kind == PauseKind::Pause
+                && machine.sys.text.windows[machine.sys.text.active].r_command_mod != 0);
         let sys = &mut machine.sys;
         // Hidden windows: any click shows them again.
         if sys.text.hidden_temporarily {
@@ -699,9 +717,11 @@ impl LongOp for PauseOp {
         for event in events {
             match event {
                 InputEvent::Press(Button::Left) | InputEvent::KeyDown(Key::Enter) => done = true,
-                InputEvent::Press(Button::WheelDown) | InputEvent::KeyDown(Key::PageDown) => {
-                    done = true
+                // 46D400 only gates wheel input, not the keyboard.
+                InputEvent::Press(Button::WheelDown) => {
+                    done |= !max || sys.settings.wheel_advances_text
                 }
+                InputEvent::KeyDown(Key::PageDown) => done = true,
                 InputEvent::Press(Button::WheelUp) | InputEvent::KeyDown(Key::PageUp) => {
                     crate::backlog::open(sys);
                 }
@@ -722,10 +742,6 @@ impl LongOp for PauseOp {
         if sys.should_fast_forward() {
             done = true;
         }
-        // Skip mode fast-forwards through text already read.
-        if sys.syscom.skip_mode && sys.text.kidoku_read() {
-            done = true;
-        }
         if sys.settings.auto_mode {
             let chars = sys.text.states[sys.text.active].chars_since_pause;
             let wait = sys.settings.auto_base_time + sys.settings.auto_char_time * chars;
@@ -734,8 +750,20 @@ impl LongOp for PauseOp {
                 done = true;
             }
         }
-        let _ = self.skip_start;
+        if sys.remembered.get(&343) == Some(&1) && sys.remembered.get(&341) != Some(&0) {
+            done |= self
+                .return_wait
+                .is_some_and(|duration| now.saturating_sub(self.start) >= duration);
+        }
         if done {
+            // 46D650 -> 488570. Skip overrides KOEDONTSTOP. PageFull
+            // continues the current utterance rather than starting another.
+            if max
+                && self.kind != PauseKind::PageFull
+                && (!sys.settings.keep_voice_on_advance || sys.should_fast_forward())
+            {
+                sys.sound.end_message_voice(now);
+            }
             sys.text.waiting_since = None;
             finish_pause(sys, self.kind);
         }
@@ -1146,7 +1174,7 @@ fn draw_window(
             draw_name_box(sys, frame, &config, window, &name, alpha);
         }
     }
-    if index == sys.text.active {
+    if index == sys.text.active && sys.remembered.get(&361) != Some(&0) {
         if let Some(since) = sys.text.waiting_since {
             draw_key_cursor(sys, frame, &config, geometry, origin, since);
         }
@@ -1291,7 +1319,11 @@ fn draw_key_cursor(
     since: u64,
 ) {
     let exe = sys.gameexe.clone();
-    let cursor = sys.key_cursor;
+    let cursor = if sys.using_page_cursor {
+        sys.page_cursor
+    } else {
+        sys.key_cursor
+    };
     let key = |part: &str| format!("CURSOR.{cursor:03}.{part}");
     let Some(name) = exe.str(&key("NAME")).map(str::to_owned) else {
         return;

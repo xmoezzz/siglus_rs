@@ -4,6 +4,7 @@
 //! | --- | --- | --- |
 //! | `intA`–`intF` | local (saved with a game) | 2000 |
 //! | `intG`, `intZ` | global (shared by all saves) | 2000 |
+//! | `intH`–`intJ` | dynamically allocated, never saved | 1–999999 |
 //! | `intL` | per call frame (`*_with` arguments) | 40 |
 //! | `strS` | local | 2000 |
 //! | `strM` | global | 2000 |
@@ -32,7 +33,7 @@ pub const NAME_COUNT: usize = 702;
 /// A decoded integer memory reference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct IntRef {
-    /// 0–6 = A–G, 7 = Z, 8 = L.
+    /// 0–6 = A–G, 7 = Z, 8 = L, 9–11 = H–J.
     pub bank: u8,
     /// 0 = 32-bit, 1 = 1-bit, 2 = 2-bit, 3 = 4-bit, 4 = 8-bit.
     pub width: u8,
@@ -41,6 +42,9 @@ pub struct IntRef {
 
 pub const BANK_Z: u8 = 7;
 pub const BANK_L: u8 = 8;
+// Keep existing internal Z and L indices stable.
+pub const BANK_H: u8 = 9;
+pub const BANK_J: u8 = BANK_H + 2;
 
 impl IntRef {
     /// Decodes a bytecode bank byte.
@@ -48,6 +52,7 @@ impl IntRef {
         let width = byte / 26;
         let bank = match byte % 26 {
             b @ 0..=6 => b,
+            b @ bank::INT_H..=bank::INT_J => BANK_H + (b - bank::INT_H),
             bank::INT_Z => BANK_Z,
             bank::INT_L => BANK_L,
             _ => return None,
@@ -55,12 +60,13 @@ impl IntRef {
         (width <= 4).then_some(Self { bank, width, index })
     }
 
-    /// `A`–`G`, `Z` or `L`, optionally with a width suffix (`"b"`, `"2b"`,
+    /// `A`–`J`, `Z` or `L`, optionally with a width suffix (`"b"`, `"2b"`,
     /// `"4b"`, `"8b"`).
     pub fn named(name: &str, index: i32) -> Option<Self> {
         let mut chars = name.chars();
         let bank = match chars.next()?.to_ascii_uppercase() {
             c @ 'A'..='G' => c as u8 - b'A',
+            c @ 'H'..='J' => BANK_H + (c as u8 - b'H'),
             'Z' => BANK_Z,
             'L' => BANK_L,
             _ => return None,
@@ -78,6 +84,7 @@ impl IntRef {
 
     pub fn to_bytecode(self) -> u8 {
         let base = match self.bank {
+            b @ BANK_H..=BANK_J => bank::INT_H + (b - BANK_H),
             BANK_Z => bank::INT_Z,
             BANK_L => bank::INT_L,
             other => other,
@@ -88,6 +95,7 @@ impl IntRef {
     pub fn name(self) -> String {
         let bank = match self.bank {
             0..=6 => char::from(b'A' + self.bank).to_string(),
+            b @ BANK_H..=BANK_J => char::from(b'H' + (b - BANK_H)).to_string(),
             BANK_Z => "Z".into(),
             _ => "L".into(),
         };
@@ -212,11 +220,36 @@ pub struct Memory {
     pub global: GlobalMemory,
     /// Local memory at the last savepoint.
     pub savepoint: LocalMemory,
+    pub(crate) dynamic: [Vec<i32>; 3],
 }
 
 impl Memory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn has_dynamic(&self) -> bool {
+        self.dynamic.iter().any(|words| !words.is_empty())
+    }
+
+    pub(crate) fn clear_dynamic(&mut self) {
+        self.dynamic = Default::default();
+    }
+
+    pub(crate) fn allocate_dynamic(&mut self, slot: usize, count: Option<i32>) -> Result<()> {
+        let words = &mut self.dynamic[slot];
+        *words = Vec::new();
+        let Some(n) = count else { return Ok(()) };
+        // SDK 006 releases the previous storage even on a rejected resize.
+        if !(1..=999_999).contains(&n) {
+            bail!(
+                "reallive: {}_FLAG_ALLOC count {n} outside 1..=999999",
+                char::from(b'H' + slot as u8)
+            );
+        }
+        words.try_reserve_exact(n as usize)?;
+        words.resize(n as usize, 0);
+        Ok(())
     }
 
     fn words<'a>(&'a self, bank: u8, frame: &'a FrameMemory) -> Result<&'a [i32]> {
@@ -225,6 +258,7 @@ impl Memory {
             6 => &self.global.int_g,
             BANK_Z => &self.global.int_z,
             BANK_L => &frame.int_l,
+            b @ BANK_H..=BANK_J => &self.dynamic[usize::from(b - BANK_H)],
             _ => bail!("reallive: invalid integer bank {bank}"),
         })
     }
@@ -239,6 +273,7 @@ impl Memory {
             6 => &mut self.global.int_g,
             BANK_Z => &mut self.global.int_z,
             BANK_L => &mut frame.int_l,
+            b @ BANK_H..=BANK_J => &mut self.dynamic[usize::from(b - BANK_H)],
             _ => bail!("reallive: invalid integer bank {bank}"),
         })
     }

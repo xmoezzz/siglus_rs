@@ -140,17 +140,17 @@ fn read_display(machine: &mut Machine, args: &Args, at: usize, end: usize) -> Re
     let mut dest = (values[4], values[5]);
     match rest {
         2 => transition.opacity = args.int(machine, at + 1)?,
-        6 | 7 => {
+        7 | 8 => {
             src = Some(args.rect(machine, at + 1)?);
             dest = (args.int(machine, at + 5)?, args.int(machine, at + 6)?);
-            if rest == 7 {
+            if rest == 8 {
                 transition.opacity = args.int(machine, at + 7)?;
             }
         }
         _ => {}
     }
     // Rects that cover nothing mean "the whole picture".
-    if src.is_some_and(|r| r.w <= 1 && r.h <= 1 && r.x == 0 && r.y == 0) {
+    if rest <= 2 && src.is_some_and(|r| r.w <= 1 && r.h <= 1 && r.x == 0 && r.y == 0) {
         src = None;
     }
     Ok(Display {
@@ -178,6 +178,9 @@ fn push_stack(machine: &mut Machine, what: &str) {
     stack.push(what.to_owned());
     if stack.len() > 256 {
         stack.remove(0);
+        if let Some((_, pos)) = &mut machine.sys.gfx.keep {
+            *pos = pos.saturating_sub(1);
+        }
     }
 }
 
@@ -421,17 +424,44 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
         raw @ 82..=88 => (raw - 10, true),
         raw => (raw, false),
     };
+    // Max *_TIME puts the duration after SEL and before compositors.
+    // Inline effects already carry their duration in the 16-value tuple.
+    let mut normalized;
+    let mut time_override = None;
+    let command = if timed && matches!(opcode, 72..=78) {
+        let first = usize::from(opcode != 78);
+        let plain = leading_plain(command);
+        if plain.saturating_sub(first) < 16 {
+            let index = if machine.profile == crate::engine::Profile::Max {
+                first + 1
+            } else {
+                plain
+                    .checked_sub(1)
+                    .ok_or_else(|| anyhow!("missing transition time"))?
+            };
+            time_override = Some(machine.int_param(command, index)?);
+            normalized = command.clone();
+            normalized.params.remove(index);
+            &normalized
+        } else {
+            command
+        }
+    } else {
+        command
+    };
     let args = Args {
         command,
         rec: command.op.opcode >= 1000,
     };
-    let mut n = args.count();
-    let time_override = if timed && n > 0 {
-        n -= 1;
-        Some(args.int(machine, n)?)
-    } else {
-        None
-    };
+    let n = args.count();
+    if matches!(opcode, 11 | 72..=78) && std::mem::take(&mut machine.sys.gfx.wipe_with_window) {
+        let frame = crate::screen::compose_scene(&mut machine.sys);
+        machine.sys.gfx.set_dc(0, frame)?;
+        for state in &mut machine.sys.text.states {
+            state.visible = false;
+            state.animation = None;
+        }
+    }
     match opcode {
         // allocDC(dc, w, h) / freeDC(dc)
         15 => {
@@ -549,58 +579,43 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
             open_onto_screen(machine, image.as_ref(), display, opcode == 74, opcode == 73)?;
             push_stack(machine, if opcode == 73 { "grpOpenBg" } else { "grpOpen" });
         }
-        // grpMulti(filename | dc, effect..., compositors...)
-        75 | 77 => {
+        // BGCHR / BGCHRDC / BGCHRKEEP compose the entire bank first.
+        // The rectangle, destination and opacity apply to the final wipe.
+        75 | 77 | 78 => {
             let plain = leading_plain(command);
-            let before = crate::screen::compose_scene(&mut machine.sys);
-            let base = if opcode == 75 {
-                let name = args.str(machine, 0)?;
-                if name != "???" {
-                    machine.sys.default_grp = name.clone();
+            let base = match opcode {
+                78 => {
+                    let Some((kept, _)) = &machine.sys.gfx.keep else {
+                        return Ok(Next::Advance);
+                    };
+                    kept.clone()
                 }
-                load(machine, &name)?
-            } else {
-                let dc = args.int(machine, 0)?;
-                (*machine.sys.gfx.dc(dc)?).clone()
+                75 => {
+                    let name = args.str(machine, 0)?;
+                    if name != "???" {
+                        machine.sys.default_grp = name.clone();
+                    }
+                    std::rc::Rc::new(load(machine, &name)?)
+                }
+                _ => {
+                    let dc = args.int(machine, 0)?;
+                    machine.sys.gfx.dc(dc)?
+                }
             };
-            // The effect part is everything between the source and the
-            // compositors.
-            let mut display = read_display(machine, &args, 1, plain.min(n))?;
+            let mut display = read_display(machine, &args, usize::from(opcode != 78), plain)?;
             if let Some(time) = time_override {
                 display.transition.time = time;
             }
-            {
-                let dc1 = machine.sys.gfx.dc_mut(1)?;
-                let rect = dc1.rect();
-                dc1.fill(rect, [0, 0, 0, 255], 255);
-                let src = display.src.unwrap_or(base.rect());
-                dc1.blit(
-                    &base,
-                    src,
-                    display.dest.0,
-                    display.dest.1,
-                    255,
-                    Blend::Copy,
-                    None,
-                );
+            let gfx = &mut machine.sys.gfx;
+            if (base.width, base.height) == (gfx.width, gfx.height) {
+                gfx.dcs[1] = Some(base);
+            } else {
+                let dc1 = gfx.dc_mut(1)?;
+                dc1.fill(dc1.rect(), [0, 0, 0, 255], 255);
+                dc1.blit(&base, base.rect(), 0, 0, 255, Blend::Copy, None);
             }
             apply_compositors(machine, &args, plain)?;
-            let gfx = &mut machine.sys.gfx;
-            let dc1 = gfx.dc(1)?;
-            let dc0 = gfx.dc_mut(0)?;
-            let rect = dc0.rect();
-            dc0.blit(
-                &dc1,
-                rect,
-                0,
-                0,
-                opacity(display.transition.opacity),
-                Blend::Copy,
-                None,
-            );
-            gfx.promote_objects();
-            let after = crate::screen::compose_scene(&mut machine.sys);
-            start_transition(machine, display.transition, before, after);
+            open_onto_screen(machine, None, display, false, true)?;
             push_stack(machine, "grpMulti");
         }
         // Copies and filtered blits.
@@ -896,17 +911,21 @@ pub fn dispatch(machine: &mut Machine, command: &Command) -> Result<Next> {
             gfx.dc_mut(dst_dc)?
                 .blit(&src, rect, 0, 0, opacity(alpha), Blend::Mask, None);
         }
-        // BGCHRKEEP / RECTBGCHRKEEP(sel...): keep the background and the
-        // characters as they are; nothing changes on screen. GRPKEEP too.
-        78 | 10 => {}
-        // GRPKEEPBACK(sel): the same picture, with the background objects
-        // brought forward through the transition.
+        // 4DA890 saves exactly bank zero. Other DCs remain live.
+        10 => {
+            let gfx = &mut machine.sys.gfx;
+            let source = gfx.dc(0)?;
+            push_stack(machine, "grpKeep");
+            let gfx = &mut machine.sys.gfx;
+            gfx.keep = Some((source, gfx.stack.len()));
+        }
         11 => {
-            let mut display = read_display(machine, &args, 0, n)?;
-            if let Some(time) = time_override {
-                display.transition.time = time;
+            let display = read_display(machine, &args, 0, n)?;
+            if let Some((kept, position)) = machine.sys.gfx.keep.clone() {
+                machine.sys.gfx.dcs[1] = Some(kept);
+                open_onto_screen(machine, None, display, false, true)?;
+                machine.sys.gfx.stack.truncate(position);
             }
-            open_onto_screen(machine, None, display, false, true)?;
         }
         // BANKBANK(source, destination): a whole DC copied.
         17 => {

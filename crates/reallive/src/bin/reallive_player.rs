@@ -66,6 +66,10 @@ struct Args {
     #[arg(long)]
     scene: Option<i32>,
 
+    /// Select RealLiveMax for games with a renamed or absent Max executable.
+    #[arg(long)]
+    reallive_max: bool,
+
     /// Run without sound.
     #[arg(long)]
     no_audio: bool,
@@ -106,13 +110,19 @@ struct PlayerState {
     cursor: (f64, f64),
     modifiers: ModifiersState,
     title: String,
+    applied_mode: Option<i32>,
+    alt_menu_pending: bool,
     width: u32,
     height: u32,
     last_tick: std::time::Instant,
 }
 
 impl PlayerState {
-    async fn new(window: &'static dyn Window, engine: Engine) -> Result<Self> {
+    async fn new(window: &'static dyn Window, mut engine: Engine) -> Result<Self> {
+        engine.machine.sys.display_size = window
+            .current_monitor()
+            .and_then(|m| m.current_video_mode())
+            .map(|mode| (mode.size().width, mode.size().height));
         let (width, height) = (
             engine.machine.sys.gfx.width as u32,
             engine.machine.sys.gfx.height as u32,
@@ -278,6 +288,8 @@ impl PlayerState {
             cursor: (0.0, 0.0),
             modifiers: ModifiersState::empty(),
             title: String::new(),
+            applied_mode: None,
+            alt_menu_pending: false,
             width,
             height,
             last_tick: std::time::Instant::now(),
@@ -323,6 +335,30 @@ impl PlayerState {
         }
         let (vx, vy, vw, vh) = self.viewport();
         let sys = &mut self.engine.machine.sys;
+        if self.applied_mode != Some(sys.settings.screen_mode) {
+            let previous = self.applied_mode;
+            self.applied_mode = Some(sys.settings.screen_mode);
+            if (sys.settings.screen_mode == 0) != window.fullscreen().is_some() {
+                window.set_fullscreen(
+                    (sys.settings.screen_mode == 0).then_some(Fullscreen::Borderless(None)),
+                );
+            }
+            let mode = sys.window_mode(sys.settings.screen_mode);
+            if mode != 0 && (previous.is_some() || mode != 1) {
+                let quarters = match mode {
+                    2 => 2,
+                    3 => 3,
+                    4 => 6,
+                    5 => 8,
+                    _ => 4,
+                };
+                let size = winit::dpi::PhysicalSize::new(
+                    self.width * quarters / 4,
+                    self.height * quarters / 4,
+                );
+                let _ = window.request_surface_size(size.into());
+            }
+        }
         if let Some((x, y)) = sys.warp_cursor.take() {
             let px = f64::from(vx) + f64::from(x) * f64::from(vw) / f64::from(self.width);
             let py = f64::from(vy) + f64::from(y) * f64::from(vh) / f64::from(self.height);
@@ -337,8 +373,8 @@ impl PlayerState {
             self.title = title;
             window.set_title(&self.title);
         }
-        window.set_cursor_visible(sys.cursor_visible);
         let frame = self.engine.render();
+        window.set_cursor_visible(self.engine.cursor_visible());
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.frame_texture,
@@ -404,6 +440,7 @@ impl PlayerState {
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(output);
+        self.engine.yield_after_frame();
         Ok(true)
     }
 }
@@ -462,8 +499,12 @@ impl App {
         options.audio = !self.args.no_audio;
         options.save_dir = self.args.save_dir.clone();
         options.start_scene = self.args.scene;
-        Engine::open(options)
-            .with_context(|| format!("open RealLive game at {}", self.args.game_root.display()))
+        if self.args.reallive_max {
+            Engine::open_with_profile(options, reallive::engine::Profile::Max)
+        } else {
+            Engine::open(options)
+        }
+        .with_context(|| format!("open RealLive game at {}", self.args.game_root.display()))
     }
 }
 
@@ -554,6 +595,8 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Focused(false) => {
+                state.alt_menu_pending = false;
+                state.engine.machine.sys.ui.focus_input(None);
                 let input = &mut state.engine.machine.sys.input;
                 input.ctrl = false;
                 input.shift = false;
@@ -596,13 +639,24 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if pressed
-                        && (code == KeyCode::F11
-                            || (code == KeyCode::Enter && state.modifiers.alt_key()))
+                    if matches!(code, KeyCode::AltLeft | KeyCode::AltRight) {
+                        if !pressed && std::mem::take(&mut state.alt_menu_pending) {
+                            state.engine.alt_menu();
+                        } else if pressed && !event.repeat {
+                            state.alt_menu_pending = true;
+                        }
+                        return;
+                    }
+                    if pressed {
+                        state.alt_menu_pending = false;
+                    }
+                    if code == KeyCode::F11 || (code == KeyCode::Enter && state.modifiers.alt_key())
                     {
-                        let fullscreen = window.fullscreen().is_some();
-                        window
-                            .set_fullscreen((!fullscreen).then_some(Fullscreen::Borderless(None)));
+                        if pressed && !event.repeat {
+                            state.engine.machine.sys.settings.screen_mode =
+                                i32::from(window.fullscreen().is_some());
+                        }
+                        return;
                     } else if let Some(key) = map_key(code) {
                         state.engine.input(if pressed {
                             InputEvent::KeyDown(key)

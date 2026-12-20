@@ -588,6 +588,7 @@ pub fn properties(machine: &mut Machine, command: &Command) -> Result<Next> {
                                 .sum()
                         })
                         .unwrap_or(0);
+                    o.animation_pause = None;
                     o.animation = Some(Animation {
                         start: now.saturating_sub(offset as u64),
                         after: AfterAnimation::Stop,
@@ -598,9 +599,7 @@ pub fn properties(machine: &mut Machine, command: &Command) -> Result<Next> {
             })?;
             // Frozen on that frame.
             for r in &t.refs {
-                if !r.bg && r.child.is_none() && r.buf >= 0 {
-                    machine.sys.gfx.pause_animation(r.buf as usize, now);
-                }
+                machine.sys.gfx.animation_control(*r, 1, now)?;
             }
         }
         // OBJFRONTSET_WEATHER_REPCNT(count) / _WEATHERPARAM_TYPEB(...)
@@ -619,9 +618,13 @@ pub fn properties(machine: &mut Machine, command: &Command) -> Result<Next> {
                 d.area = Rect::from_corners(get(13), get(14), get(15), get(16));
             }
         })?,
-        // OBJFRONTSET_FILTER_MOD / _MMX_USE / _QUAKE_USE: rendering
-        // switches of the original with no counterpart here.
-        1060 | 1073 | 1074 => {}
+        1060 => each(machine, &t.refs, |o| o.params.filter = Some(get(0) != 0))?,
+        1073 => each(machine, &t.refs, |o| {
+            o.params.mmx = v.is_empty() || get(0) != 0
+        })?,
+        1074 => each(machine, &t.refs, |o| {
+            o.params.quake = v.is_empty() || get(0) != 0
+        })?,
         // OBJFRONTSET_BTNOFF / _BTNPUSHKEEP / _BTNACTIONNO
         1065 => each(machine, &t.refs, |o| o.params.button.is_button = 0)?,
         1067 => each(machine, &t.refs, |o| {
@@ -877,6 +880,8 @@ fn install(machine: &mut Machine, r: ObjectRef, data: ObjectData) -> Result<&mut
     let object = machine.sys.gfx.object_mut(r)?;
     object.data = Some(data);
     object.animation = None;
+    object.kept = None;
+    object.animation_pause = None;
     object.mutators.clear();
     Ok(object)
 }
@@ -1002,69 +1007,52 @@ pub fn creation(machine: &mut Machine, command: &Command) -> Result<Next> {
 pub fn animation(machine: &mut Machine, command: &Command) -> Result<Next> {
     let opcode = command.op.opcode;
     let now = machine.sys.now();
-    // The *ALL forms (100..106): every object of the layer.
-    if (100..=106).contains(&opcode) && opcode != 104 {
+    if (100..=106).contains(&opcode) {
+        let bg = is_bg(command.op.module);
+        let parent = if command.op.modtype == 2 {
+            Some(machine.int_param(command, 0)?)
+        } else {
+            None
+        };
         let gfx = &mut machine.sys.gfx;
-        let objects: Vec<usize> = (0..OBJECT_COUNT)
-            .filter(|&i| gfx.fg.get(i).is_some_and(Option::is_some))
+        let refs: Vec<_> = (0..OBJECT_COUNT as i32)
+            .map(|id| ObjectRef {
+                bg,
+                buf: parent.unwrap_or(id),
+                child: parent.map(|_| id),
+            })
+            .filter(|&r| gfx.object(r).is_some())
             .collect();
         match opcode {
-            100 => {
-                for &i in &objects {
-                    if let Some(Some(o)) = gfx.fg.get_mut(i) {
-                        o.animation = None;
-                    }
-                }
-            }
-            101 => objects.iter().for_each(|&i| gfx.pause_animation(i, now)),
-            102 => objects.iter().for_each(|&i| gfx.resume_animation(i, now)),
             103 => {
                 machine.store = i32::from(
-                    !objects
+                    !refs
                         .iter()
-                        .any(|&i| gfx.fg[i].as_ref().is_some_and(Object::is_animating)),
-                );
+                        .any(|&r| gfx.object(r).is_some_and(Object::is_animating)),
+                )
             }
-            // KEEPALL / RELEASEALL: nothing is discarded between scenes here.
-            _ => {}
+            104 => machine.push_long_op(Box::new(MutatorWait {
+                refs,
+                id: None,
+                repno: None,
+                clickable: false,
+            })),
+            _ => {
+                for r in refs {
+                    gfx.animation_control(r, opcode - 100, now)?;
+                }
+            }
         }
-        return Ok(Next::Advance);
-    }
-    if opcode == 104 {
-        // objWaitAll: every animating object of both layers.
-        let bg = is_bg(command.op.module);
-        let refs = (0..OBJECT_COUNT as i32)
-            .map(|buf| ObjectRef {
-                bg,
-                buf,
-                child: None,
-            })
-            .collect();
-        machine.push_long_op(Box::new(MutatorWait {
-            refs,
-            id: None,
-            repno: None,
-            clickable: false,
-        }));
         return Ok(Next::Advance);
     }
     let t = targets(machine, command, false)?;
     let v = ints(machine, command, t.args)?;
     match opcode {
-        // OBJFRONTANM_PAUSE / _RESUME
-        1 | 2 => {
-            for r in &t.refs {
-                if r.child.is_none() && !r.bg && r.buf >= 0 {
-                    if opcode == 1 {
-                        machine.sys.gfx.pause_animation(r.buf as usize, now);
-                    } else {
-                        machine.sys.gfx.resume_animation(r.buf as usize, now);
-                    }
-                }
+        1 | 2 | 5 | 6 => {
+            for &r in &t.refs {
+                machine.sys.gfx.animation_control(r, opcode, now)?;
             }
         }
-        // OBJFRONTANM_KEEP / _RELEASE
-        5 | 6 => {}
         // *GANANM_NEXT_LOOP / _ONESHOT / _ONESHOTFREE / _ONESHOTWAIT /
         // _ONESHOTWAITFREE / _EYE / _KOESYNC(set): after the running one.
         3101..=3109 => {
@@ -1107,6 +1095,7 @@ pub fn animation(machine: &mut Machine, command: &Command) -> Result<Next> {
         3050 | 3051 => {
             let parameter = v.first().copied().unwrap_or(0);
             each(machine, &t.refs, |o| {
+                o.animation_pause = None;
                 o.animation = Some(Animation {
                     start: now,
                     after: AfterAnimation::Clear,
@@ -1125,6 +1114,7 @@ pub fn animation(machine: &mut Machine, command: &Command) -> Result<Next> {
             }
         }
         0 | 1000 => each(machine, &t.refs, |o| {
+            o.animation_pause = None;
             o.animation = None;
             if let Some(&pattern) = v.first() {
                 o.params.pattern = pattern;
@@ -1155,6 +1145,7 @@ pub fn animation(machine: &mut Machine, command: &Command) -> Result<Next> {
             };
             let parameter = v.first().copied().unwrap_or(0);
             each(machine, &t.refs, |o| {
+                o.animation_pause = None;
                 o.animation = Some(Animation {
                     start: now,
                     after,
@@ -1303,10 +1294,10 @@ pub fn getters(machine: &mut Machine, command: &Command) -> Result<Next> {
         }
         1066 => machine.store = p.button.state,
         1067 => machine.store = i32::from(p.button.state == 2),
-        // GET_MMX_USE / GET_QUAKE_USE / GET_FILTER_MOD: nothing special here.
-        1060 | 1073 => machine.store = 0,
+        1060 => machine.store = i32::from(p.filter.unwrap_or(false)),
+        1073 => machine.store = i32::from(p.mmx),
         1058 => machine.store = p.pattern,
-        1074 => machine.store = i32::from(object.has_mutator(QUAKE_ID, None)),
+        1074 => machine.store = i32::from(p.quake),
         // GET_TYPE: 0 none, then by kind of contents.
         1101 => {
             machine.store = match &object.data {
@@ -1368,6 +1359,8 @@ pub fn getters(machine: &mut Machine, command: &Command) -> Result<Next> {
 fn free(object: &mut Object, reset_params: bool) {
     object.data = None;
     object.animation = None;
+    object.kept = None;
+    object.animation_pause = None;
     object.mutators.clear();
     if reset_params {
         object.params = Default::default();
@@ -1388,7 +1381,7 @@ pub fn management(machine: &mut Machine, command: &Command) -> Result<Next> {
         62 => &[true],
         _ => &[false],
     };
-    let everything = matches!(opcode, 100..=102 | 110..=113 | 115 | 116);
+    let everything = matches!(opcode, 100..=102 | 110..=113);
     let child = command.op.modtype == 2;
     let parent = if child {
         Some(machine.int_param(command, 0)?)
@@ -1414,10 +1407,26 @@ pub fn management(machine: &mut Machine, command: &Command) -> Result<Next> {
             .collect()
     };
     match opcode {
-        // SAVECHILD_ON / _OFF: children are always saved here.
-        6 | 7 => {}
-        // GET_FILENAME / GET_GAN_FILENAME(buf, var); the _ALL forms have
-        // nothing to write to.
+        6 | 7 => {
+            let start = machine.int_param(command, first)?;
+            let end = machine.int_param_or(command, first + 1, start)?;
+            for &bg in layers {
+                for buf in start.max(0)..=end.min(OBJECT_COUNT as i32 - 1) {
+                    machine
+                        .sys
+                        .gfx
+                        .object_mut(ObjectRef {
+                            bg,
+                            buf,
+                            child: None,
+                        })?
+                        .params
+                        .save_children = opcode == 6;
+                }
+            }
+        }
+        // GET_FILENAME / GET_GAN_FILENAME(buf, var). Max 4E1170 and
+        // 4F7210 have no corresponding 115/116 entries.
         15 | 16 => {
             let buf = machine.int_param(command, first)?;
             let target = machine.str_target_param(command, first + 1)?;
@@ -1449,7 +1458,6 @@ pub fn management(machine: &mut Machine, command: &Command) -> Result<Next> {
             };
             machine.write_string(target, name)?;
         }
-        115 | 116 => {}
         // OBJCOPYALL: every foreground object to the background.
         102 => {
             let gfx = &mut machine.sys.gfx;

@@ -24,7 +24,8 @@ pub struct Frame {
 pub struct Animation {
     /// Frames advance with time (otherwise the first is shown).
     pub multiframe: bool,
-    /// At the end: 0 repeat, 3 continue with the layer's next animation.
+    pub weight: i32,
+    /// 0 loops, 1 chooses a weighted alternative, 2 holds, 3 chains.
     pub next_mode: i32,
     pub frames: Vec<Frame>,
     pub total_ms: i32,
@@ -141,9 +142,9 @@ impl HikScript {
                     r.skip(1)?;
                     layer(&mut script)?.animations.push(Animation::default());
                 }
-                30100 => animation(&mut script)?.multiframe = r.i32()? != 0,
+                30100 => animation(&mut script)?.multiframe = r.i32()? == 1,
                 30101 => animation(&mut script)?.next_mode = r.i32()?,
-                30102 => r.skip(1)?,
+                30102 => animation(&mut script)?.weight = r.i32()?,
                 40101 => {
                     r.skip(31)?;
                     animation(&mut script)?.frames.push(Frame {
@@ -172,12 +173,136 @@ impl HikScript {
                 layer.clip = None;
             }
             for animation in &mut layer.animations {
-                animation.total_ms = animation.frames.iter().map(|f| f.length_ms.max(0)).sum();
+                animation.total_ms = animation
+                    .frames
+                    .iter()
+                    .fold(0i32, |sum, f| sum.saturating_add(f.length_ms.max(0)));
             }
         }
         // Records come last layer first.
         script.layers.reverse();
         Ok(script)
+    }
+}
+
+// Max 41D880: a chain and its terminal clip form one NEXT step.
+// Consecutive random alternatives also share a step.
+#[derive(Debug, Clone)]
+struct Playback {
+    clip: usize,
+    started: u64,
+    pending: usize,
+    random: u64,
+    held: bool,
+}
+
+impl Playback {
+    fn group_end(clips: &[Animation], mut i: usize) -> usize {
+        while i + 1 < clips.len() && clips[i].multiframe {
+            let next = &clips[i + 1];
+            if clips[i].next_mode != 3
+                && !(clips[i].next_mode == 1 && next.multiframe && next.next_mode == 1)
+            {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    fn select(&mut self, clips: &[Animation], first: usize) {
+        self.held = false;
+        self.clip = first;
+        if !clips[first].multiframe || clips[first].next_mode != 1 {
+            return;
+        }
+        let group = &clips[first..=Self::group_end(clips, first)];
+        let total: u64 = group.iter().map(|c| c.weight.max(0) as u64).sum();
+        if total == 0 {
+            return;
+        }
+        // Keep visual randomness independent from the script's random stream.
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        let mut ticket = self.random % total;
+        for (offset, clip) in group.iter().enumerate() {
+            let weight = clip.weight.max(0) as u64;
+            if ticket < weight {
+                self.clip += offset;
+                break;
+            }
+            ticket -= weight;
+        }
+    }
+
+    // 41DF60 / 41DE20 / 41F060. Polling without composing a frame
+    // advances the same clock. A stopped one-shot holds its last frame.
+    fn sample(&mut self, clips: &[Animation], now: u64, skip: bool) -> (usize, bool) {
+        loop {
+            let Some(clip) = clips.get(self.clip) else {
+                return (0, false);
+            };
+            let duration = clip.total_ms.max(0) as u64;
+            let elapsed = now.saturating_sub(self.started);
+            let once = clip.multiframe && matches!(clip.next_mode, 2 | 3);
+            let finished = self.held || !clip.multiframe || elapsed >= duration || skip;
+            if self.pending > 0
+                && finished
+                && !(clip.multiframe && clip.next_mode == 3 && self.clip + 1 < clips.len())
+            {
+                let next = Self::group_end(clips, self.clip) + 1;
+                if next < clips.len() {
+                    self.pending -= 1;
+                    self.started = now;
+                    self.select(clips, next);
+                    continue;
+                }
+                self.pending = 0;
+            }
+            if !clip.multiframe {
+                return (0, false);
+            }
+            if once && finished {
+                if clip.next_mode == 3 && self.clip + 1 < clips.len() {
+                    self.started = if skip {
+                        now
+                    } else {
+                        self.started.saturating_add(duration)
+                    };
+                    self.select(clips, self.clip + 1);
+                    continue;
+                }
+                self.held = true;
+                return (clip.frames.len().saturating_sub(1), false);
+            }
+            if duration == 0 {
+                return (0, false);
+            }
+            if !once && elapsed >= duration {
+                self.started = now - elapsed % duration;
+                if clip.next_mode == 1 {
+                    let mut first = self.clip;
+                    while first > 0
+                        && clips[first - 1].multiframe
+                        && clips[first - 1].next_mode == 1
+                    {
+                        first -= 1;
+                    }
+                    self.select(clips, first);
+                    continue;
+                }
+            }
+            let mut t = now.saturating_sub(self.started);
+            for (index, frame) in clip.frames.iter().enumerate() {
+                let len = frame.length_ms.max(0) as u64;
+                if t < len {
+                    return (index, once);
+                }
+                t -= len;
+            }
+            return (clip.frames.len().saturating_sub(1), once);
+        }
     }
 }
 
@@ -188,15 +313,31 @@ pub struct HikRenderer {
     pub name: String,
     pub script: Rc<HikScript>,
     pub created: u64,
-    /// Per layer: (animation, when it started).
-    layers: Vec<(usize, u64)>,
+    layers: Vec<Playback>,
     /// `HAIKEI_SET_POS*`: shifts what each frame shows.
     pub offset: (i32, i32),
 }
 
 impl HikRenderer {
     pub fn new(name: &str, script: Rc<HikScript>, now: u64) -> Self {
-        let layers = vec![(0, now); script.layers.len()];
+        let layers = script
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, layer)| {
+                let mut state = Playback {
+                    held: false,
+                    clip: 0,
+                    started: now,
+                    pending: 0,
+                    random: (now ^ (i as u64).wrapping_mul(0x9e3779b97f4a7c15)) | 1,
+                };
+                if !layer.animations.is_empty() {
+                    state.select(&layer.animations, 0);
+                }
+                state
+            })
+            .collect();
         Self {
             name: name.to_owned(),
             script,
@@ -208,9 +349,25 @@ impl HikRenderer {
 
     /// `HAIKEI_NEXT`: every layer moves on to its next animation.
     pub fn next_animation(&mut self, now: u64) {
-        for (index, state) in self.layers.iter_mut().enumerate() {
-            let count = self.script.layers[index].animations.len().max(1);
-            *state = ((state.0 + 1) % count, now);
+        for (layer, state) in self.script.layers.iter().zip(&mut self.layers) {
+            state.sample(&layer.animations, now, false);
+            state.pending = (state.pending + 1).min(layer.animations.len());
+            state.sample(&layer.animations, now, false);
+        }
+    }
+
+    pub fn playing(&mut self, now: u64, skip: bool) -> bool {
+        let mut active = false;
+        for (layer, state) in self.script.layers.iter().zip(&mut self.layers) {
+            active |= state.sample(&layer.animations, now, skip).1;
+        }
+        active
+    }
+
+    pub(crate) fn resume_after(&mut self, elapsed: u64) {
+        self.created = self.created.saturating_add(elapsed);
+        for state in &mut self.layers {
+            state.started = state.started.saturating_add(elapsed);
         }
     }
 
@@ -234,35 +391,9 @@ impl HikRenderer {
                     dest.1 += (f64::from(layer.scroll_to.1 - layer.scroll_from.1) * p) as i32;
                 }
             }
-            let (ref mut number, ref mut started) = self.layers[index];
-            *number = (*number).min(layer.animations.len() - 1);
-            let mut animation = &layer.animations[*number];
-            let mut chosen = 0;
-            if animation.multiframe && animation.total_ms > 0 {
-                let mut elapsed = now.saturating_sub(*started) as i64;
-                let mut advanced = false;
-                while elapsed > i64::from(animation.total_ms) {
-                    if animation.next_mode == 3 {
-                        *number = (*number + 1) % layer.animations.len();
-                    }
-                    elapsed -= i64::from(animation.total_ms);
-                    animation = &layer.animations[*number];
-                    advanced = true;
-                    if animation.total_ms <= 0 {
-                        break;
-                    }
-                }
-                if advanced {
-                    *started = now.saturating_sub(elapsed.max(0) as u64);
-                }
-                for (i, f) in animation.frames.iter().enumerate() {
-                    chosen = i;
-                    elapsed -= i64::from(f.length_ms.max(0));
-                    if elapsed < 0 {
-                        break;
-                    }
-                }
-            }
+            let state = &mut self.layers[index];
+            let (chosen, _) = state.sample(&layer.animations, now, false);
+            let animation = &layer.animations[state.clip];
             let Some(f) = animation.frames.get(chosen) else {
                 continue;
             };

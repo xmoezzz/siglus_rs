@@ -277,6 +277,98 @@ fn property_from_code(code: i32, index: i32) -> Option<Property> {
     })
 }
 
+fn write_animation(w: &mut Writer, animation: Option<&Animation>) {
+    match animation {
+        Some(animation) => {
+            w.bool(true);
+            w.u64(animation.start);
+            w.u8(match animation.after {
+                AfterAnimation::Stop => 0,
+                AfterAnimation::Clear => 1,
+                AfterAnimation::Loop => 2,
+                AfterAnimation::Blink => 3,
+            });
+            w.i32(animation.parameter);
+            w.bool(animation.finished);
+        }
+        None => w.bool(false),
+    }
+}
+
+fn read_animation(r: &mut Reader) -> Result<Option<Animation>> {
+    if r.bool()? {
+        let start = r.u64()?;
+        let after = match r.u8()? {
+            1 => AfterAnimation::Clear,
+            2 => AfterAnimation::Loop,
+            3 => AfterAnimation::Blink,
+            _ => AfterAnimation::Stop,
+        };
+        Ok(Some(Animation {
+            start,
+            after,
+            parameter: r.i32()?,
+            finished: r.bool()?,
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+// Optional tail of the graphics section. Follow the same preorder as
+// the original object records so their layout remains backward compatible.
+pub(crate) fn write_controls(w: &mut Writer, o: &Object) {
+    let p = &o.params;
+    w.bool(p.save_children);
+    w.bool(p.quake);
+    w.bool(p.mmx);
+    w.u8(match p.filter {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    });
+    w.bool(o.animation_pause.is_some());
+    if let Some(at) = o.animation_pause {
+        w.u64(at);
+    }
+    w.bool(o.kept.is_some());
+    if let Some((anim, pattern)) = &o.kept {
+        w.i32(*pattern);
+        write_animation(w, anim.as_ref());
+    }
+    if let Some(ObjectData::Parent(children)) = &o.data {
+        for child in children.iter().flatten() {
+            write_controls(w, child);
+        }
+    }
+}
+
+pub(crate) fn read_controls(r: &mut Reader, o: &mut Object) -> Result<()> {
+    let p = &mut o.params;
+    p.save_children = r.bool()?;
+    p.quake = r.bool()?;
+    p.mmx = r.bool()?;
+    p.filter = match r.u8()? {
+        0 => None,
+        1 => Some(false),
+        2 => Some(true),
+        _ => anyhow::bail!("bad object filter mode"),
+    };
+    if r.bool()? {
+        o.animation_pause = Some(r.u64()?);
+    }
+    if r.bool()? {
+        let pattern = r.i32()?;
+        o.kept = Some((read_animation(r)?, pattern));
+    }
+    if let Some(ObjectData::Parent(children)) = &mut o.data {
+        for child in children.iter_mut().flatten() {
+            read_controls(r, child)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn write(w: &mut Writer, object: &Object) {
     write_params(w, &object.params);
     match &object.data {
@@ -321,21 +413,7 @@ pub fn write(w: &mut Writer, object: &Object) {
             }
         }
     }
-    match &object.animation {
-        Some(animation) => {
-            w.bool(true);
-            w.u64(animation.start);
-            w.u8(match animation.after {
-                AfterAnimation::Stop => 0,
-                AfterAnimation::Clear => 1,
-                AfterAnimation::Loop => 2,
-                AfterAnimation::Blink => 3,
-            });
-            w.i32(animation.parameter);
-            w.bool(animation.finished);
-        }
-        None => w.bool(false),
-    }
+    write_animation(w, object.animation.as_ref());
     w.len(object.mutators.len());
     for mutator in &object.mutators {
         w.i32s(&[
@@ -359,10 +437,19 @@ pub fn read(r: &mut Reader, graphics: &mut Graphics, resources: &Resources) -> R
     let data = match r.u8()? {
         1 => {
             let name = r.str()?;
-            graphics
-                .load_image(resources, &name)
-                .ok()
-                .map(|image| ObjectData::File { name, image })
+            if crate::save::thumbnail_number(&name).is_some() {
+                // Synthetic names have no disk asset. Old slots without a
+                // pixel attachment retain a transparent thumbnail.
+                Some(ObjectData::File {
+                    name,
+                    image: Rc::new(crate::image::Image::new(1, 1)),
+                })
+            } else {
+                graphics
+                    .load_image(resources, &name)
+                    .ok()
+                    .map(|image| ObjectData::File { name, image })
+            }
         }
         2 => {
             let image_name = r.str()?;
@@ -419,21 +506,7 @@ pub fn read(r: &mut Reader, graphics: &mut Graphics, resources: &Resources) -> R
         None => Object::empty(),
     };
     object.params = params;
-    if r.bool()? {
-        let start = r.u64()?;
-        let after = match r.u8()? {
-            1 => AfterAnimation::Clear,
-            2 => AfterAnimation::Loop,
-            3 => AfterAnimation::Blink,
-            _ => AfterAnimation::Stop,
-        };
-        object.animation = Some(Animation {
-            start,
-            after,
-            parameter: r.i32()?,
-            finished: r.bool()?,
-        });
-    }
+    object.animation = read_animation(r)?;
     let mutators = r.len()?;
     for _ in 0..mutators {
         let values = r.i32s()?;

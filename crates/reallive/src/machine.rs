@@ -52,6 +52,12 @@ pub trait LongOp: std::fmt::Debug {
     fn step(&mut self, machine: &mut Machine) -> Result<bool>;
 
     fn name(&self) -> &'static str;
+
+    /// Built-in dialogs own input from the moment they are pushed,
+    /// including the frame before the first overlay has been drawn.
+    fn modal(&self) -> bool {
+        false
+    }
 }
 
 /// What an opcode did to the instruction pointer.
@@ -86,6 +92,8 @@ pub struct Diagnostics {
 }
 
 pub struct Machine {
+    /// Determines contracts that differ between the 2005 and Max players.
+    pub profile: crate::engine::Profile,
     pub archive: Rc<Archive>,
     pub gameexe: Rc<Gameexe>,
     pub memory: Memory,
@@ -119,6 +127,7 @@ pub struct Machine {
     pub latest_save: i32,
     /// State at the last selection (`ReturnPrevSelect`).
     pub previous_selection: Option<Vec<u8>>,
+    pub(crate) special: Option<crate::modules::special::Suspended>,
     /// `SET_SELPOINTMOD_*` (`#INIT_SELPOINT_USE`): selections record the
     /// point `ReturnPrevSelect` goes back to.
     pub selpoint_auto: bool,
@@ -153,6 +162,7 @@ impl Machine {
         let mut machine = Self {
             archive,
             gameexe,
+            profile: crate::engine::Profile::Classic,
             memory: Memory::new(),
             stack: vec![Frame::new(scenario, 0, FrameKind::Root)],
             long_ops: Vec::new(),
@@ -171,6 +181,7 @@ impl Machine {
             saved_in_memory: Default::default(),
             latest_save: -1,
             previous_selection: None,
+            special: None,
             selpoint_auto,
             just_loaded: false,
             dlls: crate::dll::Dlls::default(),
@@ -397,7 +408,7 @@ impl Machine {
             bail!("reallive: rtl without a matching farcall");
         }
         self.stack.pop();
-        Ok(())
+        crate::modules::special::after_pop(self)
     }
 
     /// Writes `*_with` arguments into the (new) current frame.
@@ -450,13 +461,16 @@ impl Machine {
     // ---- savepoints -----------------------------------------------------
 
     pub fn mark_savepoint(&mut self) {
+        if self.special.is_some() || self.memory.has_dynamic() {
+            return;
+        }
         self.savepoint_stack = self.stack.clone();
         self.memory.take_savepoint();
         self.sys.take_savepoint();
     }
 
     pub fn should_set_savepoint(&self, kind: SavepointKind) -> bool {
-        if !self.mark_savepoints {
+        if !self.mark_savepoints || self.special.is_some() || self.memory.has_dynamic() {
             return false;
         }
         let header = &self.scenario().header;
@@ -504,7 +518,13 @@ impl Machine {
                             return;
                         }
                     }
-                    Err(error) => self.report(format!("[{}] {error:#}", op.name())),
+                    Err(error) => {
+                        self.report(format!("[{}] {error:#}", op.name()));
+                        if self.halt_on_error {
+                            self.halted = true;
+                            return;
+                        }
+                    }
                 }
                 continue;
             }
@@ -584,9 +604,11 @@ impl Machine {
         let scene = self.scene_number();
         let read = self.memory.has_been_read(scene, kidoku);
         self.sys.text.set_kidoku_read(read);
-        // Skip mode stops at text not read before.
-        if !read {
+        // Don't falsify the read marker when the user opts into skipping.
+        if !read && !self.sys.allows_unread_jump() {
             self.sys.syscom.skip_mode = false;
+        } else if self.sys.syscom.read_jump_continue && self.sys.syscom.skip_mode_allowed {
+            self.sys.syscom.skip_mode = true;
         }
         self.memory.record_kidoku(scene, kidoku);
     }
@@ -620,8 +642,19 @@ impl Machine {
             || command.op.to_string(),
             |name| format!("{name} {}", command.op),
         );
-        self.note_unimplemented(name);
+        self.unsupported(name)?;
         Ok(Next::Advance)
+    }
+
+    /// The default player can continue with diagnostics. Strict execution
+    /// must not acknowledge an unknown command or a selection effect.
+    pub(crate) fn unsupported(&mut self, name: String) -> Result<()> {
+        if self.halt_on_error {
+            self.note_unimplemented(name.clone());
+            bail!("reallive: unsupported {name}");
+        }
+        self.note_unimplemented(name);
+        Ok(())
     }
 
     /// Records a feature the engine could not provide.

@@ -2,9 +2,10 @@
 //! (`#WAKU.set.no.CLEAR_BOX` and friends), drawn from the frame's `BTN`
 //! image and clicked while the game waits for the player. Each button's
 //! patterns start at a fixed base (eight per button); the pattern within
-//! is its state: 0 normal, 1 under the pointer, 2 pressed, 3 on (for the
-//! skip and auto mode toggles), 4 on and under the pointer. (The voice
-//! replay button's patterns are a guess: no known frame draws one.)
+//! is its state: 0 normal, 1 hovered, 2 pressed, 3 unavailable,
+//! 4 active and 5 active skip. In the 2005 player
+//! 480A30 writes KOEPLAY_POS at WAKU+1028. The 4930A0 loop reads
+//! WAKU+728+20*i and selects 8*i + state, hence i=15 and base 120.
 
 use crate::surface::{Rect, Surface};
 use crate::system::System;
@@ -161,6 +162,21 @@ fn toggled(sys: &System, kind: Kind) -> bool {
     }
 }
 
+fn button_pattern(image: &crate::image::Image, kind: Kind, state: i32) -> Option<i32> {
+    // Image::region falls back to the *entire atlas* for an invalid index.
+    // Optional states and especially KOEPLAY may be absent in older frames.
+    let base = kind.base_pattern();
+    [state, if state == 5 { 3 } else { 0 }, 0]
+        .into_iter()
+        .map(|s| base + s)
+        .find(|&p| {
+            image
+                .regions
+                .get(p as usize)
+                .is_some_and(|r| r.x2 > r.x1 && r.y2 > r.y1)
+        })
+}
+
 /// Draws the buttons of window `index` at `offset`.
 pub fn draw(
     sys: &mut System,
@@ -190,20 +206,17 @@ pub fn draw(
     let held = sys.input.keys_held.contains(&100);
     for button in list {
         let over = inside(button.rect, mouse);
-        let state = match (toggled(sys, button.kind), over) {
-            (true, true) => 4,
-            (true, false) => 3,
-            (false, true) if held => 2,
-            (false, true) => 1,
-            (false, false) => 0,
+        let state = match button.kind {
+            Kind::KoePlay if sys.last_koe.0 < 0 => 3,
+            Kind::ReadJump if !sys.can_read_jump() => 3,
+            Kind::ReadJump if toggled(sys, button.kind) => 5,
+            Kind::AutoMode if toggled(sys, button.kind) => 4,
+            _ if over && held => 2,
+            _ if over => 1,
+            _ => 0,
         };
-        let pattern = button.kind.base_pattern() + state;
-        // Patterns a frame leaves empty fall back to the plain one.
-        let region = image.region(pattern);
-        let pattern = if region.x2 > region.x1 {
-            pattern
-        } else {
-            button.kind.base_pattern()
+        let Some(pattern) = button_pattern(&image, button.kind, state) else {
+            continue;
         };
         crate::textout::draw_image(
             frame,
@@ -227,10 +240,14 @@ pub fn hit(sys: &mut System) -> Option<Kind> {
             continue;
         }
         let geometry = crate::textout::geometry(sys, index);
-        if let Some(button) = buttons(sys, index, &geometry)
-            .into_iter()
-            .find(|b| inside(b.rect, mouse))
-        {
+        if let Some(button) = buttons(sys, index, &geometry).into_iter().find(|b| {
+            inside(b.rect, mouse)
+                && match b.kind {
+                    Kind::KoePlay => sys.last_koe.0 >= 0,
+                    Kind::ReadJump => sys.can_read_jump(),
+                    _ => true,
+                }
+        }) {
             return Some(button.kind);
         }
     }
@@ -245,32 +262,45 @@ pub fn press(machine: &mut crate::machine::Machine, kind: Kind) -> anyhow::Resul
         Kind::Clear => sys.text.hidden_temporarily = true,
         Kind::MsgBk | Kind::MsgBkLeft => crate::backlog::open(sys),
         Kind::MsgBkRight => {}
-        Kind::KoePlay => {
-            let (koe, _) = sys.last_koe;
-            if koe >= 0 {
-                crate::modules::sound::koe_play(machine, koe, None);
+        Kind::KoePlay => crate::modules::sound::replay(machine),
+        Kind::ReadJump => {
+            if sys.syscom.skip_mode {
+                sys.syscom.read_jump_continue = false;
             }
+            sys.syscom.skip_mode = !sys.syscom.skip_mode;
         }
-        Kind::ReadJump => sys.syscom.skip_mode = !sys.syscom.skip_mode,
         Kind::AutoMode => sys.settings.auto_mode = !sys.settings.auto_mode,
         Kind::Extra(n) => {
+            if machine.special.is_some() {
+                return Ok(false);
+            }
             let values = machine.gameexe.ints(&format!("WBCALL.{n:03}"));
             let Some(&scene) = values.first() else {
                 return Ok(false);
             };
             let entrypoint = values.get(1).copied().unwrap_or(0);
-            let scenario = machine.archive.scenario(scene)?;
-            let ip = scenario.entrypoint(entrypoint).unwrap_or(0);
-            // The paused wait resumes when the routine returns
-            // (`rtlButton`).
-            machine.stack.push(crate::machine::Frame::new(
-                scenario,
-                ip,
-                crate::machine::FrameKind::Farcall,
-            ));
-            machine.sys.in_menu = true;
+            crate::modules::special::enter(machine, scene, entrypoint)?;
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replay_is_slot_fifteen_and_never_paints_a_missing_atlas() {
+        let mut image = crate::image::Image::new(8, 8);
+        assert_eq!(button_pattern(&image, Kind::KoePlay, 0), None);
+        image.regions.resize(121, image.regions[0]);
+        assert_eq!(button_pattern(&image, Kind::KoePlay, 1), Some(120));
+        image.regions.resize(124, image.regions[0]);
+        for state in 0..=3 {
+            assert_eq!(
+                button_pattern(&image, Kind::KoePlay, state),
+                Some(120 + state)
+            );
+        }
+    }
 }

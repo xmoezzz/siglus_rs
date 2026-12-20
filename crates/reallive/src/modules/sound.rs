@@ -92,7 +92,7 @@ pub fn bgm(machine: &mut Machine, command: &Command) -> Result<Next> {
             wait(machine, WaitEvent::Bgm, false);
         }
         // bgmTimer: milliseconds since the track started.
-        200 => machine.store = 0,
+        200 => machine.store = machine.sys.sound.bgm_timer(now),
         // MCHANGELOOP / MCHANGEONESHOT: the playing track loops or not.
         15 | 16 => machine
             .sys
@@ -272,9 +272,18 @@ pub fn pcm(machine: &mut Machine, command: &Command) -> Result<Next> {
                 number,
             ))));
         }
-        // PCMBUF_LOAD / PCMBUF_FREE / PCMBUF_FREEALL: preloading; files are
-        // read when played.
-        1000..=1002 => {}
+        1000 => {
+            let slot = machine.int_param(command, 0)?;
+            let name = machine.str_param(command, 1)?;
+            let sys = &mut machine.sys;
+            let result = sys.sound.preload_pcm(&sys.resources, slot, &name);
+            report(machine, result);
+        }
+        1001 => {
+            let slot = machine.int_param(command, 0)?;
+            machine.sys.sound.free_pcm(Some(slot));
+        }
+        1002 => machine.sys.sound.free_pcm(None),
         // wavRewind(channel)
         8 => {
             let channel = channel(machine, command, 0)?;
@@ -377,44 +386,65 @@ pub fn se(machine: &mut Machine, command: &Command) -> Result<Next> {
     Ok(Next::Advance)
 }
 
-/// Starts a voice and records it for the backlog.
-pub(crate) fn koe_play(machine: &mut Machine, id: i32, character: Option<i32>) {
-    machine.sys.last_koe = (id, character.unwrap_or(0));
-    let active = machine.sys.text.active;
-    machine.sys.text.current_page.voices.push(id);
-    let state = &mut machine.sys.text.states[active];
-    let (x, y) = (state.x, state.y);
-    state.koe_markers.push((id, x, y));
+fn play_voice(machine: &mut Machine, id: i32, request: crate::sound::VoiceRequest) {
     let sys = &mut machine.sys;
     if sys.should_fast_forward() {
         return;
     }
-    if let Some(character) = character {
-        if !sys.sound.character_enabled(&sys.settings, character) {
-            return;
-        }
-    }
     let now = sys.now();
-    let result = sys.sound.koe_play(&sys.resources, &sys.settings, now, id);
+    let result = sys
+        .sound
+        .play_voice(&sys.resources, &sys.settings, now, id, request);
     report(machine, result);
 }
 
+pub(crate) fn replay(machine: &mut Machine) {
+    let ((id, _), mode) = super::special::replay_source(machine);
+    if id == -1 {
+        machine.sys.sound.koe_stop();
+    } else {
+        play_voice(machine, id, crate::sound::VoiceRequest::Replay(mode));
+    }
+}
+
 pub fn koe(machine: &mut Machine, command: &Command) -> Result<Next> {
+    use crate::sound::VoiceRequest;
     let now = machine.sys.now();
     match command.op.opcode {
-        // koePlay, koePlayEx, koePlayExC and the "Do" variants, which play
-        // whatever the character switches say.
-        0 | 1 | 7..=10 => {
+        op @ (0 | 1 | 7..=10 | 15..=20) => {
             let id = machine.int_param(command, 0)?;
-            let character = match Machine::param_count(command) {
-                0 | 1 => None,
-                _ => Some(machine.int_param(command, 1)?),
+            let control = machine.int_param_or(command, 1, -1)?;
+            // 4881E0 sets the replay target even for DONT_MEMORY. Only
+            // 50DB80 updates the command history, and only for op < 15.
+            machine.sys.last_koe = (id, control);
+            machine.sys.replay_mode = machine.sys.sound.koe_file_mode;
+            if op < 15 {
+                let kind = if op <= 7 { 1 } else { 2 };
+                for history in
+                    &mut machine.sys.koe_commands[usize::from(machine.special.is_some())..]
+                {
+                    history[0] = (id, control);
+                    history[kind] = (id, control);
+                }
+                let text = &mut machine.sys.text;
+                text.current_page.voices.push(id);
+                let state = &mut text.states[text.active];
+                state.koe_markers.push((id, state.x, state.y));
+            }
+            let request = if matches!(op, 0 | 1 | 7 | 15..=17) {
+                VoiceRequest::Normal(control)
+            } else {
+                VoiceRequest::Forced(control)
             };
-            let honour_switches = matches!(command.op.opcode, 0 | 1 | 7);
-            koe_play(machine, id, character.filter(|_| honour_switches));
-            match command.op.opcode {
+            play_voice(machine, id, request);
+            // Max 50DB80 only branches to the wait routine for 1/7/9/10,
+            // even though the no-memory variants have WAIT in their names.
+            let classic = machine.profile != crate::engine::Profile::Max;
+            match op {
                 1 | 9 => wait(machine, WaitEvent::Koe, false),
                 7 | 10 => wait(machine, WaitEvent::Koe, true),
+                16 | 19 if classic => wait(machine, WaitEvent::Koe, false),
+                17 | 20 if classic => wait(machine, WaitEvent::Koe, true),
                 _ => {}
             }
         }
@@ -422,11 +452,15 @@ pub fn koe(machine: &mut Machine, command: &Command) -> Result<Next> {
         4 => machine.store = i32::from(machine.sys.sound.koe_playing(now)),
         // KOE_REPLAY_CLEAR: drop the voice-replay markers.
         101 => {
+            machine.sys.last_koe = (-1, -1);
             for state in &mut machine.sys.text.states {
                 state.koe_markers.clear();
             }
         }
-        5 => machine.sys.sound.koe_stop(),
+        5 => {
+            machine.sys.last_koe = (-1, -1);
+            machine.sys.sound.koe_stop();
+        }
         6 => wait(machine, WaitEvent::Koe, true),
         11 => machine.store = machine.sys.sound.koe_volume(now),
         12 => {
@@ -439,26 +473,10 @@ pub fn koe(machine: &mut Machine, command: &Command) -> Result<Next> {
             let volume = if command.op.opcode == 13 { 255 } else { 0 };
             machine.sys.sound.set_koe_volume(now, volume, fade);
         }
-        // KOE_DONT_MEMORY / KOEPLAYWAIT_ / KOEPLAYWAITKEY_ and the EX forms
-        // (which ignore the character switches): a voice that is not
-        // remembered for replay or the backlog.
-        15..=20 => {
-            let id = machine.int_param(command, 0)?;
-            let sys = &mut machine.sys;
-            if !sys.should_fast_forward() {
-                let result = sys.sound.koe_play(&sys.resources, &sys.settings, now, id);
-                report(machine, result);
-            }
-            match (command.op.opcode - 15) % 3 {
-                1 => wait(machine, WaitEvent::Koe, false),
-                2 => wait(machine, WaitEvent::Koe, true),
-                _ => {}
-            }
-        }
-        // SET_KOEFILEMODE(mode): which voice archives to read; any is read.
+        // The argument-less overload restores the Gameexe setting.
         100 => {
-            let mode = machine.int_param(command, 0)?;
-            machine.sys.remembered.insert(23100, mode);
+            let default = machine.gameexe.int_or("KOEFILE_MOD", 2);
+            machine.sys.sound.koe_file_mode = machine.int_param_or(command, 0, default)? as u8;
         }
         _ => return machine.unimplemented(command),
     }

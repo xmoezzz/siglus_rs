@@ -56,17 +56,13 @@ pub fn open_context_menu(machine: &mut Machine) -> Result<()> {
 
 /// Invokes the custom menu (right click with `#CANCELCALL`).
 pub fn invoke_cancel_call(machine: &mut Machine) -> Result<bool> {
+    if machine.special.is_some() {
+        return Ok(false);
+    }
     let Some((scene, entrypoint)) = cancel_call(machine) else {
         return Ok(false);
     };
-    // The paused operation stays on the long-operation stack and resumes
-    // when the menu returns with `rtlCancel`.
-    let scenario = machine.archive.scenario(scene)?;
-    let ip = scenario.entrypoint(entrypoint).unwrap_or(0);
-    machine
-        .stack
-        .push(Frame::new(scenario, ip, FrameKind::Farcall));
-    machine.sys.in_menu = true;
+    super::special::enter(machine, scene, entrypoint)?;
     Ok(true)
 }
 
@@ -88,10 +84,26 @@ pub fn invoke_syscom(machine: &mut Machine, index: i32, value: Option<i32>) -> R
         syscom::RETURN_TO_PREVIOUS_SELECTION => {
             return crate::save::return_to_previous_selection(machine);
         }
+        syscom::OPEN_MANUAL_PATH => {
+            let name = machine.gameexe.str("MANUAL_PATH").unwrap_or("");
+            match machine.sys.resources.root_file(name) {
+                Some(path) => machine.sys.ui.request(crate::ui::Request::OpenFile(path)),
+                None => machine.unsupported(format!("missing MANUAL_PATH {name}"))?,
+            }
+        }
+        syscom::DISPLAY_VERSION => crate::ui::MessageBox::inform(
+            machine,
+            syscom::default_label(index),
+            concat!("reallive ", env!("CARGO_PKG_VERSION")),
+        ),
         syscom::HIDE_MENU => {}
         syscom::SET_SKIP_MODE => {
             let on = value.map_or(!machine.sys.syscom.skip_mode, |value| value != 0);
             machine.sys.syscom.skip_mode = on;
+        }
+        syscom::READ_JUMP_CONTINUE => {
+            let armed = &mut machine.sys.syscom.read_jump_continue;
+            *armed = value.map_or(!*armed, |value| value != 0);
         }
         syscom::AUTO_MODE => {
             let on = value.map_or(!machine.sys.settings.auto_mode, |value| value != 0);
@@ -99,10 +111,7 @@ pub fn invoke_syscom(machine: &mut Machine, index: i32, value: Option<i32>) -> R
         }
         other => match value {
             Some(value) => crate::modules::sys::write_syscom(machine, other, value),
-            None => machine
-                .sys
-                .ui
-                .request(crate::ui::Request::SettingsDialog(other)),
+            None => crate::ui::settings_dialog::open(machine, other)?,
         },
     }
     Ok(false)
@@ -145,27 +154,49 @@ pub fn name_entry(machine: &mut Machine, local: bool, fields: Vec<(i32, String)>
 /// `CreateInput`, `CloseInput`, `CloseAllInputs`, `FocusInput`,
 /// `SetInput`, `GetInput`.
 pub fn text_input(machine: &mut Machine, command: &Command) -> Result<()> {
+    machine.sys.gfx.refresh_requested = true;
+    let max = machine.profile == crate::engine::Profile::Max;
     match command.op.opcode {
         1700 => {
-            let values = machine.int_params_from(command, 0)?;
+            let mut values = machine.int_params_from(command, 0)?;
+            if max && values.len() >= 12 {
+                // Max sends text RGB before brush RGB. Classic is reversed.
+                values[6..12].rotate_left(3);
+            }
             let index = values.first().copied().unwrap_or(0);
-            machine.sys.ui.create_input(index, &values[1..]);
+            if (0..16).contains(&index) {
+                machine
+                    .sys
+                    .ui
+                    .create_input(index, values.get(1..).unwrap_or_default());
+            }
+            machine.sys.ui.clear_edit_events();
         }
         1701 => {
             let index = machine.int_param(command, 0)?;
+            if machine.sys.ui.focused_input == Some(index) {
+                machine.sys.ui.focus_input(None);
+            }
             machine.sys.ui.inputs.remove(&index);
+            machine.sys.ui.clear_edit_events();
         }
-        1702 => machine.sys.ui.inputs.clear(),
+        1702 => {
+            machine.sys.ui.focus_input(None);
+            machine.sys.ui.inputs.clear();
+            machine.sys.ui.clear_edit_events();
+        }
         1703 => {
             let index = machine.int_param(command, 0)?;
-            machine.sys.ui.focused_input = Some(index);
+            // 4C30C0 wraps around the 16 native control slots.
+            let next = (0..16)
+                .map(|d| (index.rem_euclid(16) + d) % 16)
+                .find(|id| machine.sys.ui.inputs.contains_key(id));
+            machine.sys.ui.focus_input(next);
         }
         1710 => {
             let index = machine.int_param(command, 0)?;
             let text = machine.str_param(command, 1)?;
-            if let Some(input) = machine.sys.ui.inputs.get_mut(&index) {
-                input.text = text;
-            }
+            machine.sys.ui.set_input(index, text);
         }
         1711 => {
             let index = machine.int_param(command, 0)?;
@@ -177,6 +208,13 @@ pub fn text_input(machine: &mut Machine, command: &Command) -> Result<()> {
                 .get(&index)
                 .map(|input| input.text.clone())
                 .unwrap_or_default();
+            // 44C730 vs Max 51D987 (cchMax includes the NUL).
+            let limit = match (max, target.bank) {
+                (false, _) => 32,
+                (true, crate::expr::bank::STR_K) => 62,
+                (true, _) => 256,
+            };
+            let text = machine.nls().prefix_bytes(&text, limit).to_owned();
             machine.write_string(target, text)?;
         }
         _ => {
