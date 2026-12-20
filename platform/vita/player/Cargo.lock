@@ -750,7 +750,7 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "eluna_rs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "lz4_flex",
@@ -2752,7 +2752,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "siglus_assets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "encoding_rs",

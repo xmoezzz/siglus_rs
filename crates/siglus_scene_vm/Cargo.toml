@@ -1,6 +1,8 @@
 [package]
 name = "siglus_scene_vm"
 version = "1.1.0"
+description = "SiglusEngine Visual Novel script virtual machine and runtime"
+repository = "https://github.com/xmoezzz/siglus_rs"
 edition.workspace = true
 license.workspace = true
 
@@ -16,7 +18,7 @@ smb = ["dep:game-network", "game-network/smb", "siglus_assets/smb"]
 virtual-clock = []
 
 [dependencies]
-game-network = { path = "../game-network", optional = true, default-features = false }
+game-network = { version = "0.1.0", path = "../game-network", optional = true, default-features = false }
 rustc-hash = "2"
 anyhow.workspace = true
 clap.workspace = true
@@ -31,14 +33,14 @@ unicode-segmentation = "1.13.3"
 unicode-normalization = "0.1"
 ttf-parser = "0.25.1"
 encoding_rs = "0.8"
-eluna = { package = "eluna_rs", version = "0.1.0", path = "../../vendor/eluna_rs" }
-siglus_omv_decoder = { path = "../siglus_omv_decoder" }
-na_mpeg2_decoder = { path = "../na_mpeg2_decoder" }
-wmv_decoder = { package = "wmv-decoder", path = "../na_wmv_player" }
-siglus_key_recovery = { path = "../siglus_key_recovery" }
+eluna = { package = "eluna_rs", version = "0.1.1", path = "../../vendor/eluna_rs" }
+siglus_omv_decoder = { version = "0.1.0", path = "../siglus_omv_decoder" }
+na_mpeg2_decoder = { version = "0.1.0", path = "../na_mpeg2_decoder" }
+wmv_decoder = { version = "0.2.0", package = "wmv-decoder", path = "../na_wmv_player" }
+siglus_key_recovery = { version = "0.1.0", path = "../siglus_key_recovery" }
 
-siglus_assets = { path = "../siglus_assets" }
-shion-xfile = { path = "../shion-xfile" }
+siglus_assets = { version = "0.1.1", path = "../siglus_assets" }
+shion-xfile = { version = "0.1.0", path = "../shion-xfile" }
 
 [[bin]]
 name = "siglus_engine"

@@ -1,6 +1,7 @@
 [package]
 name = "game-network"
 version = "0.1.0"
+repository = "https://github.com/xmoezzz/siglus_rs"
 edition = "2021"
 license = "MPL-2.0"
 description = "Optional read-only NFS and SMB game resources, without OS mounts"

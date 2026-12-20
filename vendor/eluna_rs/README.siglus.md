@@ -1,7 +1,6 @@
-# Eluna local patch
+# Eluna 0.1.1 for Siglus
 
-Source: the crates.io `eluna_rs` 0.1.0 release (MPL-2.0).
-`src/` is copied from that release; `Cargo.toml` is its original manifest.
+This version is based on the `eluna_rs` 0.1.0 release (MPL-2.0).
 
 The changes in `src/emote.rs` borrow PSB objects instead of recursively
 cloning them in schema queries and static/animated layer traversal. These
@@ -37,7 +36,6 @@ at 0x100327cc in the 2017 runtime): a `discretization` parameter truncates
 its value toward zero, and the value is clamped into
 [rangeBegin, rangeEnd] before it becomes the layer's sample time.
 
-Keep this patch until an upstream release includes equivalent fixes.
 Do not reformat the upstream files: keeping the diff small makes updating
 the vendored source easier.
 

@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "eluna_rs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "lz4_flex",
