@@ -3,15 +3,15 @@ use anyhow::Result;
 use crate::runtime::forms::prop_access;
 use crate::runtime::{CommandContext, Value};
 
-const DEFAULT_G00BUF_CNT: usize = 64;
+const DEFAULT_G00BUF_CNT: usize = 16;
 
 fn configured_g00buf_cnt(ctx: &CommandContext) -> usize {
     ctx.tables
         .gameexe
         .as_ref()
-        .map(|cfg| cfg.indexed_count("G00BUF"))
-        .filter(|n| *n > 0)
-        .unwrap_or(DEFAULT_G00BUF_CNT)
+        .map_or(DEFAULT_G00BUF_CNT, |cfg| {
+            cfg.indexed_count_or("G00BUF", DEFAULT_G00BUF_CNT)
+        })
 }
 
 fn ensure_buf_size(ctx: &mut CommandContext, idx: usize) {
@@ -44,13 +44,13 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         };
         let p_str = |i: usize| -> &str { params.get(i).and_then(|v| v.as_str()).unwrap_or("") };
 
-        if ctx.ids.g00buf_list_get_size != 0 && op == ctx.ids.g00buf_list_get_size {
+        if op == ctx.ids.g00buf_list_get_size {
             let size = ctx.globals.g00buf.len().max(configured_g00buf_cnt(ctx));
             ctx.push(Value::Int(size as i64));
             return Ok(true);
         }
 
-        if ctx.ids.g00buf_list_free_all != 0 && op == ctx.ids.g00buf_list_free_all {
+        if op == ctx.ids.g00buf_list_free_all {
             ctx.globals.g00buf.fill(None);
             ctx.globals.g00buf_names.fill(None);
             ctx.push(Value::Int(0));
@@ -71,7 +71,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ensure_buf_size(ctx, idx);
             let buf_op = chain[3];
 
-            if ctx.ids.g00buf_load != 0 && buf_op == ctx.ids.g00buf_load {
+            if buf_op == ctx.ids.g00buf_load {
                 let name = p_str(0);
                 match ctx.images.load_g00(name, 0) {
                     Ok(img_id) => {
@@ -88,7 +88,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 return Ok(true);
             }
 
-            if ctx.ids.g00buf_free != 0 && buf_op == ctx.ids.g00buf_free {
+            if buf_op == ctx.ids.g00buf_free {
                 ctx.globals.g00buf[idx] = None;
                 ctx.globals.g00buf_names[idx] = None;
                 ctx.push(Value::Int(0));

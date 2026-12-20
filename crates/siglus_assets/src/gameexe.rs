@@ -287,6 +287,11 @@ impl GameexeConfig {
     }
 
     pub fn indexed_count(&self, prefix: &str) -> usize {
+        self.indexed_count_or(prefix, 0)
+    }
+
+    /// An explicit count, including zero, takes precedence over indexed entries.
+    pub fn indexed_count_or(&self, prefix: &str, default: usize) -> usize {
         if let Some(v) = self.get_usize(&format!("{}.CNT", normalize_key(prefix))) {
             return v;
         }
@@ -304,7 +309,7 @@ impl GameexeConfig {
             };
             max_idx = Some(max_idx.map_or(idx, |m| m.max(idx)));
         }
-        max_idx.map_or(0, |m| m + 1)
+        max_idx.map_or(default, |m| m + 1)
     }
 
     pub fn from_text(text: &str) -> Self {

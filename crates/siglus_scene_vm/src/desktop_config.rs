@@ -59,13 +59,18 @@ impl DesktopConfigWindow {
         dialog: ConfigDialog,
         instance: wgpu::Instance,
     ) -> Result<Self> {
+        let attributes = if dialog.is_joypad() {
+            WindowAttributes::default()
+                .with_title("コントローラー設定")
+                .with_surface_size(LogicalSize::new(440.0, 180.0))
+        } else {
+            WindowAttributes::default()
+                .with_title("環境設定")
+                .with_surface_size(LogicalSize::new(760.0, 570.0))
+                .with_min_surface_size(LogicalSize::new(640.0, 440.0))
+        };
         let window = elwt
-            .create_window(
-                WindowAttributes::default()
-                    .with_title("環境設定")
-                    .with_surface_size(LogicalSize::new(760.0, 570.0))
-                    .with_min_surface_size(LogicalSize::new(640.0, 440.0)),
-            )
+            .create_window(attributes)
             .context("create configuration window")?;
         let window: Arc<dyn Window> = Arc::from(window);
         crate::ime::enable_ime(
@@ -253,7 +258,7 @@ impl DesktopConfigWindow {
         let before = self.dialog.state.clone();
         let mut close = false;
         let egui_ctx = self.egui_ctx.clone();
-        let output = egui_ctx.run_ui(raw_input, |ctx| {
+        let mut output = egui_ctx.run_ui(raw_input, |ctx| {
             close = self.dialog.show(ctx);
         });
         let action = if close {
@@ -278,19 +283,32 @@ impl DesktopConfigWindow {
                 );
             }
         }
+        let result = self.present_config(&paint_jobs, &screen_desc);
+        for &id in &output.textures_delta.free {
+            self.egui_renderer.free_texture(&id);
+        }
+        output.textures_delta.clear();
+        result.map(|()| action)
+    }
+
+    fn present_config(
+        &mut self,
+        paint_jobs: &[egui::ClippedPrimitive],
+        screen_desc: &ScreenDescriptor,
+    ) -> Result<()> {
         let frame = match self.renderer.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.renderer
                     .resize(self.renderer.config.width, self.renderer.config.height);
-                return Ok(action);
+                return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 anyhow::bail!("Config surface validation failed")
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(action);
+                return Ok(());
             }
         };
         let view = frame
@@ -306,8 +324,8 @@ impl DesktopConfigWindow {
             &self.renderer.device,
             &self.renderer.queue,
             &mut encoder,
-            &paint_jobs,
-            &screen_desc,
+            paint_jobs,
+            screen_desc,
         );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -332,14 +350,11 @@ impl DesktopConfigWindow {
                 occlusion_query_set: None,
             });
             self.egui_renderer
-                .render(&mut pass.forget_lifetime(), &paint_jobs, &screen_desc);
+                .render(&mut pass.forget_lifetime(), paint_jobs, screen_desc);
         }
         self.renderer.queue.submit(Some(encoder.finish()));
         self.renderer.queue.present(frame);
-        for &id in &output.textures_delta.free {
-            self.egui_renderer.free_texture(&id);
-        }
-        Ok(action)
+        Ok(())
     }
 }
 fn map_pointer_button(button: MouseButton) -> Option<egui::PointerButton> {
@@ -441,6 +456,7 @@ pub struct ConfigDialog {
     tab: Tab,
     voices: Vec<(usize, String)>,
     remember_tab: bool,
+    joypad_only: bool,
 }
 
 impl ConfigDialog {
@@ -470,7 +486,7 @@ impl ConfigDialog {
             CALL_CONFIG_KOEMODE_MENU | CALL_CONFIG_CHARAKOE_MENU => Tab::Voice,
             CALL_CONFIG_AUTO_MODE_MENU => Tab::Auto,
             CALL_CONFIG_JITAN_MENU => Tab::Jitan,
-            CALL_CONFIG_SYSTEM_MENU | CALL_CONFIG_MOVIE_MENU => Tab::System,
+            CALL_CONFIG_SYSTEM_MENU => Tab::System,
             _ => Tab::Screen,
         };
         let tab = if tabs.contains(&requested) {
@@ -505,11 +521,42 @@ impl ConfigDialog {
             tab,
             voices,
             remember_tab: ctx.globals.syscom.last_menu_call == CALL_CONFIG_MENU,
+            joypad_only: ctx.globals.syscom.last_menu_call == OPEN_JOYPAD_CONFIG,
+        }
+    }
+
+    pub fn is_joypad(&self) -> bool {
+        self.joypad_only
+    }
+
+    pub fn apply(&self, ctx: &mut CommandContext) {
+        if self.joypad_only {
+            ctx.globals
+                .syscom
+                .original_config
+                .copy_joypad_from(&self.state);
+        } else {
+            syscom::apply_config_dialog_state(ctx, self.state.clone());
         }
     }
 
     fn show(&mut self, ctx: &mut egui::Ui) -> bool {
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if self.joypad_only {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(10.0, 12.0);
+                ui.add_space(8.0);
+                Self::joypad_controls(ui, &mut self.state);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("初期状態に戻す").clicked() {
+                        self.state.copy_joypad_from(&self.defaults);
+                    }
+                    close |= ui.button("閉じる").clicked();
+                });
+            });
+            return close;
+        }
         egui::Panel::bottom("config_footer").show(ctx, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -860,6 +907,10 @@ impl ConfigDialog {
         ] {
             configured_checkbox(ui, &self.gameexe, key, true, label, value);
         }
+        Self::joypad_controls(ui, c);
+    }
+
+    fn joypad_controls(ui: &mut egui::Ui, c: &mut OriginalConfigRuntimeState) {
         // SiglusEngine 1.1.141.x adds these two fixed system-config checkboxes.
         // They are persisted as the two one-byte fields appended by config.sav v1.4.
         ui.checkbox(
@@ -927,8 +978,7 @@ impl ConfigDialog {
                 c.wheel_next_message_flag = d.wheel_next_message_flag;
                 c.koe_dont_stop_flag = d.koe_dont_stop_flag;
                 c.skip_unread_message_flag = d.skip_unread_message_flag;
-                c.joypad_swap_ab = d.joypad_swap_ab;
-                c.joypad_swap_xy = d.joypad_swap_xy;
+                c.copy_joypad_from(d);
             }
         }
     }
@@ -1074,6 +1124,68 @@ mod tests {
 
         let event_loop = EventLoop::builder().with_any_thread(true).build().unwrap();
         event_loop.run_app(Probe).unwrap();
+    }
+
+    #[test]
+    fn joypad_controls_work_with_hidden_system_tab_and_reset_only_swaps() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-joypad-dialog-test"));
+        ctx.tables.gameexe = Some(GameexeConfig::from_text("#DIALOG_TAB_EXIST.SYSTEM=0"));
+        ctx.globals.syscom.last_menu_call = OPEN_JOYPAD_CONFIG;
+        let mut dialog = ConfigDialog::new(&ctx);
+        assert!(dialog.is_joypad());
+        assert!(!dialog.tabs.contains(&Tab::System));
+        // Applying a swap must not overwrite live settings with the dialog snapshot.
+        ctx.globals.syscom.original_config.message_speed = 42;
+
+        let gui = egui::Context::default();
+        configure_egui_default_font(&gui);
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(440.0, 180.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut close = false;
+            let mut output = gui.run_ui(input, |ui| close = dialog.show(ui));
+            output.textures_delta.clear();
+            dialog.apply(&mut ctx);
+            (
+                output.shapes,
+                close,
+                ctx.globals.syscom.original_config.clone(),
+            )
+        };
+        let (shapes, _, initial) = frame(vec![]);
+        assert_eq!(initial.message_speed, 42);
+        let mut click = |label: &str| {
+            let pos = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(label) => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("visible controller control");
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(vec![button(false)])
+        };
+        let mut expected = initial.clone();
+        expected.joypad_swap_ab = true;
+        assert_eq!(click("A / B").2, expected);
+        expected.joypad_swap_xy = true;
+        assert_eq!(click("X / Y").2, expected);
+        assert_eq!(click("初期状態に戻す").2, initial);
+        assert!(click("閉じる").1);
     }
 
     #[test]

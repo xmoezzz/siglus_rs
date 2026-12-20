@@ -47,6 +47,7 @@ struct PumpApp {
     /// display's HiDPI scale (the launcher app does this for every engine).
     physical_pixels: bool,
     window_mode: WindowModeState,
+    gamepad: crate::desktop_controller::PollingPads,
 }
 
 /// Keep native window observations separate from script/config requests.
@@ -137,6 +138,7 @@ impl PumpApp {
             native_messagebox_callback: None,
             native_messagebox_user_data: std::ptr::null_mut(),
             window_mode: WindowModeState::default(),
+            gamepad: crate::desktop_controller::PollingPads::new(),
         }
     }
 
@@ -189,6 +191,10 @@ impl PumpApp {
                 return;
             }
         };
+        #[cfg(target_os = "windows")]
+        {
+            host.vm_mut().ctx.desktop_window = Some(window);
+        }
         host.set_native_messagebox_callback(
             self.native_messagebox_callback,
             self.native_messagebox_user_data,
@@ -217,6 +223,7 @@ impl PumpApp {
         let (gw, gh) = host.logical_size();
         let viewport = surface.map(|s| DesktopViewport::fit(s.width, s.height, gw, gh));
         match event {
+            WindowEvent::Focused(false) => host.vm_mut().ctx.release_controller(),
             WindowEvent::CloseRequested => {
                 self.exit_requested = true;
                 elwt.exit();
@@ -320,12 +327,24 @@ impl PumpApp {
                     self.window_mode
                         .observe(&mut host.vm_mut().ctx, window.fullscreen().is_some());
                     apply_ime_window_state(*window, host);
+                    self.gamepad.poll(host, window.has_focus());
                 }
                 let status = parse_bool_exit(host.step(16), "siglus_pump_step/redraw");
                 if status != 0 {
                     self.exit_requested = true;
                     elwt.exit();
                 } else if let Some(window) = self.window.as_ref() {
+                    if let Some((x, y)) = host.vm_mut().ctx.pending_cursor_position.take()
+                        && window.has_focus()
+                        && let Some(viewport) = viewport
+                    {
+                        let (x, y) = viewport.surface_position(x.into(), y.into());
+                        let point =
+                            winit::dpi::PhysicalPosition::new(x.round() as i32, y.round() as i32);
+                        if let Err(err) = window.set_cursor_position(point.into()) {
+                            log::debug!("Host cursor positioning unavailable: {err}");
+                        }
+                    }
                     if let Some(fullscreen) = self.window_mode.update(&mut host.vm_mut().ctx) {
                         window.set_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
                     }

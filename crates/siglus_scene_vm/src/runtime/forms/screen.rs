@@ -149,6 +149,7 @@ fn run_int_event_command(
             } else {
                 0
             };
+            super::int_event::apply_named_event_start(ev, params);
             ev.set_event(value, total_time, delay_time, speed_type, real_flag);
             if anim_skip_trace_enabled() {
                 eprintln!(
@@ -271,7 +272,7 @@ fn screen_to_effect_prop(
         s if ids.screen_x != 0 && s == ids.screen_x => Some(ids.effect_x),
         s if ids.screen_y != 0 && s == ids.screen_y => Some(ids.effect_y),
         s if ids.screen_z != 0 && s == ids.screen_z => Some(ids.effect_z),
-        s if ids.screen_mono != 0 && s == ids.screen_mono => Some(ids.effect_mono),
+        s if s == ids.screen_mono => Some(ids.effect_mono),
         s if ids.screen_reverse != 0 && s == ids.screen_reverse => Some(ids.effect_reverse),
         s if ids.screen_bright != 0 && s == ids.screen_bright => Some(ids.effect_bright),
         s if ids.screen_dark != 0 && s == ids.screen_dark => Some(ids.effect_dark),
@@ -492,7 +493,7 @@ fn get_or_set_effect_scalar(
     if let Some(ev) = effect_event_mut(ids, effect, op) {
         match al_id {
             0 => {
-                ctx.stack.push(Value::Int(ev.get_total_value() as i64));
+                ctx.stack.push(Value::Int(ev.get_value() as i64));
                 true
             }
             1 => {
@@ -538,6 +539,18 @@ fn get_or_set_effect_scalar(
     }
 }
 
+pub(crate) fn initial_state(ctx: &CommandContext) -> ScreenFormState {
+    let count = ctx
+        .tables
+        .gameexe
+        .as_ref()
+        .and_then(|cfg| cfg.get_usize("EFFECT.CNT"))
+        .unwrap_or(super::stage::INIDEF_EFFECT_CNT);
+    let mut state = ScreenFormState::default();
+    state.ensure_effect_len(count);
+    state
+}
+
 pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
     let Some(call) = parse_screen_call(ctx, args) else {
         return Ok(false);
@@ -548,7 +561,7 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
         .globals
         .screen_forms
         .remove(&form_id)
-        .unwrap_or_default();
+        .unwrap_or_else(|| initial_state(ctx));
     let result = (|| {
         if chain.len() == 1 {
             if call.ret_form != 0 {
@@ -564,8 +577,9 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             if chain.len() == 3 {
                 match chain[2] {
                     EFFECTLIST_RESIZE_OP => {
-                        st.ensure_effect_len(
-                            args.first().and_then(as_i64).unwrap_or(0).max(0) as usize
+                        st.effect_list.resize_with(
+                            args.first().and_then(as_i64).unwrap_or(0).max(0) as usize,
+                            ScreenEffectState::default,
                         );
                         ctx.stack.push(Value::Int(0));
                         return Ok(true);

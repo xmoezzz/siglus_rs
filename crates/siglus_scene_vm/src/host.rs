@@ -493,14 +493,22 @@ impl SiglusHost {
         self.script_needs_pump = true;
     }
 
-    #[cfg(target_os = "horizon")]
-    pub(crate) fn controller_key_down(&mut self, key: VmKey) -> bool {
-        if self.native_messagebox_pending() {
-            return true;
+    pub fn controller_button(&mut self, raw: usize, down: bool, pointer: bool) {
+        if self.native_messagebox_pending() && down {
+            return;
         }
-        let consumed = self.vm.ctx.on_compatibility_key_down(key);
+        self.vm.ctx.controller_button(raw, down, pointer);
         self.script_needs_pump = true;
-        consumed
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn controller_pointer_down(&self) -> bool {
+        self.vm.ctx.controller_pointer_down()
+    }
+
+    #[cfg(target_os = "horizon")]
+    pub(crate) fn cancel_controller_pointer(&mut self) {
+        self.vm.ctx.cancel_controller_pointer();
     }
 
     #[cfg(target_os = "horizon")]
@@ -1034,10 +1042,7 @@ impl SiglusHost {
                     self.suspend_wait_for_syscom_excall("CONFIG_SCENE");
                     Ok(true)
                 } else {
-                    syscom_form::open_fallback_dialog(
-                        &mut self.vm.ctx,
-                        SyscomPendingProcKind::OpenConfig,
-                    );
+                    syscom_form::open_fallback_dialog(&mut self.vm.ctx, proc.kind);
                     Ok(true)
                 }
             }

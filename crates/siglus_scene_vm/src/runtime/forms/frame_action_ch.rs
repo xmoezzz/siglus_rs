@@ -1,3 +1,4 @@
+use crate::runtime::wait::CounterOwner;
 use anyhow::Result;
 
 use crate::runtime::forms::prop_access;
@@ -69,12 +70,11 @@ fn apply_set_from_parts(
 fn dispatch_one(
     ctx: &mut CommandContext,
     fa: &mut ObjectFrameActionState,
-    frame_action_chain: &[i32],
+    frame_action_chain: &[i32; 3],
     tail: &[i32],
     script_args: &[Value],
     scene_name: &str,
     rhs: Option<&Value>,
-    al_id: Option<i64>,
     ret_form: Option<i64>,
 ) -> bool {
     if tail.is_empty() {
@@ -82,23 +82,18 @@ fn dispatch_one(
         return true;
     }
     match tail[0] {
-        crate::runtime::constants::elm_value::FRAMEACTION_COUNTER => {
-            let set_v = rhs.and_then(as_i64).or_else(|| {
-                if al_id == Some(1) && script_args.len() == 1 {
-                    script_args.first().and_then(as_i64)
-                } else {
-                    None
-                }
-            });
-            if let Some(v) = set_v {
-                fa.counter.set_count(v);
-                push_ok(ctx, ret_form);
-            } else {
-                let count = fa.counter.get_count();
-                ctx.push(Value::Int(count));
-            }
-            true
-        }
+        crate::runtime::constants::elm_value::FRAMEACTION_COUNTER => super::counter::dispatch_one(
+            &mut fa.counter,
+            CounterOwner::FrameAction {
+                form_id: frame_action_chain[0] as u32,
+                channel: Some(frame_action_chain[2].max(0) as usize),
+            },
+            &tail[1..],
+            script_args,
+            rhs.and_then(as_i64),
+            &mut ctx.wait,
+            &mut ctx.stack,
+        ),
         crate::runtime::constants::elm_value::FRAMEACTION_START => {
             let end_time = script_args.first().and_then(as_i64).unwrap_or(0);
             let cmd_name = script_args
@@ -139,6 +134,14 @@ fn dispatch_one(
     }
 }
 
+pub(super) fn configured_count(tables: &crate::runtime::tables::AssetTables) -> usize {
+    tables
+        .gameexe
+        .as_ref()
+        .and_then(|cfg| cfg.get_usize("FRAME_ACTION_CH.CNT"))
+        .unwrap_or(4)
+}
+
 pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Result<bool> {
     let Some((chain_pos, chain_ref)) = prop_access::parse_current_element_chain(ctx, args) else {
         return Ok(false);
@@ -159,10 +162,19 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
     }
 
     if tail[0] == ctx.ids.elm_array || tail[0] == -1 {
-        let idx = tail.get(1).copied().unwrap_or(0).max(0) as usize;
-        let frame_action_chain = chain[..3.min(chain.len())].to_vec();
+        let [array, index, ops @ ..] = tail.as_slice() else {
+            return Ok(false);
+        };
+        let idx = (*index).max(0) as usize;
+        let frame_action_chain = [form_id as i32, *array, *index];
         let mut item = {
-            let list = ctx.globals.frame_action_lists.entry(form_id).or_default();
+            let list = ctx
+                .globals
+                .frame_action_lists
+                .entry(form_id)
+                .or_insert_with(|| {
+                    vec![ObjectFrameActionState::default(); configured_count(&ctx.tables)]
+                });
             if list.len() <= idx {
                 list.resize_with(idx + 1, ObjectFrameActionState::default);
             }
@@ -172,11 +184,10 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx,
             &mut item,
             &frame_action_chain,
-            &tail[2..],
+            ops,
             &script_args,
             &scene_name,
             rhs.as_ref(),
-            al_id,
             ret_form,
         );
         ctx.globals.frame_action_lists.entry(form_id).or_default()[idx] = item;
@@ -198,9 +209,8 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             let len = ctx
                 .globals
                 .frame_action_lists
-                .entry(form_id)
-                .or_default()
-                .len();
+                .get(&form_id)
+                .map_or_else(|| configured_count(&ctx.tables), Vec::len);
             ctx.push(Value::Int(len as i64));
             Ok(true)
         }

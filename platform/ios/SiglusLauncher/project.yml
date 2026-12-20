@@ -31,6 +31,7 @@ targets:
 
     sources:
       - path: SiglusLauncher
+      - path: ../../apple/AchievementNotifications.swift
       - path: Headers
 
     resources:

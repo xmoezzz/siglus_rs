@@ -939,6 +939,19 @@ impl<'a> OriginalStreamReader<'a> {
         Ok(out)
     }
 
+    /// Probe a fixed-width array without consuming its absolute end offset.
+    pub(crate) fn fixed_record_size(&self) -> Result<Option<usize>> {
+        let mut probe = self.clone();
+        let jump = probe.i32()?;
+        let count = probe.count(1)?;
+        let start = probe.rd.pos;
+        probe.finish_fixed_array(jump)?;
+        let bytes = probe.rd.pos - start;
+        Ok(bytes
+            .checked_div(count)
+            .filter(|size| size * count == bytes))
+    }
+
     pub fn fixed_items<T, F>(&mut self, mut read_one: F) -> Result<Vec<T>>
     where
         F: FnMut(&mut OriginalStreamReader<'a>) -> Result<T>,

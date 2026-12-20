@@ -1,6 +1,18 @@
 package com.chino.siglus;
 
+import android.Manifest;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.pm.PackageManager;
+import android.os.Build;
 import android.os.Bundle;
+import android.util.Log;
+import android.util.Pair;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import java.util.ArrayList;
+import java.util.UUID;
 import android.os.SystemClock;
 import android.util.DisplayMetrics;
 import android.view.Choreographer;
@@ -39,6 +51,62 @@ public final class SiglusGameActivity extends AppCompatActivity
         implements SurfaceHolder.Callback, Choreographer.FrameCallback, View.OnTouchListener {
 
     private static final ConcurrentHashMap<Long, WeakReference<SiglusGameActivity>> sActivitiesByHandle = new ConcurrentHashMap<>();
+
+    private static final String ACHIEVEMENTS = "achievements";
+    private final ArrayList<Pair<String, String>> pendingAchievements = new ArrayList<>();
+    private boolean notificationPermissionDenied;
+    private final ActivityResultLauncher<String> notificationPermission =
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), granted -> {
+                notificationPermissionDenied = !granted;
+                if (granted) {
+                    for (Pair<String, String> item : pendingAchievements) {
+                        postAchievement(item.first, item.second);
+                    }
+                }
+                pendingAchievements.clear();
+            });
+
+    public static void onNativeAchievement(long engineHandle, String title, String body) {
+        Log.i("Siglus", "[achievement] " + title + " | " + body);
+        WeakReference<SiglusGameActivity> ref = sActivitiesByHandle.get(engineHandle);
+        SiglusGameActivity activity = ref != null ? ref.get() : null;
+        if (activity == null) return;
+        activity.runOnUiThread(() -> {
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(
+                    Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                if (activity.notificationPermissionDenied) return;
+                activity.pendingAchievements.add(Pair.create(title, body));
+                if (activity.pendingAchievements.size() == 1) {
+                    activity.notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS);
+                }
+                return;
+            }
+            activity.postAchievement(title, body);
+        });
+    }
+
+    private void postAchievement(String title, String body) {
+        try {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager == null || !manager.areNotificationsEnabled()) return;
+            NotificationChannel channel = new NotificationChannel(
+                    ACHIEVEMENTS, "Achievements", NotificationManager.IMPORTANCE_HIGH);
+            channel.setSound(null, null);
+            channel.enableVibration(false);
+            manager.createNotificationChannel(channel);
+            Notification notification = new Notification.Builder(this, ACHIEVEMENTS)
+                    .setSmallIcon(android.R.drawable.btn_star_big_on)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(new Notification.BigTextStyle().bigText(body))
+                    .setAutoCancel(true)
+                    .build();
+            manager.notify(UUID.randomUUID().toString(), 0, notification);
+        } catch (RuntimeException e) {
+            Log.w("Siglus", "Achievement notification unavailable", e);
+        }
+    }
 
     public static void onNativeMessagebox(long engineHandle, long requestId, int kind, String title, String message) {
         WeakReference<SiglusGameActivity> ref = sActivitiesByHandle.get(engineHandle);

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		17F83B09C4394922952BC7BA /* AchievementNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 839D354C091C4F5CA94780BA /* AchievementNotifications.swift */; };
 		11985F9C3AA3EF2E278F8BC6 /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 68435CC6BC683F0CE87413A6 /* SwiftUI.framework */; };
 		71D7B51D2DC35C7CF0C0A85F /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = BCB412A196863B560C1D96B0 /* QuartzCore.framework */; };
 		80B6B281888A8EB894F97F8A /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E3213294B39701913AB6A0F6 /* Security.framework */; };
@@ -20,6 +21,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		839D354C091C4F5CA94780BA /* AchievementNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/AchievementNotifications.swift; sourceTree = SOURCE_ROOT; };
 		2708E589433DDE9B0661BE70 /* SiglusLauncherApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SiglusLauncherApp.swift; sourceTree = "<group>"; };
 		380284AD79AE21D0D1665134 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		3A56F37736551CAB294CABCF /* SiglusLauncher.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SiglusLauncher.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -75,6 +77,7 @@
 				A54BDC18677C609E8F765EFF /* Info.plist */,
 				F32CB123489260CAA126357E /* LauncherMain.swift */,
 				2708E589433DDE9B0661BE70 /* SiglusLauncherApp.swift */,
+				839D354C091C4F5CA94780BA /* AchievementNotifications.swift */,
 				67FE14C38E5AB8754CE50D5A /* Resources */,
 			);
 			path = SiglusLauncher;
@@ -170,6 +173,7 @@
 				BFF0C06124C62313E05CE318 /* GameLibrary.swift in Sources */,
 				CB72CDABFE1E40871BEA2B02 /* LauncherMain.swift in Sources */,
 				D26C74BC89684A4F42AAD061 /* SiglusLauncherApp.swift in Sources */,
+				17F83B09C4394922952BC7BA /* AchievementNotifications.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

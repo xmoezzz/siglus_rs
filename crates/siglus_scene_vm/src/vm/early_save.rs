@@ -498,28 +498,15 @@ impl<'a> SceneVm<'a> {
         world.camera_up_z = Self::read_cpp_int_event_raw(rd)?;
         world.camera_view_angle = rd.i32()?;
         world.mono = rd.i32()?;
-        // The old world POD ends with the 20-byte camera-eye XZ event.
-        rd.skip(20)?;
+        world.camera_eye_xz_eve = Self::read_world_orbit(rd)?;
         Ok(world)
     }
 
-    pub(super) fn read_early_btn_select(
+    pub(super) fn read_early_btn_choices(
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
-    ) -> Result<runtime::globals::BtnSelectRuntimeState> {
-        let template_no = rd.i32()? as i64;
-        let mut param = [0i64; 28];
-        for (index, value) in param.iter_mut().enumerate() {
-            *value = if index == 19 { -1 } else { rd.i32()? as i64 };
-        }
-        let appear_flag = rd.bool()?;
-        let processing_flag_0 = rd.bool()?;
-        let processing_flag_1 = rd.bool()?;
-        let processing_flag_2 = rd.bool()?;
-        let cancel_enable = rd.bool()?;
-        let capture_flag = rd.bool()?;
-        let sel_start_call_scn = rd.string()?;
-        let sel_start_call_z_no = rd.i32()? as i64;
-        let choices = rd.extend_items(|rd| {
+        param: &[i64; 28],
+    ) -> Result<Vec<runtime::globals::BtnSelectChoiceState>> {
+        rd.extend_items(|rd| {
             let item_template_no = rd.i32()? as i64;
             let base_file = rd.string()?;
             let filter_file = rd.string()?;
@@ -543,7 +530,26 @@ impl<'a> SceneVm<'a> {
                 size: (0, 0),
                 glyphs,
             })
-        })?;
+        })
+    }
+
+    pub(super) fn read_early_btn_select(
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<runtime::globals::BtnSelectRuntimeState> {
+        let template_no = rd.i32()? as i64;
+        let mut param = [0i64; 28];
+        for (index, value) in param.iter_mut().enumerate() {
+            *value = if index == 19 { -1 } else { rd.i32()? as i64 };
+        }
+        let appear_flag = rd.bool()?;
+        let processing_flag_0 = rd.bool()?;
+        let processing_flag_1 = rd.bool()?;
+        let processing_flag_2 = rd.bool()?;
+        let cancel_enable = rd.bool()?;
+        let capture_flag = rd.bool()?;
+        let sel_start_call_scn = rd.string()?;
+        let sel_start_call_z_no = rd.i32()? as i64;
+        let choices = Self::read_early_btn_choices(rd, &param)?;
         let cursor = choices
             .iter()
             .position(|choice| choice.item_type == 1)

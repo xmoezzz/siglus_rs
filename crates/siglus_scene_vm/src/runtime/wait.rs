@@ -178,6 +178,54 @@ pub enum AudioWait {
     PcmSlotFade(u8),
 }
 
+// The original wait proc resolves the element again on each poll. A snapshot
+// would miss counter updates and outlive a removed channel or EXCALL owner.
+#[derive(Debug, Clone, Copy)]
+pub enum CounterOwner {
+    List {
+        form_id: u32,
+        index: usize,
+    },
+    FrameAction {
+        form_id: u32,
+        channel: Option<usize>,
+    },
+    Object {
+        stage_form_id: u32,
+        stage_idx: i64,
+        runtime_slot: usize,
+        channel: Option<usize>,
+    },
+}
+
+impl CounterOwner {
+    fn count(self, globals: &GlobalState) -> Option<i64> {
+        let action = match self {
+            Self::List { form_id, index } => {
+                return Some(globals.counter_lists.get(&form_id)?.get(index)?.get_count());
+            }
+            Self::FrameAction { form_id, channel } => match channel {
+                Some(i) => globals.frame_action_lists.get(&form_id)?.get(i)?,
+                None => globals.frame_actions.get(&form_id)?,
+            },
+            Self::Object {
+                stage_form_id,
+                stage_idx,
+                runtime_slot,
+                channel,
+            } => {
+                let obj =
+                    object_active_by_runtime_slot(globals, stage_form_id, stage_idx, runtime_slot)?;
+                match channel {
+                    Some(i) => obj.frame_action_ch.get(i)?,
+                    None => &obj.frame_action,
+                }
+            }
+        };
+        Some(action.counter.get_count())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum EventWait {
     ObjectAll {
@@ -207,6 +255,12 @@ pub enum EventWait {
         index: usize,
         op: i32,
     },
+    WorldCamera {
+        stage_form_id: u32,
+        stage_idx: i64,
+        index: usize,
+        op: i32,
+    },
     StageEffect {
         stage_form_id: u32,
         stage_idx: i64,
@@ -220,8 +274,7 @@ pub enum EventWait {
     },
     FogX,
     CounterThreshold {
-        form_id: u32,
-        index: usize,
+        owner: CounterOwner,
         target: i64,
     },
     PcmEvent {
@@ -795,6 +848,22 @@ fn finish_event_wait_by_key(w: &EventWait, globals: &mut GlobalState, ids: &Runt
                 finish_wait_skipped_event(ev);
             }
         }
+        EventWait::WorldCamera {
+            stage_form_id,
+            stage_idx,
+            index,
+            op,
+        } => {
+            if let Some(ev) = globals
+                .stage_forms
+                .get_mut(stage_form_id)
+                .and_then(|stage| stage.world_lists.get_mut(stage_idx))
+                .and_then(|worlds| worlds.get_mut(*index))
+                .and_then(|world| world.camera_event_mut(ids, *op))
+            {
+                finish_wait_skipped_event(ev);
+            }
+        }
         EventWait::StageEffect {
             stage_form_id,
             stage_idx,
@@ -1138,6 +1207,18 @@ impl VmWait {
                     .and_then(|effect| effect.int_event_by_op(ids, *op))
                     .map(|event| !event.check_event())
                     .unwrap_or(true),
+                EventWait::WorldCamera {
+                    stage_form_id,
+                    stage_idx,
+                    index,
+                    op,
+                } => globals
+                    .stage_forms
+                    .get_mut(stage_form_id)
+                    .and_then(|stage| stage.world_lists.get_mut(stage_idx))
+                    .and_then(|worlds| worlds.get_mut(*index))
+                    .and_then(|world| world.camera_event_mut(ids, *op))
+                    .is_none_or(|event| !event.check_event()),
                 EventWait::StageEffect {
                     stage_form_id,
                     stage_idx,
@@ -1167,16 +1248,9 @@ impl VmWait {
                     .map(|event| !event.check_event())
                     .unwrap_or(true),
                 EventWait::FogX => !globals.fog_global.x_event.check_event(),
-                EventWait::CounterThreshold {
-                    form_id,
-                    index,
-                    target,
-                } => globals
-                    .counter_lists
-                    .get(form_id)
-                    .and_then(|v| v.get(*index))
-                    .map(|c| c.get_count() - *target >= 0)
-                    .unwrap_or(true),
+                EventWait::CounterThreshold { owner, target } => {
+                    owner.count(globals).is_none_or(|count| count >= *target)
+                }
                 EventWait::PcmEvent { form_id, index } => globals
                     .pcm_event_lists
                     .get(form_id)
@@ -1691,6 +1765,28 @@ impl VmWait {
         }
     }
 
+    pub(crate) fn wait_world_camera(
+        &mut self,
+        stage_form_id: u32,
+        stage_idx: i64,
+        index: usize,
+        op: i32,
+        key_skip: bool,
+    ) {
+        self.mark_block_request();
+        self.event = Some(EventWait::WorldCamera {
+            stage_form_id,
+            stage_idx,
+            index,
+            op,
+        });
+        self.event_key_skip = key_skip;
+        self.event_return_value = key_skip;
+        if key_skip {
+            self.waiting_for_key = true;
+        }
+    }
+
     pub fn wait_stage_effect(
         &mut self,
         stage_form_id: u32,
@@ -1749,12 +1845,23 @@ impl VmWait {
         key_skip: bool,
         return_value_flag: bool,
     ) {
-        self.mark_block_request();
-        self.event = Some(EventWait::CounterThreshold {
-            form_id,
-            index,
+        self.wait_counter_owner(
+            CounterOwner::List { form_id, index },
             target,
-        });
+            key_skip,
+            return_value_flag,
+        );
+    }
+
+    pub(crate) fn wait_counter_owner(
+        &mut self,
+        owner: CounterOwner,
+        target: i64,
+        key_skip: bool,
+        return_value_flag: bool,
+    ) {
+        self.mark_block_request();
+        self.event = Some(EventWait::CounterThreshold { owner, target });
         self.event_key_skip = key_skip;
         self.event_return_value = return_value_flag;
         if key_skip {

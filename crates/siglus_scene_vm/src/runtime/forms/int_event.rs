@@ -34,13 +34,14 @@ enum PostAction {
     },
 }
 
-fn apply_named_init(ev: &mut IntEvent, args: &[Value], chain_pos: usize) {
-    let start = (chain_pos + 3).min(args.len());
-    for arg in &args[start..] {
+pub(super) fn apply_named_event_start(ev: &mut IntEvent, script_args: &[Value]) {
+    for arg in script_args {
         if let Value::NamedArg { id: 0, value } = arg
             && let Some(v) = value.as_i64()
         {
-            *ev = IntEvent::new(v as i32);
+            let v = v as i32;
+            ev.set_value(v);
+            ev.cur_value = v;
         }
     }
 }
@@ -50,13 +51,11 @@ fn run_event_op(
     op: i32,
     params: &[Value],
     ret_form: Option<i64>,
-    args: &[Value],
-    chain_pos: usize,
     index: Option<usize>,
 ) -> Result<PostAction> {
     let post = match op {
         int_event_op::SET | int_event_op::SET_REAL => {
-            apply_named_init(ev, args, chain_pos);
+            apply_named_event_start(ev, params);
             let value = params.first().and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let total_time = params.get(1).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let delay_time = params.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
@@ -138,7 +137,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
                 list.resize_with(idx + 1, || IntEvent::new(0));
             }
             let ev = &mut list[idx];
-            run_event_op(ev, op, params, ret_form, args, chain_pos, Some(idx))?
+            run_event_op(ev, op, params, ret_form, Some(idx))?
         } else if chain.len() >= 2 && chain[1] == int_event_list_op::RESIZE {
             let n = params.first().and_then(|v| v.as_i64()).unwrap_or(0).max(0) as usize;
             let list = ctx.globals.int_event_lists.entry(form_id).or_default();
@@ -158,7 +157,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             *ev = IntEvent::new(v as i32);
             PostAction::Push(default_for_ret_form(ret_form.unwrap_or(0)))
         } else {
-            run_event_op(ev, op, params, ret_form, args, chain_pos, None)?
+            run_event_op(ev, op, params, ret_form, None)?
         }
     };
 

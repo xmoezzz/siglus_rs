@@ -1,6 +1,8 @@
 //! Scene VM
 
 mod close;
+#[cfg(test)]
+mod collection_tests;
 mod early_save;
 mod short_save;
 use crate::original_save::NativeLocalLayout;
@@ -10687,6 +10689,7 @@ impl<'a> SceneVm<'a> {
         &self,
         w: &mut crate::original_save::OriginalStreamWriter,
         world: &runtime::globals::WorldState,
+        with_orbit: bool,
     ) {
         w.push_i32(world.mode);
         for e in [
@@ -10702,21 +10705,53 @@ impl<'a> SceneVm<'a> {
         ] {
             Self::write_cpp_int_event_raw(w, e);
         }
-        for v in [
-            world.camera_view_angle,
-            world.mono,
-            world.order,
-            world.layer,
-            world.wipe_copy,
-            world.wipe_erase,
-        ] {
+        w.push_i32(world.camera_view_angle);
+        w.push_i32(world.mono);
+        if with_orbit {
+            let orbit = &world.camera_eye_xz_eve;
+            w.push_i32(orbit.cur_time);
+            w.push_i32(orbit.end_time);
+            w.push_i32(orbit.delay_time);
+            w.push_i32(orbit.loop_type);
+            w.push_i32(orbit.speed_type);
+        }
+        for v in [world.order, world.layer, world.wipe_copy, world.wipe_erase] {
             w.push_i32(v);
         }
+    }
+
+    fn read_world_orbit(
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<runtime::globals::WorldRotateEvent> {
+        // S_tnm_camera_event_2 stores timing only. The X and Z events hold the endpoints.
+        Ok(runtime::globals::WorldRotateEvent {
+            cur_time: rd.i32()?,
+            end_time: rd.i32()?,
+            delay_time: rd.i32()?,
+            loop_type: rd.i32()?,
+            speed_type: rd.i32()?,
+            ..Default::default()
+        })
+    }
+
+    fn read_world_list(
+        rd: &mut crate::original_save::OriginalStreamReader<'_>,
+    ) -> Result<Vec<runtime::globals::WorldState>> {
+        // Stage records exist both with the 20-byte XZ event (444 bytes)
+        // and without it (424 bytes), independently of the object layout.
+        let with_orbit = rd.fixed_record_size()? == Some(444);
+        let mut index = 0;
+        rd.fixed_items(|rd| {
+            let world = Self::read_cpp_world(rd, index, with_orbit)?;
+            index += 1;
+            Ok(world)
+        })
     }
 
     fn read_cpp_world(
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
         world_no: i32,
+        with_orbit: bool,
     ) -> Result<runtime::globals::WorldState> {
         match rd.layout {
             NativeLocalLayout::ShortElements => return Self::read_short_world(rd, world_no),
@@ -10738,6 +10773,9 @@ impl<'a> SceneVm<'a> {
         world.camera_up_z = Self::read_cpp_int_event_raw(rd)?;
         world.camera_view_angle = rd.i32()?;
         world.mono = rd.i32()?;
+        if with_orbit {
+            world.camera_eye_xz_eve = Self::read_world_orbit(rd)?;
+        }
         world.order = rd.i32()?;
         world.layer = rd.i32()?;
         world.wipe_copy = rd.i32()?;
@@ -11186,7 +11224,14 @@ impl<'a> SceneVm<'a> {
             st.and_then(|stage| stage.btn_select_states.get(&stage_idx))
         };
         self.write_cpp_btn_select(w, btn_select);
-        w.push_fixed_items(worlds, |w, world| self.write_cpp_world(w, world));
+        // Keep existing saves byte-compatible when there is no orbit to resume.
+        // All records in one fixed array must have the same stride.
+        let with_orbit = worlds
+            .iter()
+            .any(|world| world.camera_eye_xz_eve.is_active());
+        w.push_fixed_items(worlds, |w, world| {
+            self.write_cpp_world(w, world, with_orbit)
+        });
         w.push_fixed_items(effects, |w, e| self.write_cpp_effect(w, e));
         w.push_fixed_items(quakes, |w, q| self.write_cpp_quake(w, q));
     }
@@ -11236,12 +11281,7 @@ impl<'a> SceneVm<'a> {
         );
         let btn_select = Self::read_cpp_btn_select(rd)?;
         st.btn_select_states.insert(stage_idx, btn_select.clone());
-        let mut world_no = 0i32;
-        let worlds = rd.fixed_items(|rd| {
-            let w = Self::read_cpp_world(rd, world_no);
-            world_no += 1;
-            w
-        })?;
+        let worlds = Self::read_world_list(rd)?;
         st.world_lists.insert(stage_idx, worlds);
         st.effect_lists
             .insert(stage_idx, rd.fixed_items(|rd| Self::read_cpp_effect(rd))?);
@@ -11258,7 +11298,7 @@ impl<'a> SceneVm<'a> {
             .screen_forms
             .get(&form_id)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_else(|| runtime::forms::screen::initial_state(&self.ctx));
         w.push_fixed_items(&screen.effect_list, |w, e| self.write_cpp_effect(w, e));
         w.push_i32(screen.shake.shake_no);
         w.push_i32(screen.shake.cur_time);
@@ -11793,12 +11833,7 @@ impl<'a> SceneVm<'a> {
         let mut st = runtime::globals::StageFormState::default();
         // Early engines saved one global world list before both stages.
         if rd.layout.uses_early_records() {
-            let mut world_no = 0;
-            let worlds = rd.fixed_items(|rd| {
-                let world = Self::read_cpp_world(rd, world_no);
-                world_no += 1;
-                world
-            })?;
+            let worlds = Self::read_world_list(rd)?;
             st.world_lists.insert(0, worlds.clone());
             st.world_lists.insert(1, worlds);
         }
@@ -12293,18 +12328,16 @@ impl<'a> SceneVm<'a> {
             .ctx
             .globals
             .counter_lists
-            .values()
-            .next()
-            .cloned()
+            .get(&codes::FORM_GLOBAL_COUNTER)
+            .map(Vec::as_slice)
             .unwrap_or_default();
-        w.push_fixed_items(&counter_list, |w, c| self.write_cpp_counter_param(w, c));
+        w.push_fixed_items(counter_list, |w, c| self.write_cpp_counter_param(w, c));
 
         let frame_action = self
             .ctx
             .globals
             .frame_actions
-            .values()
-            .next()
+            .get(&self.ctx.ids.form_global_frame_action)
             .cloned()
             .unwrap_or_default();
         self.write_cpp_frame_action(&mut w, &frame_action);
@@ -12313,11 +12346,10 @@ impl<'a> SceneVm<'a> {
             .ctx
             .globals
             .frame_action_lists
-            .values()
-            .next()
-            .cloned()
+            .get(&self.ctx.ids.form_global_frame_action_ch)
+            .map(Vec::as_slice)
             .unwrap_or_default();
-        w.push_fixed_items(&frame_action_ch, |w, fa| self.write_cpp_frame_action(w, fa));
+        w.push_fixed_items(frame_action_ch, |w, fa| self.write_cpp_frame_action(w, fa));
 
         // Original C_elm_g00_buf::save writes the file name for each slot.
         w.push_fixed_items(&self.ctx.globals.g00buf_names, |w, name| {
@@ -14463,7 +14495,7 @@ mod command_dispatch_tests {
         out
     }
 
-    fn test_vm() -> SceneVm<'static> {
+    pub(super) fn test_vm() -> SceneVm<'static> {
         let chunk = Box::leak(empty_scene_chunk().into_boxed_slice());
         let stream = SceneStream::new(chunk).expect("empty scene stream");
         SceneVm::new(stream, CommandContext::new(PathBuf::from(".")))
@@ -14818,6 +14850,62 @@ mod command_dispatch_tests {
         assert_eq!(object.runtime.prop_events.src_clip_left.value, 12);
         assert_eq!(rd.i32().unwrap(), 12345);
         assert!(rd.remaining().is_empty());
+    }
+
+    #[test]
+    fn short_native_weather_and_selection_preserve_record_boundaries() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let mut object = vec![0u8; 1768];
+        object[..4].copy_from_slice(&4i32.to_le_bytes());
+        let mut w = OriginalStreamWriter::new();
+        for (index, value) in [
+            2i32, 7, 0, 3, 4, 5, 600, 700, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let offset = 88 + index * 4;
+            object[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        object[160..164].copy_from_slice(&42i32.to_le_bytes());
+        w.push_raw(&object);
+        w.push_i32(3);
+        for i in 0..26 {
+            w.push_i32(100 + i);
+        }
+        w.push_raw(&[1, 1, 0]);
+        w.push_i32(2);
+        for (kind, text) in [(0, "disabled"), (1, "choose")] {
+            w.push_i32(3);
+            w.push_str("base");
+            w.push_str("filter");
+            w.push_str(text);
+            for value in [kind, 255, 17, 33, 0] {
+                w.push_i32(value);
+            }
+        }
+        w.push_i32(901);
+        let bytes = w.into_inner();
+        let mut rd = OriginalStreamReader::new(&bytes);
+        rd.layout = NativeLocalLayout::ShortElements;
+        let mut obj = SceneVm::read_short_object(&mut rd).unwrap();
+        assert_eq!(obj.thumb_save_no, 42);
+        assert_eq!(obj.weather_param.move_time, 600);
+        assert_eq!(obj.weather_param.zoom_max, 17);
+        obj.restruct_weather_work(1280, 720);
+        assert_eq!(obj.weather_work.sub.len(), 7);
+        let selection = SceneVm::read_short_btn_select(&mut rd).unwrap();
+        assert!(selection.started && selection.appear_flag);
+        assert_eq!(selection.cursor, 1);
+        assert_eq!(selection.choices[1].text, "choose");
+        assert_eq!(selection.choices[1].pos, (117, 134));
+        let param = selection.saved_cur_param.unwrap();
+        assert_eq!((param[19], param[20], param[27]), (-1, 119, 0));
+        assert_eq!(rd.i32().unwrap(), 901);
+        assert!(rd.remaining().is_empty());
+        let mut truncated = OriginalStreamReader::new(&bytes[1768..bytes.len() - 5]);
+        truncated.layout = NativeLocalLayout::ShortElements;
+        assert!(SceneVm::read_short_btn_select(&mut truncated).is_err());
     }
 
     #[test]

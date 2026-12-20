@@ -93,30 +93,6 @@ fn local_flag_count(ctx: &CommandContext) -> usize {
         .min(10000)
 }
 
-fn counter_count(ctx: &CommandContext) -> usize {
-    ctx.tables
-        .gameexe
-        .as_ref()
-        .and_then(|cfg| {
-            cfg.get_usize("#COUNTER.CNT")
-                .or_else(|| cfg.get_usize("COUNTER.CNT"))
-        })
-        .unwrap_or(16)
-        .min(256)
-}
-
-fn frame_action_ch_count(ctx: &CommandContext) -> usize {
-    ctx.tables
-        .gameexe
-        .as_ref()
-        .and_then(|cfg| {
-            cfg.get_usize("#FRAME_ACTION_CH.CNT")
-                .or_else(|| cfg.get_usize("FRAME_ACTION_CH.CNT"))
-        })
-        .unwrap_or(4)
-        .min(256)
-}
-
 fn excall_local_f_key(ctx: &CommandContext) -> u32 {
     synth_form_key(excall_form_key(ctx), 1, excall_op::OP_7)
 }
@@ -349,8 +325,8 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             let targets = tick_targets(ctx);
             let f_key = excall_local_f_key(ctx);
             let f_count = local_flag_count(ctx);
-            let counter_count = counter_count(ctx);
-            let frame_action_ch_count = frame_action_ch_count(ctx);
+            let counter_count = counter::configured_count(&ctx.tables).min(256);
+            let frame_action_ch_count = frame_action_ch::configured_count(&ctx.tables).min(256);
             ctx.globals
                 .int_lists
                 .entry(f_key)
@@ -431,7 +407,11 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             with_forwarded_vm_call(ctx, element, |ctx| stage::dispatch(ctx, &params))
         }
         excall_op::OP_6 => {
-            let key = synth_form_key(form_key, selector, op);
+            let key = if selector == 0 {
+                codes::FORM_GLOBAL_COUNTER
+            } else {
+                synth_form_key(form_key, selector, op)
+            };
             let element = translated_call_element(key, tail);
             with_forwarded_vm_call(ctx, element, |ctx| counter::dispatch(ctx, key, &params))
         }
@@ -445,14 +425,22 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             with_forwarded_vm_call(ctx, element, |ctx| int_list::dispatch(ctx, key, &params))
         }
         excall_op::OP_9 => {
-            let key = synth_form_key(form_key, selector, op);
+            let key = if selector == 0 {
+                ctx.ids.form_global_frame_action
+            } else {
+                synth_form_key(form_key, selector, op)
+            };
             let element = translated_call_element(key, tail);
             with_forwarded_vm_call(ctx, element, |ctx| {
                 frame_action::dispatch(ctx, key, &params)
             })
         }
         excall_op::OP_10 => {
-            let key = synth_form_key(form_key, selector, op);
+            let key = if selector == 0 {
+                ctx.ids.form_global_frame_action_ch
+            } else {
+                synth_form_key(form_key, selector, op)
+            };
             let element = translated_call_element(key, tail);
             with_forwarded_vm_call(ctx, element, |ctx| {
                 frame_action_ch::dispatch(ctx, key, &params)

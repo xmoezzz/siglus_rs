@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use crate::host::{SiglusHost, SiglusHostConfig};
 use crate::render::Renderer;
-use crate::runtime::input::{VmKey, VmMouseButton};
+use crate::runtime::input::VmKey;
 
 unsafe extern "C" {
     fn siglus_switch_random_fill(buffer: *mut u8, length: usize);
@@ -77,10 +77,7 @@ pub struct SwitchHost {
     dump_frames: Vec<u64>,
     /// The global save as last written (`global_save_fingerprint`).
     global_fingerprint: u64,
-    held_buttons: u32,
-    consumed_compatibility_keys: u32,
     pointer: Option<(f64, f64)>,
-    pointer_left_down: bool,
     touch_active: bool,
 }
 
@@ -124,10 +121,7 @@ impl SwitchHost {
             frame: 0,
             dump_frames,
             global_fingerprint,
-            held_buttons: 0,
-            consumed_compatibility_keys: 0,
             pointer: None,
-            pointer_left_down: false,
             touch_active: false,
         })
     }
@@ -169,10 +163,7 @@ impl SwitchHost {
     /// screen.
     pub fn touch(&mut self, phase: i32, x: f64, y: f64) {
         self.touch_active = matches!(phase, 0 | 1);
-        if self.pointer_left_down {
-            self.host.mouse_up(VmMouseButton::Left);
-            self.pointer_left_down = false;
-        }
+        self.host.cancel_controller_pointer();
         self.leave_pointer_mode();
         let [sx, sy, sw, sh] = self.host.renderer_mut().screen_viewport();
         let (logical_w, logical_h) = self.host.renderer_mut().logical_size();
@@ -213,66 +204,11 @@ impl SwitchHost {
     }
 
     pub fn gamepad_button(&mut self, button: u8, down: bool) {
-        let previous = self.held_buttons;
-        let bit = 1u32.checked_shl(u32::from(button)).unwrap_or(0);
-        if down {
-            self.held_buttons |= bit;
-        } else {
-            self.held_buttons &= !bit;
+        if down && (12..=19).contains(&button) && !self.host.controller_pointer_down() {
+            self.leave_pointer_mode();
         }
-
-        let key = match button {
-            0 => Some(VmKey::Enter),
-            1 | 10 => Some(VmKey::Escape),
-            2 | 9 => Some(VmKey::Space),
-            3 | 11 => Some(VmKey::Tab),
-            6 => Some(VmKey::Shift),
-            7 | 8 => Some(VmKey::Control),
-            12 | 16 => Some(VmKey::ArrowLeft),
-            13 | 17 => Some(VmKey::ArrowUp),
-            14 | 18 => Some(VmKey::ArrowRight),
-            15 | 19 => Some(VmKey::ArrowDown),
-            // Right-stick direction bits still reach JOY_BUTTON below.
-            _ => None,
-        };
-        if let Some(key) = key {
-            let (logical_button, aliases) = match button {
-                12..=19 => {
-                    let direction = 12 + (button - 12) % 4;
-                    (direction, (1 << direction) | (1 << (direction + 4)))
-                }
-                _ => (button, bit),
-            };
-            let logical_bit = 1 << logical_button;
-            let was_held = previous & aliases != 0;
-            let is_held = self.held_buttons & aliases != 0;
-            if is_held && !was_held {
-                if (12..=19).contains(&button) && !self.pointer_left_down {
-                    self.leave_pointer_mode();
-                }
-                let consumed = if button == 0 && self.pointer.is_some() {
-                    self.host.mouse_down(VmMouseButton::Left);
-                    self.pointer_left_down = true;
-                    true
-                } else {
-                    self.host.controller_key_down(key)
-                };
-                if consumed {
-                    self.consumed_compatibility_keys |= logical_bit;
-                }
-            } else if !is_held && was_held {
-                if button == 0 && self.pointer_left_down {
-                    self.host.mouse_up(VmMouseButton::Left);
-                    self.pointer_left_down = false;
-                } else if self.consumed_compatibility_keys & logical_bit == 0 {
-                    self.host.key_up(key);
-                }
-                self.consumed_compatibility_keys &= !logical_bit;
-            }
-        }
-
-        // Keep the native controller edge available even when it also moves the UI.
-        self.host.joypad_button(button as usize, down);
+        self.host
+            .controller_button(button as usize, down, self.pointer.is_some());
     }
 
     pub fn host_mut(&mut self) -> &mut SiglusHost {

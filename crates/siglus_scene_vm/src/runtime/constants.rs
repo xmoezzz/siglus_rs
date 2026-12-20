@@ -2532,6 +2532,7 @@ pub struct RuntimeConstants {
     pub key_op_is_up: i32,
     pub key_op_on_flick: i32,
     pub key_op_flick: i32,
+    pub key_op_flick_mm: i32,
     pub key_op_flick_angle: i32,
 
     // MATH element codes (all externally configurable)
@@ -3020,6 +3021,7 @@ impl Default for RuntimeConstants {
             key_op_is_up: 7,
             key_op_on_flick: 10,
             key_op_flick: 14,
+            key_op_flick_mm: crate::runtime::forms::codes::elm_value::KEY_GET_FLICK_MM,
             key_op_flick_angle: crate::runtime::forms::codes::elm_value::KEY_GET_FLICK_ANGLE,
 
             // MATH element codes from the original GLOBAL.MATH command table.
@@ -3068,18 +3070,18 @@ impl Default for RuntimeConstants {
             database_find_str: elm_value::DATABASE_FIND_STR,
             database_find_str_real: elm_value::DATABASE_FIND_STR_REAL,
 
-            // G00BUF element codes (disabled by default).
-            g00buf_list_get_size: 0,
-            g00buf_list_free_all: 0,
-            g00buf_load: 0,
-            g00buf_free: 0,
+            // G00BUF element codes.
+            g00buf_list_get_size: elm_value::G00BUFLIST_GET_SIZE,
+            g00buf_list_free_all: elm_value::G00BUFLIST_FREE_ALL,
+            g00buf_load: elm_value::G00BUF_LOAD,
+            g00buf_free: elm_value::G00BUF_FREE,
 
             // FILE element codes (disabled by default).
             file_preload_omv: 0,
 
-            // STEAM element codes (disabled by default).
-            steam_set_achievement: 0,
-            steam_reset_all_status: 0,
+            // SET_ACHIEVEMENT is a valid zero-valued opcode.
+            steam_set_achievement: elm_value::STEAM_SET_ACHIEVEMENT,
+            steam_reset_all_status: elm_value::STEAM_RESET_ALL_STATUS,
 
             elm_array: -1,
             elm_up: -5,

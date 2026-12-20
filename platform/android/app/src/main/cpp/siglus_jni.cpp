@@ -1,4 +1,6 @@
 #include <jni.h>
+#include "include/siglus.h"
+#include <limits>
 #include <android/native_window_jni.h>
 #include <android/log.h>
 #include <dlfcn.h>
@@ -70,6 +72,9 @@ static std::unordered_map<jlong, ANativeWindow*> g_windows;
 
 static jclass g_activity_class = nullptr;
 static jmethodID g_activity_on_messagebox = nullptr;
+static jmethodID g_activity_on_achievement = nullptr;
+// Achievement callbacks run synchronously inside the active VM step.
+static thread_local jlong current_engine = 0;
 
 static void* load_symbol(const char* sym) {
     void* p = dlsym(g_lib_handle, sym);
@@ -235,6 +240,29 @@ static void siglus_messagebox_callback(void* user_data,
     detach_current_thread_if_needed(did_attach);
 }
 
+static void on_achievement(const uint16_t* title, size_t title_len,
+                           const uint16_t* body, size_t body_len) {
+    if (!current_engine || !g_activity_on_achievement ||
+        title_len > std::numeric_limits<jsize>::max() ||
+        body_len > std::numeric_limits<jsize>::max()) {
+        return;
+    }
+    JNIEnv* env = nullptr;
+    if (g_java_vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return;
+    jstring game = env->NewString(title, static_cast<jsize>(title_len));
+    jstring message = game ? env->NewString(body, static_cast<jsize>(body_len)) : nullptr;
+    if (game && message) {
+        env->CallStaticVoidMethod(g_activity_class, g_activity_on_achievement,
+                                  current_engine, game, message);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        LOGW("Achievement notification unavailable");
+    }
+    if (game) env->DeleteLocalRef(game);
+    if (message) env->DeleteLocalRef(message);
+}
+
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     g_java_vm = vm;
     JNIEnv* env = nullptr;
@@ -246,6 +274,10 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
         g_activity_class = reinterpret_cast<jclass>(env->NewGlobalRef(local));
         env->DeleteLocalRef(local);
         if (g_activity_class) {
+            g_activity_on_achievement = env->GetStaticMethodID(
+                    g_activity_class, "onNativeAchievement",
+                    "(JLjava/lang/String;Ljava/lang/String;)V");
+            if (env->ExceptionCheck()) env->ExceptionClear();
             g_activity_on_messagebox = env->GetStaticMethodID(
                     g_activity_class,
                     "onNativeMessagebox",
@@ -284,6 +316,9 @@ Java_com_chino_siglus_NativeSiglus_nativeInitAndroidContext(JNIEnv* env, jclass,
         g_java_vm = vm;
         g_app_ctx = gref;
         g_api.init_context(reinterpret_cast<void*>(vm), reinterpret_cast<void*>(gref));
+        auto install = reinterpret_cast<decltype(&siglus_set_achievement_callback)>(
+                dlsym(g_lib_handle, "siglus_set_achievement_callback"));
+        if (install && g_activity_on_achievement) install(on_achievement);
         LOGI("nativeInitAndroidContext: ndk-context initialized");
     });
 }
@@ -383,7 +418,11 @@ Java_com_chino_siglus_NativeSiglus_step(JNIEnv*, jclass, jlong handle, jint dt_m
     if (!g_api.step || handle == 0) {
         return 1;
     }
-    return static_cast<jint>(g_api.step(reinterpret_cast<void*>(handle), static_cast<uint32_t>(dt_ms)));
+    const auto previous = current_engine;
+    current_engine = handle;
+    const auto status = g_api.step(reinterpret_cast<void*>(handle), static_cast<uint32_t>(dt_ms));
+    current_engine = previous;
+    return static_cast<jint>(status);
 }
 
 extern "C" JNIEXPORT void JNICALL

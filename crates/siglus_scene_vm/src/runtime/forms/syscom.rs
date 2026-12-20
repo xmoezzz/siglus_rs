@@ -3159,6 +3159,28 @@ fn open_config_font_fallback(ctx: &mut CommandContext) {
     );
 }
 
+fn open_joypad_fallback(ctx: &mut CommandContext) {
+    let config = &ctx.globals.syscom.original_config;
+    request_fallback_dialog(
+        ctx,
+        SyscomFallbackDialogKind::ConfigJoypad,
+        0,
+        None,
+        "Controller settings",
+        format!(
+            "Swap A/B: {}\nSwap X/Y: {}",
+            fallback_onoff(config.joypad_swap_ab),
+            fallback_onoff(config.joypad_swap_xy),
+        ),
+        vec![
+            fallback_button("Swap A/B", 0),
+            fallback_button("Swap X/Y", 1),
+            fallback_button("Reset", 2),
+            fallback_button("Close", FALLBACK_CLOSE),
+        ],
+    );
+}
+
 fn open_config_other_fallback(ctx: &mut CommandContext) {
     let wheel = cfg_get_int(&ctx.globals.syscom, GET_WHEEL_NEXT_MESSAGE_ONOFF, 1) != 0;
     let unread = cfg_get_int(&ctx.globals.syscom, GET_SKIP_UNREAD_MESSAGE_ONOFF, 0) != 0;
@@ -3217,6 +3239,7 @@ fn reopen_fallback_kind(
         SyscomFallbackDialogKind::ConfigMessage => open_config_message_fallback(ctx),
         SyscomFallbackDialogKind::ConfigAuto => open_config_auto_fallback(ctx),
         SyscomFallbackDialogKind::ConfigFont => open_config_font_fallback(ctx),
+        SyscomFallbackDialogKind::ConfigJoypad => open_joypad_fallback(ctx),
         SyscomFallbackDialogKind::ConfigOther => open_config_other_fallback(ctx),
         SyscomFallbackDialogKind::Notice => close_fallback_dialog(ctx, false),
     }
@@ -3236,6 +3259,11 @@ pub fn open_fallback_dialog(ctx: &mut CommandContext, kind: SyscomPendingProcKin
         }
         SyscomPendingProcKind::OpenLoad => {
             open_save_load_fallback(ctx, false, 0, None);
+        }
+        SyscomPendingProcKind::OpenConfigDialog
+            if ctx.globals.syscom.last_menu_call == OPEN_JOYPAD_CONFIG =>
+        {
+            open_joypad_fallback(ctx)
         }
         SyscomPendingProcKind::OpenConfig | SyscomPendingProcKind::OpenConfigDialog => {
             open_config_root_fallback(ctx, None)
@@ -3549,6 +3577,29 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
                 open_config_root_fallback(ctx, origin)
             }
         },
+        SyscomFallbackDialogKind::ConfigJoypad => {
+            let config = &mut ctx.globals.syscom.original_config;
+            match result {
+                0 => config.joypad_swap_ab = !config.joypad_swap_ab,
+                1 => config.joypad_swap_xy = !config.joypad_swap_xy,
+                2 => {
+                    let defaults = original_config_defaults(ctx);
+                    ctx.globals
+                        .syscom
+                        .original_config
+                        .copy_joypad_from(&defaults);
+                }
+                _ => {
+                    write_config_save(ctx);
+                    close_fallback_dialog(ctx, false);
+                    return;
+                }
+            }
+            open_joypad_fallback(ctx);
+            if let Some(modal) = ctx.globals.system.messagebox_modal.as_mut() {
+                modal.cursor = result as usize;
+            }
+        }
         SyscomFallbackDialogKind::ConfigOther => {
             let key = match result {
                 0 => Some(GET_WHEEL_NEXT_MESSAGE_ONOFF),
@@ -5390,6 +5441,10 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(if ok { 1 } else { 0 }));
             return Ok(true);
         }
+        // The original menu only selected a Windows playback backend.
+        // All hosts use the built-in player. Preserve the void script call
+        // without opening a modal or disturbing the active script.
+        CALL_CONFIG_MOVIE_MENU => return Ok(true),
         CALL_CONFIG_MENU => {
             set_syscom_pending_proc(ctx, SyscomPendingProcKind::OpenConfig);
             ctx.globals.syscom.last_menu_call = op;
@@ -5405,7 +5460,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         | CALL_CONFIG_AUTO_MODE_MENU
         | CALL_CONFIG_FONT_MENU
         | CALL_CONFIG_SYSTEM_MENU
-        | CALL_CONFIG_MOVIE_MENU => {
+        | OPEN_JOYPAD_CONFIG => {
             // C++ cmd_syscom opens cfg_wnd_solo_* directly for these calls.
             // Re-entering CONFIG_SCENE would share the active EXCALL storage;
             // returning from the inner menu frees the outer menu's objects.
@@ -6416,13 +6471,6 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             }));
             return Ok(true);
         }
-        OPEN_JOYPAD_CONFIG => {
-            // Recovered newer-engine behavior: this opens the engine's native
-            // joypad configuration window.  The cross-platform port does not
-            // implement that native window; unlike the old placeholder, this is
-            // not an input-resync opcode.
-            log::error!("SYSCOM.334 native Joypad configuration window is not implemented");
-        }
         _ => {
             return Ok(false);
         }
@@ -6796,6 +6844,97 @@ mod global_save_init_tests {
             );
             fs::remove_dir_all(project_dir).unwrap();
         }
+    }
+
+    #[test]
+    fn joypad_dialog_saves_swaps_and_maps_script_button_events() {
+        use crate::runtime::{VmCallMeta, input::VmKey};
+
+        fn press(ctx: &mut CommandContext, key: VmKey) {
+            ctx.on_key_down(key);
+            ctx.on_key_up(key);
+            poll_fallback_dialog(ctx);
+        }
+
+        fn query(ctx: &mut CommandContext, button: i32, op: i32) -> bool {
+            ctx.vm_call = Some(VmCallMeta {
+                element: vec![
+                    ctx.ids.form_global_joypad as i32,
+                    0,
+                    ctx.ids.elm_array,
+                    button,
+                    op,
+                ],
+                ..Default::default()
+            });
+            assert!(crate::runtime::forms::joypad::dispatch(ctx, &[]).unwrap());
+            ctx.pop().unwrap().as_i64().unwrap() != 0
+        }
+
+        let project_dir = test_project_dir();
+        fs::create_dir_all(&project_dir).unwrap();
+        let mut ctx = CommandContext::new(project_dir.clone());
+        load_global_save(&mut ctx).unwrap();
+        let mut expected = config_state_for_save(&ctx);
+        let form = ctx.ids.form_global_syscom;
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![form as i32, OPEN_JOYPAD_CONFIG],
+            ..Default::default()
+        });
+        assert!(dispatch(&mut ctx, form, &[]).unwrap());
+        assert_eq!(ctx.pop().unwrap().as_i64(), Some(0));
+        let proc = ctx.globals.syscom.pending_proc.take().unwrap();
+        open_fallback_dialog(&mut ctx, proc.kind);
+        assert_eq!(
+            ctx.globals.syscom.fallback_dialog.as_ref().unwrap().kind,
+            SyscomFallbackDialogKind::ConfigJoypad
+        );
+        press(&mut ctx, VmKey::Enter);
+        expected.joypad_swap_ab = true;
+        assert_eq!(config_state_for_save(&ctx), expected);
+        press(&mut ctx, VmKey::ArrowDown);
+        press(&mut ctx, VmKey::Enter);
+        expected.joypad_swap_xy = true;
+        assert_eq!(config_state_for_save(&ctx), expected);
+        press(&mut ctx, VmKey::ArrowDown);
+        press(&mut ctx, VmKey::Enter);
+        assert!(!ctx.globals.syscom.original_config.joypad_swap_ab);
+        assert!(!ctx.globals.syscom.original_config.joypad_swap_xy);
+        press(&mut ctx, VmKey::ArrowUp);
+        press(&mut ctx, VmKey::Enter);
+        assert!(!ctx.globals.syscom.original_config.joypad_swap_ab);
+        assert!(ctx.globals.syscom.original_config.joypad_swap_xy);
+        press(&mut ctx, VmKey::ArrowUp);
+        press(&mut ctx, VmKey::Enter);
+        press(&mut ctx, VmKey::Escape);
+        assert!(ctx.globals.syscom.fallback_dialog.is_none());
+        assert!(ctx.globals.system.messagebox_modal.is_none());
+        assert!(ctx.pop().is_none());
+
+        let mut ctx = CommandContext::new(project_dir.clone());
+        load_global_save(&mut ctx).unwrap();
+        assert_eq!(config_state_for_save(&ctx), expected);
+        let down = ctx.ids.key_op_on_down;
+        let held = ctx.ids.key_op_is_down;
+        let up = ctx.ids.key_op_on_up;
+        for (raw, mapped) in [(0, 1), (1, 0), (2, 3), (3, 2), (4, 4)] {
+            ctx.on_joypad_button(raw, true);
+            ctx.sync_script_input_from_runtime();
+            assert!(query(&mut ctx, mapped, down));
+            if raw as i32 != mapped {
+                assert!(!query(&mut ctx, raw as i32, held));
+            }
+            ctx.input.next_frame();
+            ctx.sync_script_input_from_runtime();
+            assert!(query(&mut ctx, mapped, held));
+            assert!(!query(&mut ctx, mapped, down));
+            ctx.on_joypad_button(raw, false);
+            ctx.sync_script_input_from_runtime();
+            assert!(query(&mut ctx, mapped, up));
+            assert!(!query(&mut ctx, mapped, held));
+            ctx.input.next_frame();
+        }
+        fs::remove_dir_all(project_dir).unwrap();
     }
 
     #[test]

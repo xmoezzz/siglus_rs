@@ -3,8 +3,10 @@
 //! Scene bytecode is dispatched by numeric form/owner codes. Siglus user
 //! commands are script procedures entered by `SceneVm` through Scene.pck.
 
+mod achievement;
 mod button_navigation;
 pub mod constants;
+mod controller;
 pub mod forms;
 pub mod graphics;
 pub mod input;
@@ -416,6 +418,10 @@ pub struct CommandContext {
     pub se: SeEngine,
 
     pub movie: MovieManager,
+    #[cfg(target_os = "windows")]
+    pub(crate) achievement_icon: achievement::Icon,
+    #[cfg(target_os = "windows")]
+    pub desktop_window: Option<&'static dyn winit::window::Window>,
 
     /// Runtime numeric constants (form/element/op codes).
     pub ids: constants::RuntimeConstants,
@@ -432,6 +438,8 @@ pub struct CommandContext {
     pub input: input::InputState,
     /// Script-visible input state (`Gp_script_input` in the original engine).
     pub script_input: input::InputState,
+    pub pending_cursor_position: Option<(i32, i32)>,
+    controller: controller::Bindings,
 
     /// Current render target size (used for UI layout).
     pub screen_w: u32,
@@ -1006,18 +1014,42 @@ impl CommandContext {
         {
             return true;
         }
-        if self.globals.screen_forms.values().any(|screen| {
-            screen.effect_list.iter().any(screen_effect_needs_tick)
-                || screen.quake_list.iter().any(|q| q.is_active())
-                || screen.shake.is_active()
-        }) {
-            return true;
+        if !self.globals.script.time_stop_flag {
+            if self.globals.mask_lists.values().any(|list| {
+                list.masks.iter().any(|mask| {
+                    mask.x_event.check_event()
+                        || mask.y_event.check_event()
+                        || mask.script_events.values().any(|ev| ev.check_event())
+                })
+            }) || self.globals.screen_forms.values().any(|screen| {
+                screen.effect_list.iter().any(screen_effect_needs_tick)
+                    || screen.quake_list.iter().any(|q| q.is_active())
+                    || screen.shake.is_active()
+            }) {
+                return true;
+            }
         }
         let wipe_active = self.globals.wipe.is_some();
         let mwnd_ui_state = self
             .ui
             .current_mwnd_window_render_state(self.screen_w, self.screen_h);
-        self.globals.stage_forms.values().any(|stage| {
+        self.globals.stage_forms.iter().any(|(&form_id, stage)| {
+            let advances = is_excall_stage_form(self, form_id)
+                || (!self.globals.script.time_stop_flag
+                    && !self.globals.script.stage_time_stop_flag);
+            let active = |idx| idx != TNM_STAGE_NEXT_I64 || wipe_active;
+            if advances
+                && (stage.world_lists.iter().any(|(&idx, worlds)| {
+                    active(idx) && worlds.iter().any(globals::WorldState::camera_needs_tick)
+                }) || stage.effect_lists.iter().any(|(&idx, effects)| {
+                    active(idx) && effects.iter().any(screen_effect_needs_tick)
+                }) || stage
+                    .quake_lists
+                    .iter()
+                    .any(|(&idx, quakes)| active(idx) && quakes.iter().any(|q| q.is_active())))
+            {
+                return true;
+            }
             stage.object_lists.iter().any(|(&stage_idx, list)| {
                 if stage_idx == TNM_STAGE_NEXT_I64 && !wipe_active {
                     return false;
@@ -1583,6 +1615,10 @@ impl CommandContext {
             pcm: PcmEngine::new(project_dir.clone()),
             se: SeEngine::new(project_dir.clone()),
             movie: MovieManager::new(project_dir.clone()),
+            #[cfg(target_os = "windows")]
+            achievement_icon: Default::default(),
+            #[cfg(target_os = "windows")]
+            desktop_window: None,
             project_dir,
             emote_key,
             solid_white,
@@ -1601,6 +1637,8 @@ impl CommandContext {
             ),
             input: input::InputState::default(),
             script_input: input::InputState::default(),
+            pending_cursor_position: None,
+            controller: Default::default(),
             wait: wait::VmWait::default(),
             proc_generation: 0,
             last_proc_kind: ProcKind::Script,
@@ -3750,6 +3788,9 @@ impl CommandContext {
     }
 
     pub fn on_key_down(&mut self, k: input::VmKey) {
+        if self.controller.keyboard_event(k, true) {
+            return;
+        }
         self.on_key_down_inner(k, false);
     }
 
@@ -3879,6 +3920,9 @@ impl CommandContext {
     }
 
     pub fn on_key_up(&mut self, k: input::VmKey) {
+        if self.controller.keyboard_event(k, false) {
+            return;
+        }
         self.cancel_pending_editbox_composition();
         if self.is_vm_key_disabled(k) {
             return;
@@ -8135,7 +8179,6 @@ impl CommandContext {
             return;
         }
         let file_name = file_name.expect("checked global movie file name");
-
         if let Some(id) = self.globals.mov.audio_id {
             if let Some(position_ms) = self.movie.audio_playback_position_ms(id) {
                 self.globals.mov.timer_ms = position_ms;

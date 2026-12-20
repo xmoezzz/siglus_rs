@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		17F83B09C4394922952BC7BA /* AchievementNotifications.swift in Sources */ = {isa = PBXBuildFile; fileRef = 839D354C091C4F5CA94780BA /* AchievementNotifications.swift */; };
 		02B4B35B608C17973C53C4D6 /* SiglusPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B313075C32E13167F16B56E9 /* SiglusPlayer.swift */; };
 		F1A0B0C0D0E0F0A1B2C3D4E5 /* FramebufferPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2A0B0C0D0E0F0A1B2C3D4E5 /* FramebufferPlayer.swift */; };
 		1BC69CE053E2ACBB2FA7AAE9 /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 58FE75882FD0F00C6477395C /* VideoToolbox.framework */; };
@@ -30,6 +31,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		839D354C091C4F5CA94780BA /* AchievementNotifications.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ../../apple/AchievementNotifications.swift; sourceTree = SOURCE_ROOT; };
 		1AA1C5F7D0A43111585108D3 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		229A730085517A1E83012985 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = System/Library/Frameworks/Foundation.framework; sourceTree = SDKROOT; };
 		23DFF3573E618D2660D6C286 /* Siglus.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = Siglus.xcframework; path = Vendor/Siglus.xcframework; sourceTree = "<group>"; };
@@ -105,6 +107,7 @@
 				A54BDC18677C609E8F765EFF /* Info.plist */,
 				1AA1C5F7D0A43111585108D3 /* LaunchScreen.storyboard */,
 				2708E589433DDE9B0661BE70 /* SiglusLauncherApp.swift */,
+				839D354C091C4F5CA94780BA /* AchievementNotifications.swift */,
 				F2A0B0C0D0E0F0A1B2C3D4E5 /* FramebufferPlayer.swift */,
 				B313075C32E13167F16B56E9 /* SiglusPlayer.swift */,
 				79CAFC35F8C8A1848255373F /* ZipImporter.swift */,
@@ -236,6 +239,7 @@
 				E065699C398006FD7312A324 /* ContentView.swift in Sources */,
 				BFF0C06124C62313E05CE318 /* GameLibrary.swift in Sources */,
 				D26C74BC89684A4F42AAD061 /* SiglusLauncherApp.swift in Sources */,
+				17F83B09C4394922952BC7BA /* AchievementNotifications.swift in Sources */,
 				F1A0B0C0D0E0F0A1B2C3D4E5 /* FramebufferPlayer.swift in Sources */,
 				02B4B35B608C17973C53C4D6 /* SiglusPlayer.swift in Sources */,
 				46FD465F9360F7E2CFACC84D /* ZipImporter.swift in Sources */,

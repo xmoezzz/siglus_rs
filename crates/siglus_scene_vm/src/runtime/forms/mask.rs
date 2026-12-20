@@ -18,8 +18,7 @@ fn mask_cnt(ctx: &CommandContext) -> usize {
     ctx.tables
         .gameexe
         .as_ref()
-        .map(|cfg| cfg.indexed_count("MASK"))
-        .unwrap_or(0)
+        .map_or(16, |cfg| cfg.indexed_count_or("MASK", 16))
 }
 
 fn is_array_code(elm_array: i32, code: i32) -> bool {
@@ -82,6 +81,7 @@ fn dispatch_int_event_exact(
             } else {
                 0
             };
+            super::int_event::apply_named_event_start(ev, params);
             ev.set_event(value, total_time, delay_time, speed_type, real_flag);
             (None, MaskPostAction::None)
         }
@@ -244,7 +244,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             }
             (constants::elm_value::MASK_X, 0) => {
                 let r = if ret_form != 0 {
-                    Some(Value::Int(mask.x_event.get_total_value() as i64))
+                    Some(Value::Int(mask.x_event.get_value() as i64))
                 } else {
                     None
                 };
@@ -258,7 +258,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             }
             (constants::elm_value::MASK_Y, 0) => {
                 let r = if ret_form != 0 {
-                    Some(Value::Int(mask.y_event.get_total_value() as i64))
+                    Some(Value::Int(mask.y_event.get_value() as i64))
                 } else {
                     None
                 };

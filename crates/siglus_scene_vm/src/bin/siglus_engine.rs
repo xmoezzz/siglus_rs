@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use siglus_scene_vm::desktop_controller as controller;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -433,6 +436,8 @@ struct App {
     last_cursor_hide_on: Option<i64>,
     last_cursor_hide_time: Option<i64>,
     cursor_hidden: bool,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    gamepad: Option<std::sync::mpsc::Receiver<(usize, bool)>>,
     last_mouse_move: Instant,
     redraw_count: u32,
     frame_dirty: bool,
@@ -569,6 +574,18 @@ impl App {
         (viewport_x, viewport_y, viewport_w, viewport_h)
     }
 
+    fn game_point_to_surface(
+        (x, y): (i32, i32),
+        surface: PhysicalSize<u32>,
+        (gw, gh): (u32, u32),
+    ) -> winit::dpi::PhysicalPosition<i32> {
+        let (vx, vy, vw, vh) = Self::aspect_fit_viewport(surface.width, surface.height, gw, gh);
+        let axis = |p: i32, offset: u32, span: u32, logical: u32| {
+            (i64::from(offset) + i64::from(p) * i64::from(span) / i64::from(logical.max(1))) as i32
+        };
+        winit::dpi::PhysicalPosition::new(axis(x, vx, vw, gw), axis(y, vy, vh, gh))
+    }
+
     fn surface_point_to_game(
         position_x: f64,
         position_y: f64,
@@ -647,6 +664,8 @@ impl App {
             last_cursor_hide_on: None,
             last_cursor_hide_time: None,
             cursor_hidden: false,
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            gamepad: None,
             last_mouse_move: Instant::now(),
             redraw_count: 0,
             frame_dirty: true,
@@ -2272,7 +2291,7 @@ impl App {
                         target_os = "windows",
                         target_os = "linux"
                     )))]
-                    syscom::open_fallback_dialog(&mut vm.ctx, SyscomPendingProcKind::OpenConfig);
+                    syscom::open_fallback_dialog(&mut vm.ctx, proc.kind);
                     Ok(true)
                 }
             }
@@ -3600,6 +3619,11 @@ impl App {
         if let Some(previous) = self.desktop_config_previous_dialog.as_ref() {
             dialog.remember_tab_from(previous);
         }
+        let fallback_kind = if dialog.is_joypad() {
+            SyscomPendingProcKind::OpenConfigDialog
+        } else {
+            SyscomPendingProcKind::OpenConfig
+        };
         let created = self.with_renderer_instance(|instance| {
             DesktopConfigWindow::new(elwt, dialog, instance)
         });
@@ -3611,7 +3635,7 @@ impl App {
                 if let Some(vm) = self.vm.as_mut() {
                     siglus_scene_vm::runtime::forms::syscom::open_fallback_dialog(
                         &mut vm.ctx,
-                        SyscomPendingProcKind::OpenConfig,
+                        fallback_kind,
                     );
                 }
                 self.wake_for_input();
@@ -3629,7 +3653,7 @@ impl App {
             return;
         };
         if let Some(vm) = self.vm.as_mut() {
-            syscom::apply_config_dialog_state(&mut vm.ctx, window.dialog.state.clone());
+            window.dialog.apply(&mut vm.ctx);
             if matches!(action, DesktopConfigAction::Close) {
                 syscom::write_config_save(&vm.ctx);
                 // The owner window did not receive releases while the dialog was active.
@@ -3638,10 +3662,11 @@ impl App {
             }
         }
         if matches!(action, DesktopConfigAction::Close) {
-            self.desktop_config_previous_dialog = self
-                .desktop_config_window
-                .take()
-                .map(DesktopConfigWindow::into_dialog);
+            if let Some(window) = self.desktop_config_window.take()
+                && !window.dialog.is_joypad()
+            {
+                self.desktop_config_previous_dialog = Some(window.into_dialog());
+            }
             self.desktop_config_open = false;
             if let Some(window) = self.window.as_ref() {
                 window.focus_window();
@@ -4318,6 +4343,28 @@ impl App {
     }
 }
 impl ApplicationHandler for App {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn proxy_wake_up(&mut self, _: &dyn ActiveEventLoop) {
+        let Some(rx) = self.gamepad.as_ref() else {
+            return;
+        };
+        let active = self.window.as_ref().is_some_and(|w| w.has_focus())
+            && !self.desktop_config_open
+            && !self.native_messagebox_pending();
+        let mut input = false;
+        for (raw, down) in rx.try_iter() {
+            if (active || !down)
+                && let Some(vm) = self.vm.as_mut()
+            {
+                vm.ctx.controller_button(raw, down, false);
+                input = true;
+            }
+        }
+        if input {
+            self.wake_for_input();
+        }
+    }
+
     fn can_create_surfaces(&mut self, elwt: &dyn ActiveEventLoop) {
         let title = Self::resolve_project_dir(&self.args)
             .as_deref()
@@ -4360,6 +4407,10 @@ impl ApplicationHandler for App {
             renderer.borrow().adapter.get_info().name;
         let capture_backend: FrameCaptureBackendRef = renderer.clone();
         vm.ctx.set_frame_capture_backend(Some(capture_backend));
+        #[cfg(target_os = "windows")]
+        {
+            vm.ctx.desktop_window = Some(window);
+        }
 
         self.window_id = Some(window.id());
         self.window = Some(window);
@@ -4426,6 +4477,11 @@ impl ApplicationHandler for App {
                 self.handle_hud_window_event(event);
             }
             return;
+        }
+        if matches!(event, WindowEvent::Focused(false))
+            && let Some(vm) = self.vm.as_mut()
+        {
+            vm.ctx.release_controller();
         }
         if self.native_messagebox_pending() && !Self::modal_owner_event_allowed(&event) {
             // The original owner window is disabled for the duration of the
@@ -4758,6 +4814,18 @@ impl ApplicationHandler for App {
             self.apply_syscom_window_config();
             #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             {
+                if let Some(point) = self
+                    .vm
+                    .as_mut()
+                    .and_then(|vm| vm.ctx.pending_cursor_position.take())
+                    && let Some(window) = self.window.as_ref().filter(|w| w.has_focus())
+                {
+                    let pos =
+                        Self::game_point_to_surface(point, window.surface_size(), self.game_size);
+                    if let Err(err) = window.set_cursor_position(pos.into()) {
+                        log::debug!("Host cursor positioning unavailable: {err}");
+                    }
+                }
                 self.pump_desktop_config_request(elwt);
                 self.pump_desktop_messagebox_requests(elwt);
                 self.pump_desktop_chihaya_bench_requests(elwt);
@@ -4823,6 +4891,12 @@ fn main() -> Result<()> {
     // GPU FrameCaptureBackend.
     let el = EventLoop::new()?;
     let app = App::new(args);
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    let app = {
+        let mut app = app;
+        app.gamepad = Some(controller::listen(el.create_proxy()));
+        app
+    };
     el.run_app(app)?;
     Ok(())
 }
@@ -5148,7 +5222,7 @@ mod desktop_coordinate_tests {
             CALL_CONFIG_FILTER_COLOR_MENU,
             CALL_CONFIG_AUTO_MODE_MENU,
             CALL_CONFIG_SYSTEM_MENU,
-            CALL_CONFIG_MOVIE_MENU,
+            OPEN_JOYPAD_CONFIG,
         ] {
             let vm = app.vm.as_mut().unwrap();
             vm.ctx.vm_call = Some(VmCallMeta {
@@ -5158,7 +5232,8 @@ mod desktop_coordinate_tests {
             assert!(syscom::dispatch(&mut vm.ctx, form, &[] as &[Value]).unwrap());
             assert!(app.consume_syscom_pending_proc().unwrap());
             assert!(app.desktop_config_open);
-            assert!(app.desktop_config_request.take().is_some());
+            let dialog = app.desktop_config_request.take().unwrap();
+            assert_eq!(dialog.is_joypad(), op == OPEN_JOYPAD_CONFIG);
             assert_eq!(app.flow.stack.len(), proc_depth);
             assert!(app.syscom_suspended_waits.is_empty());
             let vm = app.vm.as_mut().unwrap();
@@ -5169,6 +5244,13 @@ mod desktop_coordinate_tests {
         }
 
         let vm = app.vm.as_mut().unwrap();
+        vm.ctx.vm_call.as_mut().unwrap().element[1] = CALL_CONFIG_MOVIE_MENU;
+        assert!(syscom::dispatch(&mut vm.ctx, form, &[]).unwrap());
+        assert!(vm.ctx.globals.syscom.pending_proc.is_none());
+        assert!(!app.desktop_config_open);
+        assert_eq!(app.flow.stack.len(), proc_depth);
+        assert!(vm.ctx.excall_state.ex_call_flag);
+
         vm.ctx.vm_call.as_mut().unwrap().element[1] = CALL_CONFIG_MENU;
         syscom::dispatch(&mut vm.ctx, form, &[]).unwrap();
         assert_eq!(
@@ -5377,6 +5459,19 @@ mod desktop_coordinate_tests {
             App::surface_point_to_game(1728.0, 1117.0, 3456, 2234, 1920, 1080),
             (960, 540)
         );
+    }
+
+    #[test]
+    fn script_cursor_uses_the_letterboxed_physical_viewport() {
+        let size = winit::dpi::PhysicalSize::new(1920, 1200);
+        for point in [(0, 0), (640, 360), (1278, 718)] {
+            let p = App::game_point_to_surface(point, size, (1280, 720));
+            assert_eq!(p.y, point.1 * 3 / 2 + 60);
+            assert_eq!(
+                App::surface_point_to_game(p.x.into(), p.y.into(), 1920, 1200, 1280, 720),
+                point
+            );
+        }
     }
 
     #[test]

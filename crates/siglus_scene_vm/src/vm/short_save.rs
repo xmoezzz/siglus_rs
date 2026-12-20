@@ -478,24 +478,38 @@ impl<'a> SceneVm<'a> {
         Ok(e)
     }
 
-    fn read_short_btn_select(
+    pub(super) fn read_short_btn_select(
         rd: &mut crate::original_save::OriginalStreamReader<'_>,
     ) -> Result<runtime::globals::BtnSelectRuntimeState> {
-        let mut selection = runtime::globals::BtnSelectRuntimeState {
-            template_no: rd.i32()? as i64,
+        let template_no = rd.i32()? as i64;
+        // The short header carries 26 words. Expand the pre-outline layout
+        // into the common parameter block, leaving the later sync field zero.
+        let mut param = [0i64; 28];
+        param[19] = -1;
+        for (index, value) in param[..27].iter_mut().enumerate() {
+            if index != 19 {
+                *value = rd.i32()? as i64;
+            }
+        }
+        let appear_flag = rd.bool()?;
+        let processing_flag_0 = rd.bool()?;
+        let processing_flag_1 = rd.bool()?;
+        let choices = Self::read_early_btn_choices(rd, &param)?;
+        let cursor = choices
+            .iter()
+            .position(|item| item.item_type == 1)
+            .unwrap_or(0);
+        Ok(runtime::globals::BtnSelectRuntimeState {
+            template_no,
+            saved_cur_param: Some(param),
+            started: processing_flag_0,
+            appear_flag,
+            processing_flag_0,
+            processing_flag_1,
+            choices,
+            cursor,
             ..Default::default()
-        };
-
-        rd.skip(26 * 4)?;
-        selection.appear_flag = rd.bool()?;
-        selection.processing_flag_0 = rd.bool()?;
-        selection.processing_flag_1 = rd.bool()?;
-        let count = rd.count(4)?;
-        anyhow::ensure!(
-            count == 0,
-            "active short-element button selection saves are not supported"
-        );
-        Ok(selection)
+        })
     }
 
     pub(super) fn read_short_group(
@@ -546,11 +560,35 @@ impl<'a> SceneVm<'a> {
         obj.number_param.tumeru_sign = rd.i32()? as i64;
         obj.number_param.space_mod = rd.i32()? as i64;
         obj.number_param.space = rd.i32()? as i64;
-        anyhow::ensure!(
-            obj.object_type != 4,
-            "unsupported short-element weather object save"
-        );
-        rd.skip(72)?;
+        // The short object has a 72-byte weather block even for non-weather
+        // objects. Use the common prefix and command defaults for later fields.
+        if obj.object_type == 4 {
+            let weather = &mut obj.weather_param;
+            weather.weather_type = rd.i32()? as i64;
+            weather.cnt = rd.i32()? as i64;
+            weather.pat_mode = rd.i32()? as i64;
+            weather.pat_no_00 = rd.i32()? as i64;
+            weather.pat_no_01 = rd.i32()? as i64;
+            weather.pat_time = rd.i32()? as i64;
+            weather.move_time_x = rd.i32()? as i64;
+            weather.move_time_y = rd.i32()? as i64;
+            weather.sin_time_x = rd.i32()? as i64;
+            weather.sin_time_y = rd.i32()? as i64;
+            weather.sin_power_x = rd.i32()? as i64;
+            weather.sin_power_y = rd.i32()? as i64;
+            weather.center_x = rd.i32()? as i64;
+            weather.center_y = rd.i32()? as i64;
+            weather.center_rotate = rd.i32()? as i64;
+            weather.appear_range = rd.i32()? as i64;
+            weather.zoom_min = rd.i32()? as i64;
+            weather.zoom_max = rd.i32()? as i64;
+            weather.scale_x = 1000;
+            weather.scale_y = 1000;
+            weather.active_time = if weather.weather_type == 1 { 45000 } else { 0 };
+            weather.move_time = weather.move_time_x;
+        } else {
+            rd.skip(72)?;
+        }
         obj.thumb_save_no = rd.i32()? as i64;
         obj.movie.loop_flag = rd.bool()?;
         obj.movie.auto_free_flag = rd.bool()?;

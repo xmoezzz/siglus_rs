@@ -2,6 +2,7 @@
 //!
 //! This module uses explicit selector and operation dispatch only.
 
+use crate::runtime::wait::CounterOwner;
 use anyhow::Result;
 
 use crate::runtime::globals::HashMap;
@@ -362,13 +363,15 @@ fn parse_mwnd_selection_args(
     out
 }
 
-/// `[BACK|FRONT|NEXT, OBJECT, get_size]` names the object list of a concrete
-/// stage (BACK=0, FRONT=1, NEXT=2) without an explicit stage index.
-fn parse_alias_object_list_size(chain: &[i32], object: i32) -> Option<StageTarget> {
+/// Stage aliases address a concrete list without an explicit stage index.
+fn parse_alias_list_size(chain: &[i32], object: i32) -> Option<StageTarget> {
     let [alias, child, op] = *chain else {
         return None;
     };
-    if child != object || op != constants::OBJECTLIST_GET_SIZE {
+    let is_object_size = child == object && op == constants::OBJECTLIST_GET_SIZE;
+    let is_effect_size =
+        child == super::codes::STAGE_ELM_EFFECT && op == constants::EFFECTLIST_GET_SIZE;
+    if !is_object_size && !is_effect_size {
         return None;
     }
     Some(StageTarget::ChildListOp {
@@ -443,7 +446,7 @@ fn parse_target(ctx: &CommandContext, chain: &[i32]) -> Option<StageTarget> {
     };
     let objectlist_get_size = constants::OBJECTLIST_GET_SIZE;
     let objectlist_resize = constants::OBJECTLIST_RESIZE;
-    if let Some(target) = parse_alias_object_list_size(chain, stage_object) {
+    if let Some(target) = parse_alias_list_size(chain, stage_object) {
         return Some(target);
     }
     if chain.len() < 4 || chain[1] != elm_array {
@@ -1026,6 +1029,9 @@ fn dispatch_stage_effect_op(
             }
             if let Some(action) = dispatch_int_event_subop(ev, tail[0], script_args, al_id) {
                 match action {
+                    IntEventDispatchAction::Done if tail[0] == int_event_op::CHECK => {
+                        ctx.push(Value::Int(i64::from(ev.check_event())));
+                    }
                     IntEventDispatchAction::Done => {
                         ctx.stack.push(default_for_ret_form(ret_form.unwrap_or(0)))
                     }
@@ -1048,7 +1054,7 @@ fn dispatch_stage_effect_op(
 
     if let Some(ev) = stage_effect_event_mut(&ids, effect, op) {
         match al_id {
-            Some(0) => ctx.stack.push(Value::Int(ev.get_total_value() as i64)),
+            Some(0) => ctx.stack.push(Value::Int(ev.get_value() as i64)),
             Some(1) => {
                 let value = crate::runtime::globals::normalize_screen_effect_scalar(
                     &ids,
@@ -1127,13 +1133,10 @@ fn dispatch_stage_effect_item_op(
     al_id: Option<i64>,
     ret_form: Option<i64>,
 ) -> bool {
-    st.ensure_effect_list(stage_idx, idx + 1);
+    extend_stage_effect_list_at_least(st, stage_idx, idx + 1);
     let list = st.effect_lists.get_mut(&stage_idx).unwrap();
     let effect = &mut list[idx];
-    if op == 0 && tail.is_empty() {
-        push_ok(ctx, ret_form);
-        return true;
-    }
+    // Bare item references use ChildItemRef. Opcode zero here is EFFECT.X.
     dispatch_stage_effect_op(
         ctx,
         effect,
@@ -1179,7 +1182,7 @@ fn dispatch_stage_quake_item_op(
     script_args: &[Value],
     ret_form: Option<i64>,
 ) -> bool {
-    st.ensure_quake_list(stage_idx, idx + 1);
+    extend_stage_quake_list_at_least(st, stage_idx, idx + 1);
     let list = st.quake_lists.get_mut(&stage_idx).unwrap();
     let quake: &mut ScreenQuakeState = &mut list[idx];
 
@@ -1316,18 +1319,6 @@ enum IntEventDispatchAction {
     Wait { key_skip: bool },
 }
 
-fn apply_named_event_start(ev: &mut IntEvent, script_args: &[Value]) {
-    for arg in script_args {
-        if let Value::NamedArg { id: 0, value } = arg
-            && let Some(v) = value.as_i64()
-        {
-            let v = v as i32;
-            ev.set_value(v);
-            ev.cur_value = v;
-        }
-    }
-}
-
 fn is_element_array_marker(ctx: &CommandContext, code: i32) -> bool {
     code == ctx.ids.elm_array || code == super::codes::ELM_ARRAY || code == -1
 }
@@ -1436,7 +1427,7 @@ fn dispatch_int_event_subop(
 ) -> Option<IntEventDispatchAction> {
     match subop {
         int_event_op::SET | int_event_op::SET_REAL => {
-            apply_named_event_start(ev, script_args);
+            super::int_event::apply_named_event_start(ev, script_args);
             if script_args.len() >= 4 {
                 let value = script_args.first().and_then(as_i64).unwrap_or(0) as i32;
                 let total_time = script_args.get(1).and_then(as_i64).unwrap_or(0) as i32;
@@ -1629,7 +1620,7 @@ const INIDEF_BTN_GROUP_CNT: usize = 4;
 const INIMAX_BTN_GROUP_CNT: usize = 256;
 const INIDEF_WORLD_CNT: usize = 1;
 const INIMAX_WORLD_CNT: usize = 256;
-const INIDEF_EFFECT_CNT: usize = 4;
+pub(super) const INIDEF_EFFECT_CNT: usize = 4;
 const INIMAX_EFFECT_CNT: usize = 256;
 const INIDEF_QUAKE_CNT: usize = 16;
 const INIMAX_QUAKE_CNT: usize = 256;
@@ -7959,126 +7950,6 @@ fn dispatch_object_state_op(
         fa.args = script_args.iter().skip(2).cloned().collect();
     }
 
-    fn counter_arg(script_args: &[Value], idx: usize) -> i64 {
-        script_args.get(idx).and_then(as_i64).unwrap_or(0)
-    }
-
-    fn dispatch_frame_action_counter(
-        ctx: &mut CommandContext,
-        fa: &mut ObjectFrameActionState,
-        tail: &[i32],
-        script_args: &[Value],
-        rhs: Option<&Value>,
-        al_id: Option<i64>,
-        ret_form: Option<i64>,
-    ) -> bool {
-        if tail.is_empty() {
-            let set_v = rhs.and_then(as_i64).or_else(|| {
-                if al_id == Some(1) && script_args.len() == 1 {
-                    script_args.first().and_then(as_i64)
-                } else {
-                    None
-                }
-            });
-            if let Some(v) = set_v {
-                fa.counter.set_count(v);
-                push_ok(ctx, ret_form);
-            } else {
-                ctx.stack.push(Value::Int(fa.counter.get_count()));
-            }
-            return true;
-        }
-
-        match tail[0] {
-            crate::runtime::constants::COUNTER_SET => {
-                fa.counter.set_count(counter_arg(script_args, 0));
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_GET => {
-                ctx.stack.push(Value::Int(fa.counter.get_count()));
-                true
-            }
-            crate::runtime::constants::COUNTER_RESET => {
-                fa.counter.reset();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START => {
-                fa.counter.start();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_REAL => {
-                fa.counter.start_real();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_FRAME => {
-                fa.counter.start_frame(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_FRAME_REAL => {
-                fa.counter.start_frame_real(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_FRAME_LOOP => {
-                fa.counter.start_frame_loop(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_START_FRAME_LOOP_REAL => {
-                fa.counter.start_frame_loop_real(
-                    counter_arg(script_args, 0),
-                    counter_arg(script_args, 1),
-                    counter_arg(script_args, 2),
-                );
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_STOP => {
-                fa.counter.stop();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_RESUME => {
-                fa.counter.resume();
-                push_ok(ctx, ret_form);
-                true
-            }
-            crate::runtime::constants::COUNTER_CHECK_VALUE => {
-                let target = counter_arg(script_args, 0);
-                let ok = fa.counter.get_count() - target >= 0;
-                ctx.stack.push(Value::Int(if ok { 1 } else { 0 }));
-                true
-            }
-            crate::runtime::constants::COUNTER_CHECK_ACTIVE => {
-                ctx.stack
-                    .push(Value::Int(if fa.counter.is_running() { 1 } else { 0 }));
-                true
-            }
-            // Direct waits on object-owned frame-action counters need a direct-counter
-            // wait handle; the existing wait queue is list-index based.  Do not fake it.
-            crate::runtime::constants::COUNTER_WAIT
-            | crate::runtime::constants::COUNTER_WAIT_KEY => false,
-            _ => false,
-        }
-    }
-
     fn dispatch_object_frame_action(
         ctx: &mut CommandContext,
         fa: &mut ObjectFrameActionState,
@@ -8087,7 +7958,7 @@ fn dispatch_object_state_op(
         tail: &[i32],
         script_args: &[Value],
         rhs: Option<&Value>,
-        al_id: Option<i64>,
+        owner: CounterOwner,
         ret_form: Option<i64>,
     ) -> bool {
         if tail.is_empty() {
@@ -8096,14 +7967,14 @@ fn dispatch_object_state_op(
         }
 
         match tail[0] {
-            crate::runtime::constants::FRAMEACTION_COUNTER => dispatch_frame_action_counter(
-                ctx,
-                fa,
+            crate::runtime::constants::FRAMEACTION_COUNTER => super::counter::dispatch_one(
+                &mut fa.counter,
+                owner,
                 &tail[1..],
                 script_args,
-                rhs,
-                al_id,
-                ret_form,
+                rhs.and_then(as_i64),
+                &mut ctx.wait,
+                &mut ctx.stack,
             ),
             crate::runtime::constants::FRAMEACTION_START => {
                 queue_finish(
@@ -8195,7 +8066,12 @@ fn dispatch_object_state_op(
             tail,
             script_args,
             rhs,
-            al_id,
+            CounterOwner::Object {
+                stage_form_id: current_stage_form_id(ctx),
+                stage_idx,
+                runtime_slot: obj_runtime_slot,
+                channel: None,
+            },
             ret_form,
         ) {
             return true;
@@ -8218,7 +8094,12 @@ fn dispatch_object_state_op(
                 &tail[2..],
                 script_args,
                 rhs,
-                al_id,
+                CounterOwner::Object {
+                    stage_form_id: current_stage_form_id(ctx),
+                    stage_idx,
+                    runtime_slot: obj_runtime_slot,
+                    channel: Some(idx),
+                },
                 ret_form,
             ) {
                 return true;
@@ -12898,17 +12779,6 @@ fn dispatch_object_state_op(
     }
 }
 
-fn ensure_world_list(st: &mut StageFormState, stage_idx: i64, cnt: usize) {
-    let list = st.world_lists.entry(stage_idx).or_default();
-    if list.len() < cnt {
-        for i in list.len()..cnt {
-            list.push(WorldState::new(i as i32));
-        }
-    } else if list.len() > cnt {
-        list.truncate(cnt);
-    }
-}
-
 fn dispatch_world_list_op(
     ctx: &mut CommandContext,
     st: &mut StageFormState,
@@ -12962,7 +12832,7 @@ fn dispatch_world_item_op(
     al_id: Option<i64>,
     ret_form: Option<i64>,
 ) -> bool {
-    ensure_world_list(st, stage_idx, idx + 1);
+    extend_stage_world_list_at_least(st, stage_idx, idx + 1);
     let list = st.world_lists.get_mut(&stage_idx).unwrap();
     let w = &mut list[idx];
     let ids = ctx.ids.clone();
@@ -12976,10 +12846,6 @@ fn dispatch_world_item_op(
     });
 
     let is_event_tail = !tail.is_empty() && (0..=4).contains(&tail[0]);
-
-    let mut handle_event = |ev: &mut IntEvent| {
-        world_handle_event(ctx, ev, set_v, is_event_tail, script_args, ret_form)
-    };
 
     if ids.world_init != 0 && op == ids.world_init {
         w.reinit();
@@ -13000,32 +12866,39 @@ fn dispatch_world_item_op(
         return true;
     }
 
-    if ids.world_camera_eye_x_eve != 0 && op == ids.world_camera_eye_x_eve {
-        return handle_event(&mut w.camera_eye_x);
-    }
-    if ids.world_camera_eye_y_eve != 0 && op == ids.world_camera_eye_y_eve {
-        return handle_event(&mut w.camera_eye_y);
-    }
-    if ids.world_camera_eye_z_eve != 0 && op == ids.world_camera_eye_z_eve {
-        return handle_event(&mut w.camera_eye_z);
-    }
-    if ids.world_camera_pint_x_eve != 0 && op == ids.world_camera_pint_x_eve {
-        return handle_event(&mut w.camera_pint_x);
-    }
-    if ids.world_camera_pint_y_eve != 0 && op == ids.world_camera_pint_y_eve {
-        return handle_event(&mut w.camera_pint_y);
-    }
-    if ids.world_camera_pint_z_eve != 0 && op == ids.world_camera_pint_z_eve {
-        return handle_event(&mut w.camera_pint_z);
-    }
-    if ids.world_camera_up_x_eve != 0 && op == ids.world_camera_up_x_eve {
-        return handle_event(&mut w.camera_up_x);
-    }
-    if ids.world_camera_up_y_eve != 0 && op == ids.world_camera_up_y_eve {
-        return handle_event(&mut w.camera_up_y);
-    }
-    if ids.world_camera_up_z_eve != 0 && op == ids.world_camera_up_z_eve {
-        return handle_event(&mut w.camera_up_z);
+    if let Some(ev) = w.camera_event_mut(&ids, op) {
+        if dispatch_int_event_arg_slot(ctx, ev, tail, script_args, rhs, al_id, ret_form).is_some() {
+            return true;
+        }
+        match tail
+            .first()
+            .and_then(|&subop| dispatch_int_event_subop(ev, subop, script_args, al_id))
+        {
+            Some(IntEventDispatchAction::Done) if tail[0] == int_event_op::CHECK => {
+                ctx.push(Value::Int(i64::from(ev.check_event())));
+            }
+            Some(IntEventDispatchAction::Done) => push_ok(ctx, ret_form),
+            Some(IntEventDispatchAction::Wait { key_skip }) => {
+                ctx.wait.wait_world_camera(
+                    current_stage_form_id(ctx),
+                    stage_idx,
+                    idx,
+                    op,
+                    key_skip,
+                );
+            }
+            // Preserve scalar access for bare events and extension opcodes
+            // outside the shared command set.
+            None => {
+                if let Some(value) = set_v {
+                    ev.set_value(value as i32);
+                    push_ok(ctx, ret_form);
+                } else {
+                    ctx.push(Value::Int(ev.get_value() as i64));
+                }
+            }
+        }
+        return true;
     }
 
     // ELM_WORLD_CAMERA_EYE_X is canonically opcode zero. Zero is a valid
@@ -13306,31 +13179,6 @@ fn dispatch_world_item_op(
     }
 
     push_ok(ctx, ret_form);
-    true
-}
-
-fn world_handle_event(
-    ctx: &mut CommandContext,
-    ev: &mut IntEvent,
-    set_v: Option<i64>,
-    is_event_tail: bool,
-    script_args: &[Value],
-    ret_form: Option<i64>,
-) -> bool {
-    if is_event_tail {
-        if let Some(v) = dispatch_int_event_like(ev, script_args, ret_form) {
-            ctx.stack.push(v);
-        } else {
-            push_ok(ctx, ret_form);
-        }
-        return true;
-    }
-    if let Some(v) = set_v {
-        ev.set_value(v as i32);
-        ctx.stack.push(Value::Int(0));
-    } else {
-        ctx.stack.push(Value::Int(ev.get_value() as i64));
-    }
     true
 }
 

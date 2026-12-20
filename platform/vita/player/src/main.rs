@@ -35,7 +35,6 @@ mod vita {
     use siglus_scene_vm::audio::switch_backend::render_stereo_i16;
     use siglus_scene_vm::host::{SiglusHost, SiglusHostConfig};
     use siglus_scene_vm::render::Renderer;
-    use siglus_scene_vm::runtime::input::VmKey;
     use vitasdk_sys::{
         SCE_AUDIO_OUT_MODE_STEREO, SCE_AUDIO_OUT_PORT_TYPE_MAIN, SCE_CTRL_CIRCLE, SCE_CTRL_CROSS,
         SCE_CTRL_DOWN, SCE_CTRL_LEFT, SCE_CTRL_LTRIGGER, SCE_CTRL_RIGHT, SCE_CTRL_RTRIGGER,
@@ -230,30 +229,25 @@ mod vita {
         let buttons = unsafe { pad.assume_init() }.buttons;
         let changed = buttons ^ *previous;
         let mapping = [
-            (SCE_CTRL_CROSS, VmKey::Enter, 0),
-            (SCE_CTRL_CIRCLE, VmKey::Escape, 1),
-            (SCE_CTRL_SQUARE, VmKey::Space, 2),
-            (SCE_CTRL_TRIANGLE, VmKey::Tab, 3),
-            (SCE_CTRL_LTRIGGER, VmKey::Shift, 6),
-            (SCE_CTRL_RTRIGGER, VmKey::Control, 7),
-            (SCE_CTRL_START, VmKey::Escape, 10),
-            (SCE_CTRL_SELECT, VmKey::Tab, 11),
-            (SCE_CTRL_LEFT, VmKey::ArrowLeft, 12),
-            (SCE_CTRL_UP, VmKey::ArrowUp, 13),
-            (SCE_CTRL_RIGHT, VmKey::ArrowRight, 14),
-            (SCE_CTRL_DOWN, VmKey::ArrowDown, 15),
+            (SCE_CTRL_CROSS, 0),
+            (SCE_CTRL_CIRCLE, 1),
+            (SCE_CTRL_SQUARE, 2),
+            (SCE_CTRL_TRIANGLE, 3),
+            (SCE_CTRL_LTRIGGER, 6),
+            (SCE_CTRL_RTRIGGER, 7),
+            (SCE_CTRL_START, 10),
+            (SCE_CTRL_SELECT, 11),
+            (SCE_CTRL_LEFT, 12),
+            (SCE_CTRL_UP, 13),
+            (SCE_CTRL_RIGHT, 14),
+            (SCE_CTRL_DOWN, 15),
         ];
-        for (bit, key, joypad_index) in mapping {
+        for (bit, joypad_index) in mapping {
             if changed & bit == 0 {
                 continue;
             }
             let down = buttons & bit != 0;
-            if down {
-                host.key_down(key);
-            } else {
-                host.key_up(key);
-            }
-            host.joypad_button(joypad_index, down);
+            host.controller_button(joypad_index, down, false);
         }
         *previous = buttons;
     }

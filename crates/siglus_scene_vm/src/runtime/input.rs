@@ -6,7 +6,7 @@
 //! Runtime input model:
 //! - A fixed 0..=255 virtual-key table (down + edge "stock" flags)
 //! - Mouse position
-//! - Mouse wheel delta since last read / frame
+//! - Mouse wheel notches accumulated for the current frame
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VmKey {
@@ -126,6 +126,7 @@ pub struct InputState {
     mouse_position_valid: bool,
 
     wheel_delta: i32,
+    wheel_remainder: i32,
 
     /// Last key-down event since start.
     pub last_key_down: Option<VmKey>,
@@ -147,6 +148,7 @@ impl Default for InputState {
             mouse_y: -1,
             mouse_position_valid: false,
             wheel_delta: 0,
+            wheel_remainder: 0,
             last_key_down: None,
             last_mouse_down: None,
             joypad_mode_active: false,
@@ -384,6 +386,7 @@ impl InputState {
         self.wheel_delta = 0;
         self.last_key_down = None;
         self.last_mouse_down = None;
+        self.wheel_remainder = 0;
         self.joypad_mode_active = false;
     }
 
@@ -408,6 +411,7 @@ impl InputState {
             self.keys[vk].clear_all();
         }
         self.wheel_delta = 0;
+        self.wheel_remainder = 0;
         self.last_mouse_down = None;
     }
 
@@ -464,14 +468,15 @@ impl InputState {
 
     pub fn on_mouse_wheel(&mut self, delta_y: i32) {
         self.note_keyboard_mouse_activity();
-        self.wheel_delta = self.wheel_delta.saturating_add(delta_y);
+        // Hosts report positive-up deltas in WHEEL_DELTA units. The script
+        // reads down_count - up_count without consuming the frame's value.
+        let total = i64::from(self.wheel_remainder) + i64::from(delta_y);
+        self.wheel_remainder = (total % 120) as i32;
+        self.wheel_delta = self.wheel_delta.saturating_sub((total / 120) as i32);
     }
 
-    /// Reads and clears the accumulated wheel delta.
-    pub fn take_wheel_delta(&mut self) -> i32 {
-        let v = self.wheel_delta;
-        self.wheel_delta = 0;
-        v
+    pub fn wheel_notches(&self) -> i32 {
+        self.wheel_delta
     }
 
     // ---------------------------------------------------------------------

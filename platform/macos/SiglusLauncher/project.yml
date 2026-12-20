@@ -11,6 +11,7 @@ targets:
     deploymentTarget: "11.0"
     sources:
       - path: SiglusLauncher
+      - path: ../../apple/AchievementNotifications.swift
     resources:
       - path: SiglusLauncher/Resources
     settings:

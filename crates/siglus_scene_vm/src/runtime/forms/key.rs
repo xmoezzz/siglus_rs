@@ -72,6 +72,7 @@ fn query_vk(ctx: &mut CommandContext, vk: u8, op: i64) -> i64 {
         o if o == ctx.ids.key_op_is_up as i64 => bool_i64(!ctx.script_input.vk_is_down(vk)),
         o if o == ctx.ids.key_op_on_flick as i64 => bool_i64(ctx.script_input.vk_flick_stock(vk)),
         o if o == ctx.ids.key_op_flick as i64 => ctx.script_input.vk_flick_pixel(vk).trunc() as i64,
+        o if o == ctx.ids.key_op_flick_mm as i64 => ctx.script_input.vk_flick_mm(vk).trunc() as i64,
         o if o == ctx.ids.key_op_flick_angle as i64 => {
             let angle = ctx.script_input.vk_flick_angle(vk) as f64;
             let deg = 180.0 - angle.to_degrees();

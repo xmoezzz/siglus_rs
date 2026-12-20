@@ -18,7 +18,7 @@ use crate::layer::{
     ClipRect, RenderSprite, SpriteBlend, SpriteFit, SpriteSizeMode, WipeRenderPlan,
 };
 use crate::mesh3d::{MeshAsset, load_mesh_asset};
-use crate::render_math::sprite_quad_geometry_rect;
+use crate::render_math::sprite_draw_polygon;
 
 /// The target a frame's sprites are planned for.
 #[derive(Debug, Clone, Copy)]
@@ -689,20 +689,18 @@ impl FramePlanner {
             if img.is_none() && emote_render_id.is_none() {
                 continue;
             }
-            let Some(quad) = sprite_quad_geometry_rect(
+            let Some(polygon) = sprite_draw_polygon(
                 sprite,
                 dst_x,
                 dst_y,
-                local_left,
-                local_top,
-                local_right,
-                local_bottom,
+                [local_left, local_top, local_right, local_bottom],
                 win_w,
                 win_h,
+                [[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
             ) else {
                 continue;
             };
-            let [p0, p1, p2, p3] = quad.projected;
+            let corners = polygon.corners();
 
             // tona3 d3-rect/PCT vertices carry their world position and a
             // local +Z normal into the pixel shader. The old Rust path CPU-
@@ -712,17 +710,17 @@ impl FramePlanner {
             // corners used for projection and preserve the per-vertex world
             // positions for interpolation in the fragment shader.
             let has_legacy_world = sprite.camera_enabled && sprite.mesh_kind == 0;
-            let (quad_world_pos, quad_world_normal) = if has_legacy_world {
-                let world = quad.world;
+            let quad_world_normal = if has_legacy_world {
+                let world = [corners[0].world, corners[1].world, corners[2].world];
                 let edge_x = [
                     world[1][0] - world[0][0],
                     world[1][1] - world[0][1],
                     world[1][2] - world[0][2],
                 ];
                 let edge_y = [
-                    world[3][0] - world[0][0],
-                    world[3][1] - world[0][1],
-                    world[3][2] - world[0][2],
+                    world[2][0] - world[0][0],
+                    world[2][1] - world[0][1],
+                    world[2][2] - world[0][2],
                 ];
                 let mut normal = [
                     edge_x[1] * edge_y[2] - edge_x[2] * edge_y[1],
@@ -738,17 +736,9 @@ impl FramePlanner {
                 } else {
                     normal = [0.0, 0.0, 1.0];
                 }
-                (
-                    [
-                        [world[0][0], world[0][1], world[0][2], p0.clip_w],
-                        [world[1][0], world[1][1], world[1][2], p1.clip_w],
-                        [world[2][0], world[2][1], world[2][2], p2.clip_w],
-                        [world[3][0], world[3][1], world[3][2], p3.clip_w],
-                    ],
-                    [normal[0], normal[1], normal[2], 1.0],
-                )
+                [normal[0], normal[1], normal[2], 1.0]
             } else {
-                ([[0.0; 4]; 4], [0.0; 4])
+                [0.0; 4]
             };
 
             // Tona3 computes mask texture coordinates from the final 2D vertex
@@ -760,41 +750,36 @@ impl FramePlanner {
             //              -mask_center_x + mask_width_ex, 1)
             //
             // The original D3D9 vertex has already been shifted by -0.5 px, so
-            // the +0.5 cancels that rasterization adjustment.  `p0..p3` are
+            // the +0.5 cancels that rasterization adjustment.  Projected points are
             // logical pixel positions before any half-pixel correction, hence
             // the equivalent coordinate here is simply
             // (vertex - mask_pos + mask_center) / mask_size.
-            let mask_uv = if let Some(ref mask_id) = sprite.mask_image_id {
-                if let Some(mask_img) = images.get(mask_id) {
-                    let mw = mask_img.width.max(1) as f32;
-                    let mh = mask_img.height.max(1) as f32;
-                    let mask_x = sprite.mask_offset_x as f32;
-                    let mask_y = sprite.mask_offset_y as f32;
-                    let center_x = mask_img.center_x as f32;
-                    let center_y = mask_img.center_y as f32;
-                    let uv_for = |p: crate::render_math::ProjectedPoint| {
-                        [
-                            (p.x - mask_x + center_x) / mw,
-                            (p.y - mask_y + center_y) / mh,
-                        ]
-                    };
-                    [uv_for(p0), uv_for(p1), uv_for(p2), uv_for(p3)]
-                } else {
-                    [[0.0, 0.0]; 4]
-                }
-            } else {
-                [[0.0, 0.0]; 4]
-            };
+            let mask = sprite.mask_image_id.as_ref().and_then(|id| images.get(id));
             let base = self.verts.len() as u32;
-            let (x0, y0, z0) = pixel_to_ndc(p0.x, p0.y, p0.depth, win_w, win_h);
-            let (x1, y1, z1) = pixel_to_ndc(p1.x, p1.y, p1.depth, win_w, win_h);
-            let (x2, y2, z2) = pixel_to_ndc(p2.x, p2.y, p2.depth, win_w, win_h);
-            let (x3, y3, z3) = pixel_to_ndc(p3.x, p3.y, p3.depth, win_w, win_h);
-            self.verts.extend_from_slice(&[
+            let vertex = |i: usize| {
+                let corner = corners[i];
+                let p = corner.projected;
+                let (x, y, z) = pixel_to_ndc(p.x, p.y, p.depth, win_w, win_h);
+                let uv_aux = if let Some(img) = mask.as_ref() {
+                    [
+                        (p.x - sprite.mask_offset_x as f32 + img.center_x as f32)
+                            / img.width.max(1) as f32,
+                        (p.y - sprite.mask_offset_y as f32 + img.center_y as f32)
+                            / img.height.max(1) as f32,
+                    ]
+                } else {
+                    [0.0; 2]
+                };
+                let [wx, wy, wz] = corner.world;
+                let world_pos = if has_legacy_world {
+                    [wx, wy, wz, p.clip_w]
+                } else {
+                    zero4
+                };
                 Vertex {
-                    pos: [x0, y0, z0],
-                    uv: [u0, v0],
-                    uv_aux: mask_uv[0],
+                    pos: [x, y, z],
+                    uv: corner.uv,
+                    uv_aux,
                     alpha,
                     effects1,
                     effects2,
@@ -807,7 +792,7 @@ impl FramePlanner {
                     effects9,
                     effects10,
                     effects11,
-                    world_pos: quad_world_pos[0],
+                    world_pos,
                     world_normal: quad_world_normal,
                     world_tangent: zero4,
                     world_binormal: zero4,
@@ -818,148 +803,15 @@ impl FramePlanner {
                     light_dir_shadow: light_dir_shadow_base,
                     light_atten: light_atten_base,
                     light_cone: light_cone_base,
-                },
-                Vertex {
-                    pos: [x1, y1, z1],
-                    uv: [u1, v0],
-                    uv_aux: mask_uv[1],
-                    alpha,
-                    effects1,
-                    effects2,
-                    effects3,
-                    effects4,
-                    effects5,
-                    effects6,
-                    effects7,
-                    effects8,
-                    effects9,
-                    effects10,
-                    effects11,
-                    world_pos: quad_world_pos[1],
-                    world_normal: quad_world_normal,
-                    world_tangent: zero4,
-                    world_binormal: zero4,
-                    shadow_pos: zero4,
-                    bone_indices: zero4,
-                    bone_weights: zero4,
-                    light_pos_kind: light_pos_kind_base,
-                    light_dir_shadow: light_dir_shadow_base,
-                    light_atten: light_atten_base,
-                    light_cone: light_cone_base,
-                },
-                Vertex {
-                    pos: [x2, y2, z2],
-                    uv: [u1, v1],
-                    uv_aux: mask_uv[2],
-                    alpha,
-                    effects1,
-                    effects2,
-                    effects3,
-                    effects4,
-                    effects5,
-                    effects6,
-                    effects7,
-                    effects8,
-                    effects9,
-                    effects10,
-                    effects11,
-                    world_pos: quad_world_pos[2],
-                    world_normal: quad_world_normal,
-                    world_tangent: zero4,
-                    world_binormal: zero4,
-                    shadow_pos: zero4,
-                    bone_indices: zero4,
-                    bone_weights: zero4,
-                    light_pos_kind: light_pos_kind_base,
-                    light_dir_shadow: light_dir_shadow_base,
-                    light_atten: light_atten_base,
-                    light_cone: light_cone_base,
-                },
-                Vertex {
-                    pos: [x0, y0, z0],
-                    uv: [u0, v0],
-                    uv_aux: mask_uv[0],
-                    alpha,
-                    effects1,
-                    effects2,
-                    effects3,
-                    effects4,
-                    effects5,
-                    effects6,
-                    effects7,
-                    effects8,
-                    effects9,
-                    effects10,
-                    effects11,
-                    world_pos: quad_world_pos[0],
-                    world_normal: quad_world_normal,
-                    world_tangent: zero4,
-                    world_binormal: zero4,
-                    shadow_pos: zero4,
-                    bone_indices: zero4,
-                    bone_weights: zero4,
-                    light_pos_kind: light_pos_kind_base,
-                    light_dir_shadow: light_dir_shadow_base,
-                    light_atten: light_atten_base,
-                    light_cone: light_cone_base,
-                },
-                Vertex {
-                    pos: [x2, y2, z2],
-                    uv: [u1, v1],
-                    uv_aux: mask_uv[2],
-                    alpha,
-                    effects1,
-                    effects2,
-                    effects3,
-                    effects4,
-                    effects5,
-                    effects6,
-                    effects7,
-                    effects8,
-                    effects9,
-                    effects10,
-                    effects11,
-                    world_pos: quad_world_pos[2],
-                    world_normal: quad_world_normal,
-                    world_tangent: zero4,
-                    world_binormal: zero4,
-                    shadow_pos: zero4,
-                    bone_indices: zero4,
-                    bone_weights: zero4,
-                    light_pos_kind: light_pos_kind_base,
-                    light_dir_shadow: light_dir_shadow_base,
-                    light_atten: light_atten_base,
-                    light_cone: light_cone_base,
-                },
-                Vertex {
-                    pos: [x3, y3, z3],
-                    uv: [u0, v1],
-                    uv_aux: mask_uv[3],
-                    alpha,
-                    effects1,
-                    effects2,
-                    effects3,
-                    effects4,
-                    effects5,
-                    effects6,
-                    effects7,
-                    effects8,
-                    effects9,
-                    effects10,
-                    effects11,
-                    world_pos: quad_world_pos[3],
-                    world_normal: quad_world_normal,
-                    world_tangent: zero4,
-                    world_binormal: zero4,
-                    shadow_pos: zero4,
-                    bone_indices: zero4,
-                    bone_weights: zero4,
-                    light_pos_kind: light_pos_kind_base,
-                    light_dir_shadow: light_dir_shadow_base,
-                    light_atten: light_atten_base,
-                    light_cone: light_cone_base,
-                },
-            ]);
+                }
+            };
+            let first = vertex(0);
+            let mut previous = vertex(1);
+            for i in 2..corners.len() {
+                let current = vertex(i);
+                self.verts.extend_from_slice(&[first, previous, current]);
+                previous = current;
+            }
             let mut sprite_vs_uniform = sprite2d_uniform_for_effects(
                 win_w, win_h, effects1, effects2, effects3, effects4, effects5, effects6, effects7,
                 effects8, effects9, effects10, effects11,
@@ -1000,7 +852,7 @@ impl FramePlanner {
                 } else {
                     None
                 },
-                range: base..base + 6,
+                range: base..self.verts.len() as u32,
                 scissor,
                 pipeline_key,
                 shadow_pipeline_name: None,

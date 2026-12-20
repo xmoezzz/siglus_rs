@@ -64,6 +64,8 @@ pub mod android_host;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod desktop_chihaya_bench;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub mod desktop_controller;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod desktop_messagebox;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod desktop_twitter;
