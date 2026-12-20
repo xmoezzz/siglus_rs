@@ -2782,7 +2782,7 @@ dependencies = [
 
 [[package]]
 name = "siglus_scene_vm"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ab_glyph",
  "android_logger",
@@ -2831,7 +2831,7 @@ dependencies = [
 
 [[package]]
 name = "siglus_vita_player"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "siglus_scene_vm",
  "vitasdk-sys",

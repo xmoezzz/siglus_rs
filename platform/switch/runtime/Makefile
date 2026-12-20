@@ -84,8 +84,8 @@ $(ROMFS)/shaders/%_fsh.dksh: $(GLSL_DIR)/.stamp | $(ROMFS)/shaders
 $(TARGET).elf: $(OBJECTS) rust
 	$(CC) $(LDFLAGS) $(OBJECTS) $(RUST_LIB) $(LDLIBS) -o $@
 
-$(TARGET).nacp:
-	$(NACPTOOL) --create "Siglus Switch" "siglus_rs" "0.1.0" $@ --titleid=0100A11C5EED0001
+$(TARGET).nacp: Makefile
+	$(NACPTOOL) --create "Siglus Switch" "siglus_rs" "1.1" $@ --titleid=0100A11C5EED0001
 
 $(TARGET).nro: $(TARGET).elf $(TARGET).nacp $(SHADERS)
 	$(ELF2NRO) $< $@ --nacp=$(TARGET).nacp --romfsdir=$(ROMFS)
