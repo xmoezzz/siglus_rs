@@ -251,6 +251,17 @@ impl PdtManager {
         self.after_draw(destination, update, blit.destination());
     }
 
+    /// GDI SRCCOPY operates on RGB only. An AVG32 grid presents once
+    /// after the last cell and never copies the PDT transparency plane.
+    pub(crate) fn copy_rgb(&mut self, rect: Rect, source: i32, dx: i32, dy: i32, destination: i32) {
+        self.blit_with(source, rect, dx, dy, destination, |src, dst, blit| {
+            for_each(blit, |sx, sy, tx, ty| {
+                let d = dst.at(tx, ty);
+                dst.set_pixel(d, src.pixel(src.at(sx, sy)));
+            });
+        });
+    }
+
     /// Plain copy. A non-zero `fade` cross-fades the copied pixels over
     /// the destination by `(fade + 1) / 256`. The mask plane is copied.
     pub fn copy(&mut self, rect: Rect, source: i32, dx: i32, dy: i32, destination: i32, fade: i32) {
@@ -634,12 +645,14 @@ impl PdtManager {
         };
         let dst = self.ensure(destination);
         for y in clip.y1..=clip.y2.min(dst.height as i32 - 1) {
-            let sy = (y - d.y1) * sh / dh + s.y1;
+            let sy =
+                ((i64::from(y) - i64::from(d.y1)) * i64::from(sh) / i64::from(dh)) as i32 + s.y1;
             if sy < 0 || sy >= src.height as i32 {
                 continue;
             }
             for x in clip.x1..=clip.x2.min(dst.width as i32 - 1) {
-                let sx = (x - d.x1) * sw / dw + s.x1;
+                let sx = ((i64::from(x) - i64::from(d.x1)) * i64::from(sw) / i64::from(dw)) as i32
+                    + s.x1;
                 if sx < 0 || sx >= src.width as i32 {
                     continue;
                 }
@@ -648,6 +661,26 @@ impl PdtManager {
             }
         }
         self.after_draw(destination, update, clip);
+    }
+
+    // 4292D6 reads the front DC, even if PDT 0 has unpresented changes.
+    pub(crate) fn capture_screen(&mut self, buffer: i32) {
+        let index = if (1..=7).contains(&buffer) {
+            buffer as usize
+        } else {
+            0
+        };
+        let dst = self.slots[index].get_or_insert_with(PdtBuffer::screen);
+        let row = dst.width.min(AVG32_WIDTH as usize) * 3;
+        for y in 0..dst.height.min(AVG32_HEIGHT as usize) {
+            let start = y * dst.width * 3;
+            let from = y * AVG32_WIDTH as usize * 3;
+            dst.rgb[start..start + row].copy_from_slice(&self.screen[from..from + row]);
+        }
+    }
+
+    pub(crate) fn discard_region(&mut self) {
+        self.getput = None;
     }
 
     /// Captures a region into the private get/put buffer.
@@ -675,7 +708,16 @@ impl PdtManager {
 
     /// Writes the captured region back at `(dx, dy)`.
     pub fn put_region(&mut self, dx: i32, dy: i32, destination: i32) {
-        let Some(captured) = self.getput.clone() else {
+        self.blit_region(dx, dy, destination, false);
+    }
+
+    pub(crate) fn blit_region(&mut self, dx: i32, dy: i32, destination: i32, consume: bool) {
+        let captured = if consume {
+            self.getput.take()
+        } else {
+            self.getput.clone()
+        };
+        let Some(captured) = captured else {
             return;
         };
         let Some((destination, update)) = resolve(destination) else {

@@ -6,7 +6,9 @@ use anyhow::{Result, bail};
 pub struct AnimationCell {
     pub source_rect: [i32; 4],
     pub destination: [i32; 2],
+    /// Historical field name. Native ANM +56 counts milliseconds.
     pub wait_microseconds: u32,
+    pub(crate) effect_words: [i32; 8],
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +70,10 @@ impl Avg32Animation {
                 ],
                 destination: [le_i32(&bytes, at + 16)?, le_i32(&bytes, at + 20)?],
                 wait_microseconds: le_u32(&bytes, at + 0x38)?,
+                effect_words: std::array::from_fn(|i| {
+                    let start = at + 24 + 4 * i;
+                    i32::from_le_bytes(bytes[start..start + 4].try_into().unwrap())
+                }),
             });
         }
         Ok(Self {
@@ -82,7 +88,21 @@ impl Avg32Animation {
     }
 
     pub fn scene_stream_count(&self, scene: usize) -> Result<usize> {
-        self.scene_at(scene, 4).map(|value| value as usize)
+        let count = self.scene_at(scene, 4)? as usize;
+        if count > (0x78 - 8) / 4 {
+            bail!("ANM32 oversized scene");
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn finish_stream_on_stop(&self, scene: usize, stream: usize) -> bool {
+        self.scene_at(scene, 8 + 4 * stream)
+            .ok()
+            .is_some_and(|index| {
+                (index as usize) < self.stream_count
+                    && le_u32(&self.bytes, self.stream_base + 104 * index as usize)
+                        .is_ok_and(|flag| flag != 0)
+            })
     }
 
     pub fn stream_frames(&self, scene: usize, stream: usize) -> Result<Vec<AnimationCell>> {
@@ -95,6 +115,9 @@ impl Avg32Animation {
         }
         let at = self.stream_base + stream_index * 0x68;
         let frame_count = le_u32(&self.bytes, at + 4)? as usize;
+        if frame_count > (0x68 - 8) / 4 {
+            bail!("ANM32 oversized stream");
+        }
         let mut frames = Vec::with_capacity(frame_count);
         for frame in 0..frame_count {
             let cell = le_u32(&self.bytes, at + 8 + frame * 4)? as usize;
@@ -213,4 +236,64 @@ mod tests {
         let animation = Avg32Animation::parse(sample_anm32()).unwrap();
         assert!(animation.stream_frames(0, 2).is_err());
     }
+}
+
+// 402EA0 fixes up 12-byte KOEANM records relative to header +20.
+// Keep bounded ranges, never native pointers or per-record payload copies.
+#[derive(Debug, Clone)]
+pub(crate) struct LipTable {
+    bytes: Vec<u8>,
+    entries: std::collections::BTreeMap<i32, std::ops::Range<usize>>,
+}
+impl LipTable {
+    pub fn parse(bytes: Vec<u8>) -> Result<Self> {
+        let count = le_u32(&bytes, 16)? as usize;
+        let base = le_u32(&bytes, 20)? as usize;
+        if base > bytes.len() || base < 32 || count > (base - 32) / 12 {
+            bail!("invalid KOEANM directory");
+        }
+        let mut entries = std::collections::BTreeMap::new();
+        for i in 0..count {
+            let pos = 32 + 12 * i;
+            let id = le_i32(&bytes, pos)?;
+            let len = le_u32(&bytes, pos + 4)? as usize;
+            let offset = le_u32(&bytes, pos + 8)? as usize;
+            if offset > bytes.len() - base || len > bytes.len() - base - offset {
+                bail!("invalid KOEANM range for voice {id}");
+            }
+            let start = base + offset;
+            entries.entry(id).or_insert(start..start + len);
+        }
+        Ok(Self { bytes, entries })
+    }
+    pub fn has(&self, id: i32) -> bool {
+        self.entries.contains_key(&id)
+    }
+    pub fn open(&self, id: i32, elapsed_ms: u64) -> bool {
+        // 404660 returns zero in AVG3216M. 402F30 substitutes 22050,
+        // then computes the integer interval. 401A90 reads LSB first.
+        let bit = elapsed_ms / (2_048_000 / 22_050);
+        let Ok(index) = usize::try_from(bit / 8) else {
+            return false;
+        };
+        self.entries
+            .get(&id)
+            .and_then(|range| self.bytes[range.clone()].get(index))
+            .is_some_and(|b| b & (1 << (bit % 8)) != 0)
+    }
+}
+#[test]
+fn lip_index_is_relative_and_rejects_bad_ranges() {
+    let mut bytes = vec![0; 46];
+    bytes[16] = 1;
+    bytes[20] = 44;
+    bytes[32] = 7;
+    bytes[36] = 1;
+    bytes[40] = 1;
+    bytes[45] = 0x81;
+    let t = LipTable::parse(bytes.clone()).unwrap();
+    assert!(t.open(7, 91) && t.open(7, 7 * 92));
+    assert!(!t.open(7, 92) && !t.open(7, 8 * 92) && !t.open(6, 0));
+    bytes[36] = 2;
+    assert!(LipTable::parse(bytes).is_err());
 }

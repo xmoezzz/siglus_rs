@@ -115,6 +115,11 @@ impl App {
         let Some(window) = &self.window else {
             return;
         };
+        if let Some(allowed) = self.game.take_ime_request() {
+            // Match the launcher's current winit compatibility path.
+            #[allow(deprecated)]
+            window.set_ime_allowed(allowed);
+        }
         if title != self.title && !title.is_empty() {
             window.set_title(&title);
             self.title = title;

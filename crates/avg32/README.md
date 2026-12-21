@@ -5,15 +5,15 @@ behind Kanon, AIR, ONE and many 1999–2002 titles).
 
 | Area | Module | Notes |
 | --- | --- | --- |
-| Scenario bytecode (`TPC32`, `SEEN.TXT`) | `scenario`, `scene` | every command family `0x01`–`0xff`; per-frame cooperative execution; scenario menus (`smenu`) with block-relative jumps; one unified `(scene, pos)` call stack; save points |
+| Scenario bytecode (`TPC32`, `SEEN.TXT`) | `scenario`, `scene` | [1613 dispatch audit and limits](NATIVE_ABI.md); per-frame cooperative execution; scenario menus (`smenu`) with block-relative jumps; one unified `(scene, pos)` call stack; save points |
 | Variables | `flags` | 2000 values, 2000 bits, 100×64-byte strings; indirect (`0x80`) operands |
 | Graphics | `buffer`, `pdtmgr` | 32 RGB+mask PDT buffers with premultiplied masks; copy / mask copy / colour-key / swap / stretch / fade / invert / mono / get-put; `-1` destinations draw without presenting |
-| Transitions | `effect` | all transition patterns (dither fades, wipes, scrolls, slides, blinds, TV on/off, random lines, fan, zoom, syringe, raster wave, crossfades, …) plus the `0x13` fades, `0x68` flashes, `0x69` pans, `0x64:32` stretch tweens and `0x17` screen shakes |
+| Transitions | `effect` | transition patterns (dither fades, wipes, scrolls, slides, blinds, TV on/off, random lines, fan, zoom, syringe, raster wave, crossfades, …) plus the `0x13` fades, `0x68` flashes, `0x69` pans, `0x64:32` stretch tweens and `0x17` screen shakes |
 | Message window | `meswin` | `#WAKUPDT` frames, multiply-tinted translucency, bracket indentation, `＊Ａ` names, `＊００` external glyphs, double-size text, click icons, novel mode (`FN.DAT`), message speed |
 | Choices | `meswin` | in-window and sub-window lists, two columns, colour/disabled/hidden attributes, keyboard and mouse, decision blink, SE |
 | Audio | `sound` | CD-DA (`#CDTRACK`, CloneCD images or ripped tracks) and DirectSound BGM (`#DSTRACK`, loop points), fades, WAV (pseudo-linear 8-bit), `#SE`, KOEPAC voices, volume/mute |
 | Voice patches | `voicepatch` | *vair*-style `voicepat.txt` tables applied at run time (AIR + Dreamcast AFS voices) |
-| Save / load | `savedata`, `system` | the original `SAVE.INI` layout for each engine revision, global flags and names, screen restoration macros, the post-load fade |
+| Save / load | `savedata`, `system` | revision-dependent `SAVE.INI` layouts, global flags and names, screen restoration macros, the post-load fade |
 | System UI | `menu` | `#SYSCOM` right-click menu (save, load, text speed, window background and frame, volume, fast-forward, hide window, return to menu, quit), load picker, name entry, message backlog with voice replay |
 | Misc | `cgmode`, `cursor`, `animation`, `movie`, `ard` | `MODE.CGM` CG gallery and slideshow, `CUR16M` cursors, `ANM32` single/multi/voice-synced animations, Cinepak AVI movies, `.ARD` click areas |
 

@@ -88,6 +88,7 @@ pub trait FramebufferGame {
     fn cursor_visible(&self) -> bool {
         true
     }
+    fn take_ime_request(&mut self) -> Option<bool> { None }
     fn title(&self) -> String;
     /// Saves persistent data and stops audio.
     fn shutdown(&mut self);

@@ -11,13 +11,21 @@ pub const STRING_COUNT: usize = 100;
 pub const STRING_BYTES: usize = 64;
 pub const MAX_STACK: usize = 256;
 
+/// Menu coordinates accompany the script-visible (scene, PC) stack.
+/// A normal gosub uses the current block, a scene call restores its caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CallStack {
+    entries: Vec<(i32, i32)>,
+    pub menus: Vec<Option<(usize, usize)>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flags {
     values: Vec<i32>,
     bits: Vec<bool>,
     strings: Vec<Vec<u8>>,
-    stack: Vec<(i32, i32)>,
-    saved_stack: Vec<(i32, i32)>,
+    stack: CallStack,
+    pub(crate) saved_stack: CallStack,
 }
 
 impl Default for Flags {
@@ -26,8 +34,8 @@ impl Default for Flags {
             values: vec![0; VALUE_COUNT],
             bits: vec![false; BIT_COUNT],
             strings: vec![Vec::new(); STRING_COUNT],
-            stack: Vec::new(),
-            saved_stack: Vec::new(),
+            stack: CallStack::default(),
+            saved_stack: CallStack::default(),
         }
     }
 }
@@ -89,39 +97,69 @@ impl Flags {
     }
 
     pub fn push_stack(&mut self, seen: i32, position: i32) {
-        if self.stack.len() < MAX_STACK {
-            self.stack.push((seen, position));
+        self.push_frame(seen, position, None);
+    }
+
+    pub(crate) fn push_frame(
+        &mut self,
+        seen: i32,
+        position: i32,
+        menu: Option<(usize, usize)>,
+    ) -> bool {
+        if self.stack.entries.len() >= MAX_STACK {
+            return false;
         }
+        self.stack.entries.push((seen, position));
+        self.stack.menus.push(menu);
+        true
     }
 
     pub fn pop_stack(&mut self) -> Option<(i32, i32)> {
-        self.stack.pop()
+        self.pop_frame().map(|(seen, pos, _)| (seen, pos))
+    }
+
+    pub(crate) fn pop_frame(&mut self) -> Option<(i32, i32, Option<(usize, usize)>)> {
+        let (seen, pos) = self.stack.entries.pop()?;
+        Some((seen, pos, self.stack.menus.pop().flatten()))
     }
 
     pub fn clear_stack(&mut self) {
-        self.stack.clear();
+        self.stack.entries.clear();
+        self.stack.menus.clear();
     }
 
     pub fn stack(&self) -> &[(i32, i32)] {
-        &self.stack
+        &self.stack.entries
     }
 
     /// Snapshot taken at every save point.
     pub fn save_stack(&mut self) {
-        self.saved_stack = self.stack.clone();
+        self.saved_stack.clone_from(&self.stack);
     }
 
     pub fn saved_stack(&self) -> &[(i32, i32)] {
-        &self.saved_stack
+        &self.saved_stack.entries
     }
 
     pub fn restore_saved_stack(&mut self, stack: Vec<(i32, i32)>) {
-        self.saved_stack = stack;
+        self.saved_stack = CallStack {
+            menus: vec![None; stack.len()],
+            entries: stack,
+        };
     }
 
     pub fn restore_stack(&mut self, stack: Vec<(i32, i32)>) {
-        self.stack = stack.clone();
-        self.saved_stack = stack;
+        self.restore_frames(stack, Vec::new());
+    }
+
+    pub(crate) fn restore_frames(
+        &mut self,
+        entries: Vec<(i32, i32)>,
+        mut menus: Vec<Option<(usize, usize)>>,
+    ) {
+        menus.resize(entries.len(), None);
+        self.stack = CallStack { entries, menus };
+        self.save_stack();
     }
 }
 

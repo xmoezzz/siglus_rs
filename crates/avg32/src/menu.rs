@@ -178,7 +178,7 @@ impl MenuState {
                         syscom(25, "メッセージ早送り"),
                         if sys.skip_mode { " ✓" } else { "" }
                     );
-                    items.push(item(label, MenuAction::FastForward, sys.menu_enabled(25)));
+                    items.push(item(label, MenuAction::FastForward, sys.menu_enabled(25) && sys.ini().value("FF_MODE_MENU")!=0));
                 }
                 if has(31) {
                     items.push(item(

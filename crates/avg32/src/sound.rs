@@ -228,10 +228,93 @@ impl Sound {
 
     // ---- BGM -------------------------------------------------------------
 
+    pub(crate) fn bgm_volume_serial(&self, directory: &str) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            let relative = Path::new(directory);
+            if !relative
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+            {
+                return None;
+            }
+            let base = self.game_root.canonicalize().ok()?;
+            let root = base.join(relative).canonicalize().ok()?;
+            if !root.starts_with(&base) || !root.is_dir() {
+                return None;
+            }
+            let Component::Prefix(prefix) = root.components().next()? else {
+                return None;
+            };
+            let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+                return None;
+            };
+            let path = [drive as u16, 58, 92, 0];
+            let mut serial = 0u32;
+            // SAFETY: the drive root is nul terminated, the serial pointer is
+            // writable, and no optional output buffers are requested.
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    path.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut serial,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (ok != 0).then_some(serial)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = directory;
+            None
+        }
+    }
+
+    // MCI status refers to a single disc, including its data tracks. Never
+    // combine TOCs the way the music-only file search combines albums.
+    pub(crate) fn cd_status(&self, track: Option<i32>) -> i32 {
+        let toc = parse_ccd(&self.game_root, true)
+            .ok()
+            .filter(|t| !t.is_empty());
+        match track {
+            None => toc.map_or(-1, |toc| toc.len() as i32),
+            Some(id) => toc
+                .and_then(|toc| toc.get(&usize::try_from(id).ok()?).map(|t| t.sector_count))
+                .map_or(2_575_755, |n| {
+                    ((n / 4500 & 255) * 10000 + n / 75 % 60 * 100 + n % 75) as i32
+                }),
+        }
+    }
+
     pub fn current_bgm(&self) -> &str {
         &self.bgm_name
     }
 
+    pub fn pause(&mut self, movie: bool, paused: bool) {
+        #[cfg(not(target_os = "horizon"))]
+        if let Some(handle) = if movie {
+            self.movie.as_mut()
+        } else {
+            self.bgm.as_mut()
+        } {
+            let tween = Tween {
+                duration: std::time::Duration::ZERO,
+                ..Tween::default()
+            };
+            if paused {
+                handle.pause(tween);
+            } else {
+                handle.resume(tween);
+            }
+        }
+        #[cfg(target_os = "horizon")]
+        let _ = (movie, paused);
+    }
     pub fn bgm_playing(&self) -> bool {
         Self::playing(self.bgm.as_ref())
     }
@@ -442,13 +525,23 @@ impl Sound {
     // ---- movie ------------------------------------------------------------------
 
     pub fn movie_play(&mut self, sample_rate: u32, channels: u16, bits: u16, pcm: &[u8]) {
+        self.movie_pcm(sample_rate, channels, bits, pcm, false);
+    }
+    pub(crate) fn movie_pcm(
+        &mut self,
+        sample_rate: u32,
+        channels: u16,
+        bits: u16,
+        pcm: &[u8],
+        looped: bool,
+    ) {
         let clip = Clip {
             wav: wrap_pcm_as_wav(sample_rate, channels, bits, pcm),
             loop_start: None,
             byte_rate: 0,
         };
         Self::stop_handle(self.movie.take(), 0);
-        self.movie = self.start(&clip, false, CHANNEL_WAV, 0);
+        self.movie = self.start(&clip, looped, CHANNEL_WAV, 0);
     }
 
     pub fn movie_stop(&mut self) {
@@ -711,8 +804,7 @@ pub fn decode_afs_voice(game_root: &Path, voice_id: u32) -> Result<Clip> {
         .into_iter()
         .find_map(|directory| find_file(&directory, "", &name))
         .with_context(|| format!("{name} not found"))?;
-    let mut file =
-        game_fs::open(&path).with_context(|| format!("open {}", path.display()))?;
+    let mut file = game_fs::open(&path).with_context(|| format!("open {}", path.display()))?;
     let mut header = [0u8; 8];
     file.read_exact(&mut header)?;
     if &header[..3] != b"AFS" {
@@ -795,14 +887,14 @@ fn discover_cd_tracks(game_root: &Path) -> BTreeMap<usize, CdTrack> {
     // directories first.
     let mut tracks = BTreeMap::new();
     for directory in directories {
-        for (number, track) in parse_ccd(&directory).unwrap_or_default() {
+        for (number, track) in parse_ccd(&directory, false).unwrap_or_default() {
             tracks.entry(number).or_insert(track);
         }
     }
     tracks
 }
 
-fn parse_ccd(directory: &Path) -> Result<BTreeMap<usize, CdTrack>> {
+fn parse_ccd(directory: &Path, include_data: bool) -> Result<BTreeMap<usize, CdTrack>> {
     let ccd = game_fs::read_dir(directory)?
         .flatten()
         .map(|entry| entry.path())
@@ -842,12 +934,18 @@ fn parse_ccd(directory: &Path) -> Result<BTreeMap<usize, CdTrack>> {
         }
     }
     let lead_out = entries.get(&0xa2).copied().unwrap_or_default();
+    if include_data {
+        let size = game_fs::file_len(&image)?;
+        if lead_out == 0 || lead_out as u64 > size / 2352 {
+            bail!("missing lead-out or truncated CD image");
+        }
+    }
     let mut tracks = BTreeMap::new();
     for track in 1..=99usize {
         let Some(&start) = entries.get(&track) else {
             continue;
         };
-        if data_tracks.contains(&track) {
+        if !include_data && data_tracks.contains(&track) {
             continue;
         }
         let end = ((track + 1)..=99)
@@ -871,8 +969,23 @@ fn decode_cd_track(track: &CdTrack) -> Result<Clip> {
     use std::io::{Read, Seek, SeekFrom};
     const SECTOR: usize = 2352;
     let mut image = game_fs::open(&track.image)?;
-    image.seek(SeekFrom::Start((track.first_sector * SECTOR) as u64))?;
-    let mut data = vec![0; track.sector_count * SECTOR];
+    let start = track
+        .first_sector
+        .checked_mul(SECTOR)
+        .context("CD track offset")?;
+    let bytes = track
+        .sector_count
+        .checked_mul(SECTOR)
+        .context("CD track length")?;
+    let end = start.checked_add(bytes).context("CD track end")?;
+    if end as u64 > game_fs::file_len(&track.image)? || bytes > u32::MAX as usize - 44 {
+        bail!("CD track outside the image or WAV size limit");
+    }
+    image.seek(SeekFrom::Start(start as u64))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(bytes)
+        .context("CD track allocation")?;
+    data.resize(bytes, 0);
     image.read_exact(&mut data)?;
     Ok(Clip {
         wav: wrap_pcm_as_wav(44_100, 2, 16, &data),
@@ -919,7 +1032,9 @@ mod tests {
         game_fs::create_dir_all(dir).unwrap();
         let mut ccd = String::from("[CloneCD]\nVersion=3\n");
         for (i, (point, control, lba)) in entries.iter().enumerate() {
-            ccd += &format!("[Entry {i}]\nSession=1\nPoint=0x{point:02x}\nControl=0x{control:02x}\nPLBA={lba}\n");
+            ccd += &format!(
+                "[Entry {i}]\nSession=1\nPoint=0x{point:02x}\nControl=0x{control:02x}\nPLBA={lba}\n"
+            );
         }
         game_fs::write(dir.join("IMAGE.CCD"), ccd).unwrap();
         game_fs::write(dir.join("IMAGE.img"), []).unwrap();
@@ -934,14 +1049,22 @@ mod tests {
         write_disc(&root.join("blue"), &[(0xa2, 0x04, 1000), (0x01, 0x04, 0)]);
         write_disc(
             &root.join("orange"),
-            &[(0xa2, 0x00, 900), (0x01, 0x04, 0), (0x02, 0x00, 600), (0x03, 0x00, 700)],
+            &[
+                (0xa2, 0x00, 900),
+                (0x01, 0x04, 0),
+                (0x02, 0x00, 600),
+                (0x03, 0x00, 700),
+            ],
         );
         game_fs::create_dir_all(root.join("game")).unwrap();
         let tracks = discover_cd_tracks(&root.join("game"));
         let _ = game_fs::remove_dir_all(&root);
         assert_eq!(tracks.keys().copied().collect::<Vec<_>>(), vec![2, 3]);
         assert!(tracks[&2].image.ends_with("orange/IMAGE.img"));
-        assert_eq!((tracks[&2].first_sector, tracks[&2].sector_count), (600, 100));
+        assert_eq!(
+            (tracks[&2].first_sector, tracks[&2].sector_count),
+            (600, 100)
+        );
         assert_eq!(tracks[&3].sector_count, 200);
     }
 
@@ -954,10 +1077,26 @@ mod tests {
         };
         let tracks = discover_cd_tracks(Path::new(&root));
         let track = tracks.get(&2).expect("CD track 2 (the first music track)");
-        eprintln!("{} tracks; track 2 from {}", tracks.len(), track.image.display());
+        eprintln!(
+            "{} tracks; track 2 from {}",
+            tracks.len(),
+            track.image.display()
+        );
         let clip = decode_cd_track(track).unwrap();
         let pcm = &clip.wav[44..];
-        assert!(pcm.iter().any(|&b| b != 0), "track {} is silent", track.image.display());
+        assert!(
+            pcm.iter().any(|&b| b != 0),
+            "track {} is silent",
+            track.image.display()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_volume_query_stays_in_the_game_directory() {
+        let sound = Sound::silent(&std::env::temp_dir());
+        assert!(sound.bgm_volume_serial(".").is_some());
+        assert_eq!(sound.bgm_volume_serial(".."), None);
     }
 
     #[test]
@@ -1000,5 +1139,76 @@ mod tests {
         wav.splice(data_at..data_at, extra);
         let clip = wav_clip(&wav, true).unwrap();
         assert!(clip.wav.len() > 44);
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetVolumeInformationW(
+        root: *const u16,
+        name: *mut u16,
+        name_len: u32,
+        serial: *mut u32,
+        max_component: *mut u32,
+        flags: *mut u32,
+        fs_name: *mut u16,
+        fs_len: u32,
+    ) -> i32;
+    fn GetWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+pub(crate) fn windows_drive() -> Option<u8> {
+    #[cfg(windows)]
+    {
+        let mut path = [0u16; 260];
+        // SAFETY: length is the writable buffer size in UTF-16 units.
+        let n = unsafe { GetWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) };
+        if (2..260).contains(&n) && path[1] == 58 {
+            return u8::try_from(path[0]).ok().filter(u8::is_ascii_alphabetic);
+        }
+    }
+    None
+}
+
+#[cfg(all(test, not(target_os = "horizon")))]
+#[test]
+fn pause_holds_the_actual_mixer_cursor_without_stalling_other_channels() {
+    use kira::manager::backend::mock::MockBackend;
+    let mut mixer = AudioManager::<MockBackend>::new(Default::default()).unwrap();
+    mixer.backend_mut().set_sample_rate(44100);
+    let data = StaticSoundData::from_cursor(std::io::Cursor::new(wrap_pcm_as_wav(
+        44100,
+        1,
+        16,
+        &vec![0; 44100],
+    )))
+    .unwrap();
+    let mut sound = Sound::silent(Path::new(""));
+    sound.bgm = Some(mixer.play(data.clone()).unwrap());
+    sound.movie = Some(mixer.play(data).unwrap());
+    let mut pump = || {
+        for _ in 0..16 {
+            mixer.backend_mut().on_start_processing();
+            for _ in 0..64 {
+                let _ = mixer.backend_mut().process();
+            }
+        }
+    };
+    pump();
+    for movie in [false, true] {
+        let cursor = |s: &Sound, m: bool| {
+            if m { s.movie.as_ref() } else { s.bgm.as_ref() }
+                .unwrap()
+                .position()
+        };
+        sound.pause(movie, true);
+        pump();
+        let (a, b) = (cursor(&sound, movie), cursor(&sound, !movie));
+        pump();
+        assert_eq!(cursor(&sound, movie), a);
+        assert!(cursor(&sound, !movie) > b);
+        sound.pause(movie, false);
+        pump();
+        assert!(cursor(&sound, movie) > a);
     }
 }

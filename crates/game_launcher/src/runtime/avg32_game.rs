@@ -93,12 +93,15 @@ impl FramebufferGame for Avg32Game {
     fn key(&mut self, key: GameKey, pressed: bool) {
         match key {
             GameKey::Ctrl | GameKey::Shift => self.engine.set_skip(pressed),
-            _ if pressed => {
+            _ => {
                 if let Some(key) = map_key(key) {
-                    self.engine.key_down(key);
+                    if pressed {
+                        self.engine.key_down(key);
+                    } else {
+                        self.engine.system_mut().key_up(key);
+                    }
                 }
             }
-            _ => {}
         }
     }
 
@@ -108,6 +111,10 @@ impl FramebufferGame for Avg32Game {
 
     fn cursor_visible(&self) -> bool {
         self.engine.cursor_visible()
+    }
+
+    fn take_ime_request(&mut self) -> Option<bool> {
+        self.engine.system_mut().ime_requested.take()
     }
 
     fn title(&self) -> String {

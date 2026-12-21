@@ -3,8 +3,7 @@
 //! The file starts with a global header (the `#SAVETITLE` banner, the
 //! persistent variables 1000-1999, the window style and the character
 //! names) followed by fixed-size slots whose layout depends on the engine
-//! revision.  Keeping the original layout means saves written by the
-//! Windows engine load here and vice versa.
+//! revision. See NATIVE_ABI.md for the scope of layout validation.
 
 use std::path::Path;
 
@@ -82,6 +81,7 @@ pub struct SlotSummary {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlotData {
     pub summary: SlotSummary,
+    pub history: crate::scenario_menu::History,
     pub year: i32,
     pub values: Vec<i32>,
     pub bits: Vec<bool>,
@@ -90,6 +90,7 @@ pub struct SlotData {
     pub position: i32,
     pub bgm: Vec<u8>,
     pub stack: Vec<(i32, i32)>,
+    pub caller_menus: Vec<Option<(usize, usize)>>,
     pub macros: Vec<MacroItem>,
     pub window_style_force: i32,
 }
@@ -240,7 +241,7 @@ fn summary(slot: &[u8], layout: Layout) -> SlotSummary {
     let day = get_i32(slot, pad + 8);
     let hour = get_i32(slot, pad + 12);
     let minute = get_i32(slot, pad + 16);
-    let title = get_str(slot, pad + 0x14, 64);
+    let title = get_str(slot, pad + 0x14, 32);
     let valid = get_i32(slot, 0) == 1
         && (1..=12).contains(&month)
         && (1..=31).contains(&day)
@@ -295,6 +296,23 @@ pub fn load_slot(path: &Path, version: i32, slot: usize) -> Option<SlotData> {
             )
         })
         .collect();
+    let mut caller_menus = Vec::new();
+    if version == 1613 {
+        for index in 0..stack_count {
+            let at = layout.stack + 4 + index * 20;
+            let menu = if get_i32(data, at + 4) == 0 {
+                None
+            } else {
+                let m = get_i32(data, at + 8);
+                let s = get_i32(data, at + 12);
+                if !(0..32).contains(&m) || !(0..32).contains(&s) {
+                    return None;
+                }
+                Some((m as usize, s as usize))
+            };
+            caller_menus.push(menu);
+        }
+    }
     let macro_count = get_i32(data, layout.macros).clamp(0, MAX_MACROS as i32) as usize;
     let macros = (0..macro_count)
         .map(|index| {
@@ -317,7 +335,24 @@ pub fn load_slot(path: &Path, version: i32, slot: usize) -> Option<SlotData> {
             }
         })
         .collect();
+    let mut history = crate::scenario_menu::History::default();
+    if version == 1613 {
+        history = crate::scenario_menu::History::decode(
+            &data[0x38..0x38 + crate::scenario_menu::TABLE_SIZE],
+        );
+        if get_i32(data, 0x34) != 0 {
+            let m = get_i32(data, 0x1437a);
+            let s = get_i32(data, 0x1437e);
+            if (0..32).contains(&m) && (0..32).contains(&s) {
+                history.active = Some((m as usize, s as usize));
+            } else if m != -1 || s != -1 {
+                return None;
+            }
+        }
+    }
     Some(SlotData {
+        history,
+        caller_menus,
         year: get_i32(data, 4),
         values,
         bits,
@@ -384,11 +419,42 @@ pub fn save_slot(
         );
     }
     put_i32(buffer, pad + 0x14372, data.seen);
-    put_i32(buffer, pad + 0x14382, data.position);
+    let mut position = data.position;
+    if version == 1613 {
+        data.history
+            .encode(&mut buffer[0x38..0x38 + crate::scenario_menu::TABLE_SIZE]);
+        if let Some((m, s)) = data.history.active {
+            anyhow::ensure!(
+                m < 32 && s < 32 && position >= data.history.base,
+                "invalid menu save point"
+            );
+            put_i32(buffer, 0x34, 1);
+            put_i32(buffer, 0x1437a, m as i32);
+            put_i32(buffer, 0x1437e, s as i32);
+        } else {
+            put_i32(buffer, 0x1437a, -1);
+            put_i32(buffer, 0x1437e, -1);
+        }
+        position = position.saturating_sub(data.history.base);
+    }
+    put_i32(buffer, pad + 0x14382, position);
     put_str(buffer, layout.cd, &data.bgm, 64);
+    anyhow::ensure!(
+        data.stack.len() <= crate::flags::MAX_STACK,
+        "oversized gosub stack"
+    );
     put_i32(buffer, layout.stack, data.stack.len() as i32);
     for (index, (seen, position)) in data.stack.iter().enumerate() {
         put_i32(buffer, layout.stack + 4 + index * 20, *seen);
+        if version == 1613
+            && let Some(&Some((m, s))) = data.caller_menus.get(index)
+        {
+            anyhow::ensure!(m < 32 && s < 32, "invalid gosub menu");
+            let at = layout.stack + 4 + index * 20;
+            put_i32(buffer, at + 4, 1);
+            put_i32(buffer, at + 8, m as i32);
+            put_i32(buffer, at + 12, s as i32);
+        }
         put_i32(buffer, layout.stack + 20 + index * 20, *position);
     }
     put_i32(

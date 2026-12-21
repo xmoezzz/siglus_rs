@@ -368,6 +368,7 @@ dependencies = [
  "engine-detect",
  "game_fs",
  "kira",
+ "na_mpeg2_decoder",
  "oxideav-cinepak",
  "pollster",
  "web-time 1.1.0",

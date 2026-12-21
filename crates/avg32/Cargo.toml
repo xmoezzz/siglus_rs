@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+na_mpeg2_decoder = { path = "../na_mpeg2_decoder" }
 game_fs = { path = "../game_fs" }
 web-time = "1.1"
 anyhow.workspace = true

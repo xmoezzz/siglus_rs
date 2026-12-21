@@ -47,6 +47,8 @@ pub struct Ini {
     pub caption: String,
     pub directories: BTreeMap<String, Directory>,
     pub bgm_dir: String,
+    pub cd_drive: Option<u8>,
+    pub koe_anm_file: String,
     pub koe_dir: String,
     pub mov_dir: String,
     pub exfont: String,
@@ -136,6 +138,8 @@ impl Default for Ini {
             caption: String::new(),
             directories,
             bgm_dir: "BGM".into(),
+            cd_drive: None,
+            koe_anm_file: String::new(),
             koe_dir: "KOE".into(),
             mov_dir: "MOV".into(),
             exfont: String::new(),
@@ -573,6 +577,15 @@ impl Ini {
                 }
                 _ => {}
             }
+        } else if is("#ANMMULTI_STOP_KILL") {
+            line.search(b'=');
+            self.set_value("ANMMULTI_STOP_KILL", line.number());
+        } else if is("#KOEANM_FILE") {
+            line.search(b'=');
+            self.koe_anm_file = line.string();
+        } else if is("#KOETEXT_TYPE") {
+            line.search(b'=');
+            self.set_value("KOE_TEXT_TYPE", line.number());
         } else if is("#KOE_DOUBLE_PAC") {
             line.search(b'=');
             self.koe_type = line.number();
@@ -613,10 +626,17 @@ impl Ini {
             self.koe_dir = directory;
         } else if let Some(directory) = value("MOV_FOLDER") {
             self.mov_dir = directory;
+        } else if let Some(drive) = value("CD_DRIVE") {
+            self.cd_drive = drive.bytes().next().filter(u8::is_ascii_alphabetic);
         }
     }
 
     fn finish(&mut self) {
+        if let Some(count) = self.values.get("GAME_SPECK_COUNT").copied() {
+            if self.value("GAME_SPECK_INIT") >= count.min(8) {
+                self.set_value("GAME_SPECK_INIT", 0);
+            }
+        }
         if self.novel_mode != 0 && self.font_x == 0 {
             self.font_x = 12;
         }

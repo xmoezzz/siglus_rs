@@ -306,6 +306,11 @@ impl PlayerState {
 
     fn render(&mut self, window: &dyn Window) -> Result<bool> {
         self.engine.tick();
+        if let Some(allowed) = self.engine.system_mut().ime_requested.take() {
+            // Match the launcher's current winit compatibility path.
+            #[allow(deprecated)]
+            window.set_ime_allowed(allowed);
+        }
         for warning in self.engine.take_warnings() {
             eprintln!("avg32: {warning}");
         }
@@ -515,6 +520,14 @@ impl ApplicationHandler for App {
                 };
                 if dy.abs() > 0.0 {
                     state.engine.wheel(dy > 0.0);
+                }
+            }
+            WindowEvent::Focused(false) => state.engine.system_mut().release_keys(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Released => {
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(key) = map_key(code)
+                {
+                    state.engine.system_mut().key_up(key);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {

@@ -10,8 +10,6 @@
 //! separate video code path.
 
 use std::time::Duration;
-#[cfg(not(target_os = "horizon"))]
-use web_time::Instant;
 
 #[cfg(not(target_os = "horizon"))]
 use anyhow::Context;
@@ -211,7 +209,8 @@ pub struct MoviePlayer {
     #[cfg(not(target_os = "horizon"))]
     interval: Duration,
     #[cfg(not(target_os = "horizon"))]
-    due: Instant,
+    due: Duration,
+    paused: Option<u64>,
     #[cfg(not(target_os = "horizon"))]
     looped: bool,
     #[cfg(not(target_os = "horizon"))]
@@ -234,6 +233,7 @@ impl MoviePlayer {
         looped: bool,
         rect: Rect,
         gfx: &mut PdtManager,
+        now: u64,
     ) -> Result<Option<Self>> {
         #[cfg(not(target_os = "horizon"))]
         {
@@ -250,18 +250,19 @@ impl MoviePlayer {
                 decoder: CinepakDecoder::new(),
                 next_frame: 0,
                 interval: movie.frame_interval,
-                due: Instant::now(),
+                due: Duration::from_millis(now),
+                paused: None,
                 looped,
                 active: true,
                 rect,
             };
             player.show_next(gfx)?;
-            player.due = Instant::now() + player.interval;
+            player.due += player.interval;
             Ok(Some(player))
         }
         #[cfg(target_os = "horizon")]
         {
-            let _ = (movie, looped, rect, gfx);
+            let _ = (movie, looped, rect, gfx, now);
             Ok(None)
         }
     }
@@ -284,21 +285,39 @@ impl MoviePlayer {
         }
     }
 
-    pub fn tick(&mut self, gfx: &mut PdtManager) -> Result<()> {
+    pub fn pause(&mut self, paused: bool, now: u64) -> bool {
+        if self.paused.is_some() == paused || !self.active() {
+            return false;
+        }
+        if paused {
+            self.paused = Some(now);
+        } else if let Some(start) = self.paused.take() {
+            #[cfg(not(target_os = "horizon"))]
+            {
+                self.due += Duration::from_millis(now.saturating_sub(start));
+            }
+            #[cfg(target_os = "horizon")]
+            let _ = start;
+        }
+        true
+    }
+
+    pub fn tick(&mut self, gfx: &mut PdtManager, now: u64) -> Result<()> {
         #[cfg(not(target_os = "horizon"))]
         {
-            if !self.active || Instant::now() < self.due {
+            let now = Duration::from_millis(now);
+            if !self.active || self.paused.is_some() || now < self.due {
                 return Ok(());
             }
             self.show_next(gfx)?;
             self.due += self.interval;
-            if self.due < Instant::now() {
-                self.due = Instant::now() + self.interval;
+            if self.due < now {
+                self.due = now + self.interval;
             }
         }
         #[cfg(target_os = "horizon")]
         {
-            let _ = gfx;
+            let _ = (gfx, now);
         }
         Ok(())
     }

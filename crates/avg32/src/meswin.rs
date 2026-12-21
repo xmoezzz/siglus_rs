@@ -228,6 +228,27 @@ impl System {
             .map_or([0, 0, 0], |waku| waku.pixel(0))
     }
 
+    // 4279E4, 4267B0, 433400. Window 3 occupies one line at
+    // WINDOW_SUB_POS and has its own cursor and text storage.
+    pub(crate) fn toggle_sub_text(&mut self) {
+        self.mes_hide();
+        if let Some((main, [x, y, rows])) = self.suspended_message.take() {
+            self.mes = main;
+            self.game.ini.win_x = x;
+            self.game.ini.win_y = y;
+            self.game.ini.mes_y = rows;
+        } else {
+            let ini = &mut self.game.ini;
+            self.suspended_message = Some((
+                std::mem::take(&mut self.mes),
+                [ini.win_x, ini.win_y, ini.mes_y],
+            ));
+            [ini.win_x, ini.win_y] = ini.sub_pos;
+            ini.mes_y = 1;
+        }
+        self.mes_setup(self.mes.style);
+    }
+
     /// Rebuilds the window picture in `MESWINPDT`.
     pub fn mes_setup(&mut self, style: i32) {
         let redraw = self.mes.shown;
@@ -646,7 +667,12 @@ impl System {
         let ini = &self.game.ini;
         let (mes_x, mes_y, font_x, font_y, font_size) =
             (ini.mes_x, ini.mes_y, ini.font_x, ini.font_y, ini.font_size);
-        if self.mes.cur_x >= mes_x * 2 - 2 {
+        if self.suspended_message.is_some() {
+            if self.mes.cur_x >= mes_x * 2 {
+                self.mes.cur_x = 0;
+            }
+            self.mes.cur_y = 0;
+        } else if self.mes.cur_x >= mes_x * 2 - 2 {
             let wrap = self.mes.cur_x >= mes_x * 2 || !hangs_at_line_end(self.mes.char_at(0).0);
             if wrap {
                 let to = if special_indent != 0 {

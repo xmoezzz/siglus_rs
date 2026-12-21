@@ -63,6 +63,21 @@ pub enum Key {
 }
 
 impl Key {
+    fn scan_code(self) -> u8 {
+        match self {
+            Self::Enter => 0x1c,
+            Self::Escape => 1,
+            Self::Backspace => 0xe,
+            Self::Space => 0x39,
+            Self::Up => 0xc8,
+            Self::Down => 0xd0,
+            Self::Left => 0xcb,
+            Self::Right => 0xcd,
+            Self::PageUp => 0xc9,
+            Self::PageDown => 0xd1,
+        }
+    }
+
     /// The key codes recorded for `GetKeyInput`-style queries.
     fn code(self) -> u8 {
         match self {
@@ -163,8 +178,21 @@ struct Shake {
     offset: Option<(i32, i32)>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct AnimItem {
+    name: String,
+    animation: Rc<Avg32Animation>,
+    sheet: Rc<crate::buffer::PdtBuffer>,
+    offset: [i32; 2],
+    follow: Option<usize>,
+    original_scene: usize,
+    runner: EffectRunner,
+    once: bool,
+    voice: bool,
+    cue: Option<(i32, u64)>,
+    transition: Effect,
+    closing: bool,
+    resting: bool,
     seen: usize,
     stream: usize,
     frame: usize,
@@ -176,8 +204,7 @@ struct AnimItem {
 
 #[derive(Debug, Clone, Default)]
 struct Animation {
-    data: Option<Rc<Avg32Animation>>,
-    name: String,
+    lips: Option<crate::animation::LipTable>,
     single: Option<AnimItem>,
     multi: Vec<AnimItem>,
 }
@@ -225,7 +252,9 @@ pub struct System {
     pub skip_key: bool,
     pub skip_enabled: bool,
     pub skip_mode: bool,
+    pub ime_requested: Option<bool>,
     pub mes: MesWin,
+    pub(crate) suspended_message: Option<(MesWin, [i32; 3])>,
     pub sel: Selection,
     pub window_effect: Effect,
     window_runner: EffectRunner,
@@ -235,9 +264,15 @@ pub struct System {
     pub sound: Sound,
     pub cgm: CgMode,
     macros: Vec<MacroItem>,
+    snapshot: Option<crate::buffer::PdtBuffer>,
+    snapshot_depth: usize,
     pending_macro: Option<MacroItem>,
     pub names: [Vec<u8>; 26],
     pub menu_enabled: [bool; 32],
+    menu_values: [i32; 32],
+    pub(crate) scan_codes: [u8; 256],
+    pub(crate) history: crate::scenario_menu::History,
+    pub(crate) resume_menu: bool,
     pub title: Vec<u8>,
     pub window_title: String,
     pub slots: Vec<SlotSummary>,
@@ -397,7 +432,9 @@ impl System {
             skip_key: false,
             skip_enabled: true,
             skip_mode: false,
+            ime_requested: None,
             mes: MesWin::default(),
+            suspended_message: None,
             sel: Selection::default(),
             window_effect: Effect::default(),
             window_runner: EffectRunner::default(),
@@ -407,9 +444,19 @@ impl System {
             sound,
             cgm,
             macros: Vec::new(),
+            snapshot: None,
+            snapshot_depth: 0,
             pending_macro: None,
             names,
-            menu_enabled: [true; 32],
+            menu_enabled: std::array::from_fn(|i| {
+                game.ini.syscom.get(&i).is_none_or(|c| c.enabled)
+            }),
+            menu_values: std::array::from_fn(|i| {
+                i32::from(game.ini.syscom.get(&i).is_some_and(|c| c.enabled))
+            }),
+            scan_codes: [0; 256],
+            history: Default::default(),
+            resume_menu: false,
             title: Vec::new(),
             window_title: String::new(),
             slots: Vec::new(),
@@ -536,6 +583,9 @@ impl System {
 
     /// A mouse button release.
     pub fn mouse_up(&mut self, right: bool) {
+        if self.menu.is_none() {
+            self.skip_mode = false;
+        }
         if self.backlog_view.is_some() {
             crate::menu::backlog_click(self, right);
             return;
@@ -569,8 +619,22 @@ impl System {
         }
     }
 
-    /// A key press.
+    // Reads at 414FB0, 4150B0 and 431D70 test for 2 at the PC
+    // scan-code offsets. This bank is independent of the text input queue.
+    pub fn release_keys(&mut self) {
+        self.scan_codes.fill(0);
+    }
+
+    pub fn set_scan_code(&mut self, code: u8, down: bool) {
+        self.scan_codes[usize::from(code)] = if down { 2 } else { 0 };
+    }
+
+    pub fn key_up(&mut self, key: Key) {
+        self.set_scan_code(key.scan_code(), false);
+    }
+
     pub fn key_down(&mut self, key: Key) {
+        self.set_scan_code(key.scan_code(), true);
         if self.backlog_view.is_some() {
             crate::menu::backlog_key(self, key);
             return;
@@ -698,7 +762,7 @@ impl System {
 
     /// Whether fast-forward is active.
     pub fn check_skip(&self) -> bool {
-        (self.skip_key || self.skip_mode) && self.skip_enabled
+        self.skip_mode || (self.skip_key && self.skip_enabled)
     }
 
     // ---- files ---------------------------------------------------------------------
@@ -742,8 +806,63 @@ impl System {
         self.macros.len() as i32
     }
 
+    // 422360 / 422490 / 422380. Padding records occupy real save slots.
+    // A run of >=32 overwrites the whole history in bounded work.
+    pub(crate) fn edit_macros(&mut self, op: u8, count: i32) {
+        let n = count.max(0) as usize;
+        match op {
+            0x30 => self.macros.clear(),
+            0x31 => self.macros.truncate(self.macros.len().saturating_sub(n)),
+            0x32 => {
+                for _ in 0..n.min(savedata::MAX_MACROS) {
+                    self.stack_macro(MacroItem::new(999));
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // 42C3A0 keeps the original RGB copy independently of the script PDTs.
+    pub(crate) fn remember_picture(&mut self) {
+        self.snapshot = Some(self.gfx.display().clone());
+        self.snapshot_depth = self.macros.len();
+        let mut item = MacroItem::new(0xaa);
+        item.args[26] = self.snapshot_depth as i32;
+        self.stack_macro(item);
+    }
+
+    pub(crate) fn restore_picture(&mut self) -> bool {
+        self.macros.truncate(self.snapshot_depth);
+        if let Some(buffer) = self.snapshot.take() {
+            self.gfx.set(1, Some(buffer));
+            return true;
+        }
+        false
+    }
+
+    fn composite_picture(&mut self, name: &[u8]) {
+        if !Self::is_working_name(name) {
+            let Some(image) = self.load_named(&nls::decode(name)) else {
+                return;
+            };
+            self.gfx.load_file(Some(&image), 3);
+        }
+        self.gfx.mask_copy(Rect::full(), 3, 0, 0, 1, 0);
+    }
+
+    pub(crate) fn overlay_picture(&mut self, name: &[u8], effect: &Effect) {
+        self.macros.truncate(self.snapshot_depth.saturating_add(1));
+        if let Some(buffer) = self.snapshot.as_ref() {
+            self.gfx.set(1, Some(buffer.clone()));
+        }
+        self.composite_picture(name);
+        self.record_picture(0xac, name, effect);
+    }
+
     /// Rebuilds the screen from the recorded draws.
     fn redraw_macros(&mut self) {
+        self.snapshot = None;
+        self.snapshot_depth = 0;
         for item in self.macros.clone() {
             let a = &item.args;
             let file = |index: usize| {
@@ -753,6 +872,17 @@ impl System {
                     .unwrap_or_default()
             };
             match item.cmd {
+                0xaa => {
+                    self.snapshot_depth = a[26].clamp(0, savedata::MAX_MACROS as i32) as usize;
+                    self.snapshot = Some(self.gfx.display().clone());
+                }
+                0xac => {
+                    if let Some(name) = item.files.first() {
+                        self.composite_picture(name);
+                        self.gfx
+                            .copy(Rect::new(a[0], a[1], a[2], a[3]), 1, a[4], a[5], 0, 0);
+                    }
+                }
                 0x00 => {
                     let image = self.load_named(&file(0));
                     self.gfx.load_file(image.as_ref(), 1);
@@ -904,8 +1034,12 @@ impl System {
     /// Loads the picture into buffer 1; the caller then
     /// runs `effect` to reveal it.
     pub fn snr_load_effect(&mut self, name: &[u8], effect: &Effect) {
-        let text = nls::decode(name);
-        let mut item = MacroItem::new(0x00);
+        self.record_picture(0x00, name, effect);
+        self.load_work_picture(name);
+    }
+
+    fn record_picture(&mut self, cmd: i32, name: &[u8], effect: &Effect) {
+        let mut item = MacroItem::new(cmd);
         item.files.push(name.to_vec());
         item.args[..15].copy_from_slice(&[
             effect.sx1,
@@ -925,6 +1059,13 @@ impl System {
             effect.arg6,
         ]);
         self.stack_macro(item);
+    }
+
+    pub(crate) fn load_work_picture(&mut self, name: &[u8]) {
+        if Self::is_working_name(name) {
+            return;
+        }
+        let text = nls::decode(name);
         let image = self.load_named(&text);
         if image.is_some() || Self::is_working_name(name) {
             self.gfx.load_file(image.as_ref(), 1);
@@ -1173,7 +1314,18 @@ impl System {
 
     // ---- animation ----------------------------------------------------------------------
 
-    fn open_animation(&mut self, name: &str) -> Option<Rc<Avg32Animation>> {
+    fn open_animation(
+        &mut self,
+        name: &str,
+    ) -> Option<(Rc<Avg32Animation>, Rc<crate::buffer::PdtBuffer>)> {
+        if let Some(item) = self
+            .anim
+            .multi
+            .iter()
+            .find(|i| i.name.eq_ignore_ascii_case(name))
+        {
+            return Some((item.animation.clone(), item.sheet.clone()));
+        }
         let animation = match self
             .game
             .resources
@@ -1191,169 +1343,242 @@ impl System {
         let image = self.load_named(&source);
         if image.is_some() || Self::is_working_name(source.as_bytes()) {
             self.gfx.load_file(image.as_ref(), ANMPDT as i32);
+        } else {
+            self.warn(format!("ANM missing sheet {source}"));
+            return None;
         }
-        Some(animation)
+        Some((animation, Rc::new(self.gfx.take(ANMPDT)?)))
     }
 
-    fn anim_item(animation: &Avg32Animation, seen: usize, now: u64) -> Option<AnimItem> {
-        let end_stream = animation.scene_stream_count(seen).ok()?;
-        let frames = animation.stream_frames(seen, 0).unwrap_or_default();
-        Some(AnimItem {
+    // 402740, 4026D0 and StartAddress at 401A90. Share the source
+    // pixels, never the mutable cursor or destination translation.
+    pub(crate) fn animation_track(
+        &mut self,
+        name: &str,
+        scene: i32,
+        offset: [i32; 2],
+        mode: u8,
+        follow: Option<i32>,
+    ) -> bool {
+        if mode != 0x10 && mode != 0x16 && self.anim.multi.len() >= 16 {
+            self.warn("ANM: all 16 animation slots occupied");
+            return false;
+        }
+        let Some((animation, sheet)) = self.open_animation(name) else {
+            return false;
+        };
+        let seen = scene as usize;
+        let count = animation.scene_stream_count(seen).unwrap_or(0);
+        if count == 0
+            || follow.is_some_and(|s| animation.scene_stream_count(s as usize).unwrap_or(0) == 0)
+        {
+            self.warn(format!(
+                "ANM {name}: invalid scene {scene} or successor {follow:?}"
+            ));
+            return false;
+        }
+        let Ok(frames) = animation.stream_frames(seen, 0) else {
+            self.warn(format!("ANM {name}: invalid stream"));
+            return false;
+        };
+        let item = AnimItem {
+            name: name.to_owned(),
+            animation,
+            sheet,
+            offset,
             seen,
+            follow: follow.map(|s| s as usize),
+            original_scene: seen,
+            runner: EffectRunner::default(),
+            once: matches!(mode, 0x10 | 0x16 | 0x11 | 0x17),
+            voice: matches!(mode, 0x30 | 0x1a),
+            cue: None,
+            transition: Effect::default(),
+            resting: false,
+            closing: false,
             stream: 0,
             frame: 0,
-            end_stream,
+            end_stream: count,
             frames,
-            prev_time: now,
+            prev_time: self.now(),
             wait: 0,
-        })
-    }
-
-    /// Starts a single animation.
-    pub fn animation_setup(&mut self, name: &str, seen: i32) -> bool {
-        let Some(animation) = self.open_animation(name) else {
-            self.anim.data = None;
-            return false;
         };
-        let now = self.now();
-        let Some(item) = Self::anim_item(&animation, seen.max(0) as usize, now) else {
-            return false;
-        };
-        self.anim.single = Some(item);
-        self.anim.data = Some(animation);
-        self.anim.name = name.to_owned();
+        if matches!(mode, 0x10 | 0x16) {
+            self.anim.single = Some(item);
+        } else {
+            self.anim.multi.push(item);
+        }
         true
     }
 
-    /// Advances an animation item; `false` once a single-shot item finishes.
-    fn anim_advance(
-        item: &mut AnimItem,
-        animation: &Avg32Animation,
-        now: u64,
-        looping: bool,
-    ) -> Option<crate::animation::AnimationCell> {
+    pub fn animation_setup(&mut self, name: &str, seen: i32) -> bool {
+        self.animation_track(name, seen, [0, 0], 0x10, None)
+    }
+
+    fn step_animation(&mut self, item: &mut AnimItem, single: bool) -> bool {
+        let now = self.now();
+        if item.transition.active() {
+            std::mem::swap(&mut self.effect_runner, &mut item.runner);
+            self.run_effect(&mut item.transition);
+            std::mem::swap(&mut self.effect_runner, &mut item.runner);
+            if item.transition.active() {
+                return true;
+            }
+        }
+        if now.saturating_sub(item.prev_time) < item.wait && !(single && self.check_skip()) {
+            return true;
+        }
+        let mouth_open = if item.voice {
+            let Some((id, start)) = item.cue else {
+                return !item.closing;
+            };
+            self.anim
+                .lips
+                .as_ref()
+                .is_some_and(|t| t.open(id, now.saturating_sub(start)))
+        } else {
+            true
+        };
+        if !mouth_open {
+            if item.resting {
+                return true;
+            }
+            item.resting = true;
+            item.frame = item.frames.len().saturating_sub(1);
+        } else if item.resting {
+            item.resting = false;
+            item.frame = 0;
+        }
         if item.frame >= item.frames.len() {
+            if item.closing {
+                return false;
+            }
             item.frame = 0;
             item.stream += 1;
             if item.stream >= item.end_stream {
-                if !looping {
-                    return None;
+                if item.once {
+                    return false;
                 }
                 item.stream = 0;
+                if let Some(next) = item.follow.take() {
+                    item.seen = next;
+                    item.end_stream = item.animation.scene_stream_count(next).unwrap_or(0);
+                }
             }
-            item.frames = animation
-                .stream_frames(item.seen, item.stream)
-                .unwrap_or_default();
+            let Ok(frames) = item.animation.stream_frames(item.seen, item.stream) else {
+                self.warn(format!("ANM {}: invalid stream", item.name));
+                return false;
+            };
+            item.frames = frames;
         }
-        let _ = now;
-        let cell = item.frames.get(item.frame).copied();
-        item.frame += 1;
-        cell.or(Some(crate::animation::AnimationCell {
-            source_rect: [0, 0, -1, -1],
-            destination: [0, 0],
-            wait_microseconds: 0,
-        }))
-    }
-
-    /// `true` once the animation has finished.
-    pub fn animation_exec(&mut self) -> bool {
-        let Some(animation) = self.anim.data.clone() else {
-            return true;
-        };
-        let Some(mut item) = self.anim.single.take() else {
-            return true;
-        };
-        let now = self.now();
-        if now.saturating_sub(item.prev_time) < item.wait && !self.check_skip() {
-            self.anim.single = Some(item);
+        let Some(cell) = item.frames.get(item.frame) else {
+            self.warn(format!("ANM {}: empty stream", item.name));
             return false;
+        };
+        item.frame += 1;
+        item.prev_time = now;
+        // Native +56 is compared directly to timeGetTime (milliseconds).
+        item.wait = u64::from(cell.wait_microseconds);
+        let [x, y, x2, y2] = cell.source_rect;
+        if [x, y, x2, y2] == [0; 4] {
+            return true;
         }
-        item.prev_time += item.wait;
-        if item.prev_time + 1000 < now {
-            item.prev_time = now;
-        }
-        match Self::anim_advance(&mut item, &animation, now, false) {
-            None => {
-                self.anim.data = None;
-                true
+        let dx = cell.destination[0].saturating_add(item.offset[0]);
+        let dy = cell.destination[1].saturating_add(item.offset[1]);
+        if (0..640).contains(&x)
+            && (x..640).contains(&x2)
+            && (0..480).contains(&y)
+            && (y..480).contains(&y2)
+            && (-640..640).contains(&dx)
+            && (-480..480).contains(&dy)
+        {
+            // 401A90 clears the effect for ordinary background loops.
+            // Blocking and asynchronous one-shot cels retain it (4011D0).
+            let [interval, cmd, mask, fade, a3, a4, step, a5] = cell.effect_words;
+            if item.once && cmd != 0 {
+                self.gfx.set(ANMPDT, Some((*item.sheet).clone()));
+                if cmd == 2 {
+                    if mask != 0 {
+                        self.gfx.copy_with_mask(
+                            Rect::new(x, y, x2, y2),
+                            ANMPDT as i32,
+                            dx,
+                            dy,
+                            0,
+                            fade,
+                        );
+                    } else {
+                        self.gfx
+                            .copy_rgb(Rect::new(x, y, x2, y2), ANMPDT as i32, dx, dy, 0);
+                    }
+                } else {
+                    let mut fx = Effect::from_sel(&[
+                        x, y, x2, y2, dx, dy, interval, cmd, mask, fade, a3, a4, step, a5,
+                    ]);
+                    fx.srcpdt = ANMPDT as i32;
+                    fx.prevtime = now.saturating_sub(u64::from(fx.steptime));
+                    std::mem::swap(&mut self.effect_runner, &mut item.runner);
+                    self.run_effect(&mut fx);
+                    std::mem::swap(&mut self.effect_runner, &mut item.runner);
+                    item.transition = fx;
+                }
+                return true;
             }
-            Some(cell) => {
-                item.wait = u64::from(cell.wait_microseconds);
-                self.draw_cell(cell);
-                self.anim.single = Some(item);
-                false
-            }
-        }
-    }
-
-    fn draw_cell(&mut self, cell: crate::animation::AnimationCell) {
-        let [x1, y1, x2, y2] = cell.source_rect;
-        if x2 >= x1 && y2 >= y1 {
-            self.gfx.copy(
-                Rect::new(x1, y1, x2, y2),
-                ANMPDT as i32,
-                cell.destination[0],
-                cell.destination[1],
-                0,
+            self.gfx.stretch_from(
+                &item.sheet,
+                Rect::new(x, y, x2, y2),
+                Rect::new(dx, dy, dx + x2 - x, dy + y2 - y),
                 0,
             );
         }
+        true
     }
 
-    /// Starts a multi-stream animation.
-    pub fn multi_animation_setup(&mut self, name: &str, seen: i32) {
-        let seen = seen.max(0) as usize;
-        if self.anim.multi.iter().any(|item| item.seen == seen) {
-            return;
-        }
-        if !self.anim.name.eq_ignore_ascii_case(name) {
-            self.anim.data = None;
-        }
-        if self.anim.data.is_none() {
-            let Some(animation) = self.open_animation(name) else {
-                return;
-            };
-            self.anim.data = Some(animation);
-            self.anim.multi.clear();
-            self.anim.name = name.to_owned();
-        }
-        let now = self.now();
-        let animation = self.anim.data.clone().expect("opened above");
-        if self.anim.multi.len() < 64 {
-            if let Some(item) = Self::anim_item(&animation, seen, now) {
-                self.anim.multi.push(item);
-            }
-        }
-    }
-
-    /// Advances the multi-stream animation.
-    pub fn multi_animation_exec(&mut self) {
-        let Some(animation) = self.anim.data.clone() else {
-            return;
+    pub fn animation_exec(&mut self) -> bool {
+        let Some(mut item) = self.anim.single.take() else {
+            return true;
         };
-        let now = self.now();
-        let mut items = std::mem::take(&mut self.anim.multi);
-        for item in &mut items {
-            if now.saturating_sub(item.prev_time) < item.wait {
-                continue;
-            }
-            item.prev_time = now;
-            if let Some(cell) = Self::anim_advance(item, &animation, now, true) {
-                item.wait = u64::from(cell.wait_microseconds);
-                self.draw_cell(cell);
-            }
+        if !self.step_animation(&mut item, true) {
+            return true;
         }
+        self.anim.single = Some(item);
+        false
+    }
+
+    pub fn multi_animation_setup(&mut self, name: &str, seen: i32) {
+        self.animation_track(name, seen, [0, 0], 0x12, None);
+    }
+
+    pub fn multi_animation_exec(&mut self) {
+        let mut items = std::mem::take(&mut self.anim.multi);
+        items.retain_mut(|item| self.step_animation(item, false));
         self.anim.multi = items;
     }
 
     pub fn multi_animation_clear(&mut self) {
-        self.anim.data = None;
-        self.anim.name.clear();
         self.anim.multi.clear();
     }
-
     pub fn multi_animation_stop(&mut self, seen: i32) {
-        self.anim.multi.retain(|item| item.seen as i32 != seen);
+        self.anim.multi.retain(|i| i.seen != seen as usize);
+    }
+    pub(crate) fn waiting_for_stop(&self) -> bool {
+        self.anim.multi.iter().any(|i| i.closing)
+    }
+
+    pub(crate) fn stop_tracks(&mut self, target: Option<(&str, i32)>, force: bool) {
+        // 402220 / 4022E0 pick the first matching slot. The queued
+        // successor only changes the worker's local scene (401A90).
+        let mut found = false;
+        self.anim.multi.retain_mut(|i| {
+            if target
+                .is_some_and(|(name, s)| found || name != i.name || i.original_scene != s as usize)
+            {
+                return true;
+            }
+            found = true;
+            i.closing = true;
+            !force && !i.voice && i.animation.finish_stream_on_stop(i.seen, i.stream)
+        });
     }
 
     // ---- names / titles -------------------------------------------------------------
@@ -1410,6 +1635,9 @@ impl System {
     // ---- menus -------------------------------------------------------------------------
 
     pub fn open_context_menu(&mut self) {
+        if self.ini().value("SYSCOM") != 0 {
+            return;
+        }
         self.refresh_slots();
         self.menu = Some(MenuState::context(self));
     }
@@ -1421,11 +1649,23 @@ impl System {
     }
 
     pub fn menu_enable(&mut self, item: i32, enabled: bool) {
+        self.set_menu_value(item, i32::from(enabled));
+    }
+
+    pub(crate) fn menu_value(&self, item: i32) -> i32 {
+        self.menu_values.get(item as usize).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn set_menu_value(&mut self, item: i32, value: i32) {
         if let Some(slot) = usize::try_from(item)
             .ok()
             .and_then(|item| self.menu_enabled.get_mut(item))
         {
-            *slot = enabled;
+            *slot = value != 0;
+            self.menu_values[item as usize] = value;
+            if let Some(entry) = self.game.ini.syscom.get_mut(&(item as usize)) {
+                entry.enabled = value != 0;
+            }
         }
     }
 
@@ -1512,11 +1752,13 @@ impl System {
                 minute: time % 100,
                 title: self.title.clone(),
             },
+            history: self.history.clone(),
             year: self.date_time(3),
             seen,
             position,
             bgm: nls::encode(self.sound.current_bgm()),
             stack: self.flags.saved_stack().to_vec(),
+            caller_menus: self.flags.saved_stack.menus.clone(),
             macros: self.macros.clone(),
             window_style_force: self.mes.style_force,
             ..SlotData::default()
@@ -1538,8 +1780,40 @@ impl System {
     /// Loads a slot (0-based): restores variables and schedules
     /// the screen rebuild; returns the resume point.
     pub fn load(&mut self, slot: i32) -> Option<(i32, i32)> {
+        let mut data =
+            savedata::load_slot(&self.save_path, self.version, usize::try_from(slot).ok()?)?;
+        // Inspect the referenced script before changing any live flags.
+        if self.version == 1613 {
+            let bytes = self.game.read_seen(data.seen).ok()?;
+            let header = crate::scene::Avg32SceneHeader::parse(&bytes).ok()?;
+            let active = data.history.active;
+            if !data.history.enter(data.seen, header.retain_progress) {
+                return None;
+            }
+            data.history.active = active;
+            let progress = data.history.record();
+            let base = if let Some((m, s)) = active {
+                *header
+                    .menus
+                    .get(m)?
+                    .submenus
+                    .get(s)?
+                    .starts
+                    .get(usize::from(progress.blocks[m][s]))?
+            } else {
+                *header.main_blocks.get(usize::from(progress.main))?
+            };
+            let origin = header
+                .code_offset
+                .checked_add(usize::try_from(base).ok()?)?;
+            let length =
+                i32::from_le_bytes(bytes.get(origin.checked_sub(4)?..origin)?.try_into().ok()?);
+            let pc = usize::try_from(data.position).ok()?;
+            if origin.checked_add(pc)? >= bytes.len() || (length > 1 && data.position >= length) {
+                return None;
+            }
+        }
         self.save_global_flags();
-        let data = savedata::load_slot(&self.save_path, self.version, usize::try_from(slot).ok()?)?;
         for (index, value) in data.values.iter().enumerate() {
             self.flags.set_value(index as i32, *value);
         }
@@ -1549,7 +1823,9 @@ impl System {
         for (index, string) in data.strings.iter().enumerate() {
             self.flags.set_string(index as i32, string);
         }
-        self.flags.restore_stack(data.stack.clone());
+        self.history = data.history;
+        self.resume_menu = self.version == 1613;
+        self.flags.restore_frames(data.stack, data.caller_menus);
         self.macros = data.macros.clone();
         self.mes.style_force = data.window_style_force;
         self.loading = Some(Loading {
@@ -1636,6 +1912,36 @@ impl System {
     }
 
     pub fn koe_play(&mut self, id: i32) {
+        self.koe_play_target(id, -1);
+    }
+    pub(crate) fn koe_play_target(&mut self, id: i32, target: i32) {
+        let name = &self.game.ini.koe_anm_file;
+        if self.anim.lips.is_none() && !name.is_empty() && self.anim.multi.iter().any(|i| i.voice) {
+            let kind = std::path::Path::new(name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("***");
+            match self
+                .game
+                .resources
+                .read(kind, name)
+                .and_then(crate::animation::LipTable::parse)
+            {
+                Ok(table) => self.anim.lips = Some(table),
+                Err(e) => self.warn(format!("KOEANM {name}: {e:#}")),
+            }
+        }
+        let now = self.now();
+        if self.anim.lips.as_ref().is_some_and(|t| t.has(id)) {
+            if let Some(i) = self
+                .anim
+                .multi
+                .iter_mut()
+                .find(|i| i.voice && (target < 0 || i.seen == target as usize))
+            {
+                i.cue = Some((id, now));
+            }
+        }
         self.last_voice = Some(id);
         let version = self.version;
         self.sound.koe_play(&self.game.ini, version, id);
@@ -1684,6 +1990,9 @@ impl System {
     /// load).
     pub fn reset(&mut self) {
         self.anim = Animation::default();
+        if self.suspended_message.is_some() {
+            self.toggle_sub_text();
+        }
         self.mes.reset();
         self.sel = Selection::default();
         self.skip_enabled = true;

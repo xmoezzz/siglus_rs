@@ -36,18 +36,34 @@ struct Ending {
 #[derive(Debug, Default)]
 struct MenuState {
     cur: i32,
-    cur_sub: i32,
-    bit: u8,
-    bit_count: u8,
-    sub_bit: u8,
-    sub_bit_count: u8,
-    sub_count: [[u8; 8]; 8],
+    active: Option<(usize, usize, usize)>,
+    main: usize,
     start: i32,
-    loopback: i32,
+    main_done: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Hook {
+    Init,
+    Exit(i32),
+    EntryCommon,
+    Common,
+}
+
+/// Run each header script through the normal cooperative decoder, keeping
+/// the interrupted script's address space for jumps and return PCs.
+#[derive(Debug)]
+struct SuspendedBlock {
+    hook: Hook,
+    end: usize,
+    pos: i32,
+    base: i32,
 }
 
 #[derive(Debug)]
 pub struct Scenario {
+    pending_hook: Option<Hook>,
+    suspended: Option<SuspendedBlock>,
     pub seen: i32,
     data: Vec<u8>,
     code_offset: usize,
@@ -58,6 +74,8 @@ pub struct Scenario {
     jump_base: i32,
     pub last_save_seen: i32,
     pub last_save_pos: i32,
+    probe: Option<(u8, i32, u64)>,
+    picture_ready: u64,
     wait_cmd: u8,
     wait_base: u64,
     wait_time: u64,
@@ -85,7 +103,9 @@ pub struct Scenario {
     ending: Ending,
     pub effect: Effect,
     auto_mode_count: i32,
-    movie: Option<(MoviePlayer, bool)>,
+    movie: Option<MoviePlayer>,
+    restore: Option<(Rect, crate::buffer::PdtBuffer)>,
+    mpeg: Option<crate::mpeg::MpegPlayer>,
     name_wait: bool,
     menu_wait: bool,
 }
@@ -139,6 +159,8 @@ impl Scenario {
     pub fn new(sys: &mut System, seen: i32) -> Self {
         let mut scenario = Self {
             seen: -1,
+            pending_hook: None,
+            suspended: None,
             data: Vec::new(),
             code_offset: 0,
             pos: 0,
@@ -148,6 +170,8 @@ impl Scenario {
             jump_base: 0,
             last_save_seen: seen,
             last_save_pos: 0,
+            probe: None,
+            picture_ready: 0,
             wait_cmd: 0,
             wait_base: 0,
             wait_time: 0,
@@ -176,6 +200,8 @@ impl Scenario {
             effect: Effect::default(),
             auto_mode_count: -1,
             movie: None,
+            restore: None,
+            mpeg: None,
             name_wait: false,
             menu_wait: false,
         };
@@ -183,19 +209,39 @@ impl Scenario {
             sys.warn(format!("scene SEEN{seen:03}.TXT could not be opened"));
             sys.running = false;
         }
-        scenario.pos = 0;
         scenario
     }
 
     /// Resume at `(seen, pos)` (load / return to menu).
     pub fn reset(&mut self, sys: &mut System, seen: i32, pos: i32) {
+        let restoring = std::mem::take(&mut sys.resume_menu);
+        let resume = restoring.then_some(sys.history.active).flatten();
+        if !restoring && self.seen >= 0 {
+            sys.history = Default::default();
+        }
         if !self.change_seen(sys, seen) {
             sys.running = false;
+            return;
         }
-        self.pos = pos;
+        if restoring {
+            self.pending_hook = Some(Hook::Common);
+        }
+        if let Some((m, s)) = resume {
+            if !self.select_block(sys, m, s) {
+                sys.running = false;
+                return;
+            }
+        }
+        self.pos = if restoring {
+            self.jump_base.saturating_add(pos)
+        } else {
+            pos
+        };
         self.cmd = 0;
         self.last_save_seen = self.seen;
         self.last_save_pos = self.pos;
+        self.probe = None;
+        self.picture_ready = 0;
         self.wait_cmd = 0;
         self.effect = Effect::default();
         self.fade_cmd = 0;
@@ -211,7 +257,9 @@ impl Scenario {
         self.auto_mode_count = -1;
         self.sound_wait = 0;
         self.flash_count = 0;
-        self.movie = None;
+        self.close_movie(sys);
+        self.close_mpeg(sys);
+        sys.multi_animation_clear();
         self.name_wait = false;
         self.menu_wait = false;
     }
@@ -221,7 +269,11 @@ impl Scenario {
     }
 
     fn code(&self) -> &[u8] {
-        &self.data[self.code_offset.min(self.data.len())..]
+        let end = self
+            .suspended
+            .as_ref()
+            .map_or(self.data.len(), |block| block.end);
+        &self.data[self.code_offset.min(end)..end]
     }
 
     fn peek(&self) -> u8 {
@@ -512,24 +564,25 @@ impl Scenario {
         self.pos = target + self.jump_base;
     }
 
+    // 429CCA stores five words for a scene call. Local gosubs
+    // save only a PC relative to the current script block (427A59).
+    fn push_return(&self, sys: &mut System, scene_call: bool) -> bool {
+        let pc = if sys.version == 1613 {
+            self.pos - self.jump_base
+        } else {
+            self.pos
+        };
+        let menu = if scene_call { sys.history.active } else { None };
+        if !sys.flags.push_frame(self.seen, pc, menu) {
+            sys.warn("gosub stack overflow".to_owned());
+            sys.running = false;
+            return false;
+        }
+        true
+    }
+
     /// Switches to another scene.
     pub fn change_seen(&mut self, sys: &mut System, seen: i32) -> bool {
-        if self.seen == seen && !self.data.is_empty() {
-            if self
-                .header
-                .as_ref()
-                .is_some_and(|header| !header.menus.is_empty())
-            {
-                self.pos = self.menu.loopback;
-                self.menu.loopback = self.menu.loopback + self.int_at(self.menu.loopback - 4) + 4;
-                self.menu.start = self.pos + self.int_at(self.pos - 4) - 1;
-                self.jump_base = self.pos;
-            } else {
-                self.pos = 0;
-            }
-            sys.mouse.disable_popup();
-            return true;
-        }
         let bytes = match sys.game.read_seen(seen) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -544,31 +597,108 @@ impl Scenario {
                 return false;
             }
         };
+        if !sys.history.enter(seen, header.retain_progress) {
+            sys.warn("scenario menu table exhausted".to_owned());
+            return false;
+        }
+        self.pending_hook = Some(Hook::Init);
+        self.suspended = None;
         self.code_offset = header.code_offset;
-        self.menu = MenuState {
-            cur: -1,
-            bit: 1,
-            sub_bit: 1,
-            start: header.menu_start,
-            loopback: header.loopback,
-            ..MenuState::default()
-        };
         self.header = Some(header);
         self.data = bytes;
         self.seen = seen;
-        self.jump_base = 0;
-        self.pos = 0;
+        self.select_main(sys, usize::from(sys.history.record().main));
         sys.mouse.disable_popup();
         true
     }
 
+    fn select_main(&mut self, sys: &mut System, main: usize) {
+        let header = self.header.as_ref().unwrap();
+        let base = header.main_blocks.get(main).copied();
+        self.jump_base = base.unwrap_or(header.menu_start).max(0);
+        sys.history.base = self.jump_base;
+        self.pos = self.jump_base;
+        let start = if self.jump_base > 0 && base.is_some() {
+            self.pos + self.int_at(self.pos - 4) - 1
+        } else {
+            header.menu_start
+        };
+        self.menu = MenuState {
+            cur: -1,
+            main,
+            start,
+            main_done: base.is_none(),
+            ..Default::default()
+        };
+    }
+
+    // 42A2E0 runs init only on fresh entry, common on both entry and
+    // resume, and common again after a normally completed block.
+    fn start_hook(&mut self, hook: Hook, sys: &mut System) {
+        let index = match hook {
+            Hook::Init => 0,
+            Hook::Exit(_) => 1,
+            Hook::EntryCommon | Hook::Common => 2,
+        };
+        let [start, end] = {
+            let range = &self.header.as_ref().unwrap().preambles[index];
+            [range.start, range.end]
+        };
+        if start == end || self.data[start] == 0 {
+            self.finish_hook(hook, sys);
+            return;
+        }
+        self.suspended = Some(SuspendedBlock {
+            hook,
+            end,
+            pos: self.pos,
+            base: self.jump_base,
+        });
+        self.pos = 0;
+        self.jump_base = 0;
+        self.code_offset = start;
+    }
+
+    fn finish_hook(&mut self, hook: Hook, sys: &mut System) {
+        match hook {
+            Hook::Init => self.pending_hook = Some(Hook::EntryCommon),
+            Hook::EntryCommon => {
+                // Init/common may choose a different main repetition with 2C:01.
+                let main = usize::from(sys.history.record().main);
+                if main != self.menu.main {
+                    self.select_main(sys, main);
+                }
+            }
+            Hook::Common => {}
+            Hook::Exit(target) => self.transfer(sys, target),
+        }
+    }
+
+    fn transfer(&mut self, sys: &mut System, target: i32) {
+        if target == 999 || !self.change_seen(sys, target) {
+            sys.running = false;
+        } else {
+            self.save_point(sys);
+        }
+    }
+
     /// One frame's worth of decoding.
     pub fn run(&mut self, sys: &mut System) {
+        // Native workers advance while messages and timed waits are active.
+        // Join a graceful stop without blocking the window or spinning.
+        if self.multi_anm != 0 {
+            sys.multi_animation_exec();
+            if sys.waiting_for_stop() {
+                return;
+            }
+        }
         for _ in 0..100_000 {
             if !sys.running {
                 return;
             }
-            let end = if sys.window_in_effect() {
+            let end = if sys.now() < self.picture_ready {
+                true
+            } else if sys.window_in_effect() {
                 true
             } else if self.effect.active() {
                 let mut effect = self.effect;
@@ -579,11 +709,9 @@ impl Scenario {
                 self.print_message(sys);
                 !sys.check_skip()
             } else {
-                if self.multi_anm != 0
-                    && self.cmd != 0x13
-                    && (self.multi_anm == 1 || sys.sound.koe_playing())
-                {
-                    sys.multi_animation_exec();
+                if let Some(hook) = self.pending_hook.take() {
+                    self.start_hook(hook, sys);
+                    continue;
                 }
                 if self.cmd == 0 {
                     if self.pos < 0 || self.pos as usize >= self.code().len() {
@@ -653,17 +781,28 @@ impl Scenario {
                 self.cmd = 0;
                 false
             }
-            0x06 | 0x1a | 0x22..=0x29 | 0x65 => {
+            // 427476 consumes a compact value even though the result is discarded.
+            0x06 => {
+                self.value(sys);
+                self.cmd = 0;
+                false
+            }
+            0x22..=0x29 => {
+                self.cmd = 0;
+                false
+            }
+            0x1a => {
+                sys.toggle_sub_text();
+                self.cmd = 0;
+                false
+            }
+            0x65 => {
+                sys.mes_hide();
+                self.draw_grid(sys);
                 self.cmd = 0;
                 true
             }
-            0x08 => {
-                if matches!(self.byte(), 0x10 | 0x11) {
-                    self.value(sys);
-                }
-                self.cmd = 0;
-                true
-            }
+            0x08 => self.input_snapshot(sys),
             0x0b => self.graphics_load(sys),
             0x0c => self.animation(sys),
             0x0e => self.sound(sys),
@@ -681,13 +820,24 @@ impl Scenario {
             0x16 => {
                 let subcommand = self.byte();
                 let target = self.value(sys);
-                if subcommand != 1 {
-                    sys.flags.push_stack(self.seen, self.pos);
-                }
-                if !self.change_seen(sys, target) {
+                if self.suspended.is_some() {
+                    sys.warn("scene transfer inside a header script".to_owned());
                     sys.running = false;
+                    return true;
                 }
-                self.save_point(sys);
+                if subcommand != 1 {
+                    if !self.push_return(sys, true) {
+                        return true;
+                    }
+                } else if !sys.history.record().retain {
+                    sys.history.clear(Some(self.seen));
+                }
+                // 42AD53 excludes termination (999), load (1000+) and return (2000).
+                if (0..999).contains(&target) {
+                    self.pending_hook = Some(Hook::Exit(target));
+                } else {
+                    self.transfer(sys, target);
+                }
                 self.cmd = 0;
                 false
             }
@@ -717,7 +867,9 @@ impl Scenario {
             0x19 => self.wait(sys),
             0x1b => {
                 let target = self.int();
-                sys.flags.push_stack(self.seen, self.pos);
+                if !self.push_return(sys, false) {
+                    return true;
+                }
                 self.jump(target);
                 self.cmd = 0;
                 false
@@ -741,7 +893,9 @@ impl Scenario {
                 }
                 if let Some(target) = target {
                     if self.cmd == 0x1d {
-                        sys.flags.push_stack(self.seen, self.pos);
+                        if !self.push_return(sys, false) {
+                            return true;
+                        }
                     }
                     self.jump(target);
                 }
@@ -750,25 +904,35 @@ impl Scenario {
             }
             0x20 => {
                 match self.byte() {
-                    0x01 => {
-                        if let Some((seen, pos)) = sys.flags.pop_stack() {
-                            if seen != self.seen && !self.change_seen(sys, seen) {
-                                sys.running = false;
+                    mode @ (1 | 2) => {
+                        if let Some((seen, pos, menu)) = sys.flags.pop_frame() {
+                            if mode == 2 || seen != self.seen {
+                                if !sys.history.record().retain {
+                                    sys.history.clear(Some(self.seen));
+                                }
+                                if !self.change_seen(sys, seen)
+                                    || menu.is_some_and(|(m, s)| !self.select_block(sys, m, s))
+                                {
+                                    sys.running = false;
+                                    return true;
+                                }
                             }
-                            self.pos = pos;
-                        }
-                    }
-                    0x02 => {
-                        if let Some((seen, pos)) = sys.flags.pop_stack() {
-                            if !self.change_seen(sys, seen) {
-                                sys.running = false;
+                            if sys.version == 1613 {
+                                self.jump(pos);
+                            } else {
+                                self.pos = pos;
                             }
-                            self.pos = pos;
-                            self.save_point(sys);
+                            if mode == 2 {
+                                self.pending_hook = Some(Hook::Common);
+                                self.save_point(sys);
+                            }
                         }
                     }
                     0x03 => {
                         sys.flags.pop_stack();
+                    }
+                    0x04 => {
+                        self.push_return(sys, false);
                     }
                     0x06 => sys.flags.clear_stack(),
                     other => sys.warn(format!("return subcommand {other:#04x}")),
@@ -777,9 +941,9 @@ impl Scenario {
                 false
             }
             0x2c..=0x31 => {
-                self.legacy(sys);
+                self.menu_command(sys);
                 self.cmd = 0;
-                true
+                false
             }
             0x37 | 0x39 | 0x3b..=0x43 | 0x49..=0x51 | 0x56 | 0x57 => {
                 self.variable(sys);
@@ -864,12 +1028,20 @@ impl Scenario {
                     0x01 => {
                         let rect = self.rect(sys);
                         let buffer = self.value(sys);
+                        if sys.version == 1613 {
+                            sys.gfx.discard_region();
+                        }
                         sys.gfx.get_region(rect, buffer);
                     }
                     0x02 => {
                         let (x, y) = (self.value(sys), self.value(sys));
                         let buffer = self.value(sys);
-                        sys.gfx.put_region(x, y, buffer);
+                        sys.gfx.blit_region(x, y, buffer, sys.version == 1613);
+                    }
+                    0x10 if sys.version == 1613 => sys.gfx.discard_region(),
+                    0x20 if sys.version == 1613 => {
+                        let dst = self.value(sys);
+                        sys.gfx.capture_screen(dst);
                     }
                     0x20 => {
                         self.byte();
@@ -908,24 +1080,21 @@ impl Scenario {
                 match self.byte() {
                     0x01 => {
                         let index = self.value(sys);
-                        sys.flags.set_value(index, sys.mouse.popup_flag());
+                        sys.flags.set_value(index, sys.ini().value("SYSCOM"));
                     }
                     0x02 => {
                         let disabled = self.value(sys);
-                        if disabled != 0 {
-                            sys.mouse.disable_popup();
-                        }
+                        sys.ini_mut().set_value("SYSCOM", disabled);
                     }
                     0x03 => {
                         let item = self.value(sys);
                         let index = self.value(sys);
-                        sys.flags
-                            .set_value(index, i32::from(sys.menu_enabled(item)));
+                        sys.flags.set_value(index, sys.menu_value(item));
                     }
                     0x04 => {
                         let item = self.value(sys);
                         let enabled = self.value(sys);
-                        sys.menu_enable(item, enabled != 0);
+                        sys.set_menu_value(item, enabled);
                     }
                     other => sys.warn(format!("0x74 subcommand {other:#04x}")),
                 }
@@ -935,11 +1104,11 @@ impl Scenario {
             0x75 => {
                 let subcommand = self.byte();
                 let data = self.value(sys);
-                let channel = usize::from((subcommand & 0x0f).max(1) - 1).min(3);
-                match subcommand >> 4 {
-                    0 => sys.flags.set_value(data, sys.sound.volumes[channel]),
-                    1 => sys.sound.set_volume(channel, data),
-                    2 => sys.sound.set_mute(channel, data != 0),
+                let channel = usize::from(subcommand & 0x0f).saturating_sub(1);
+                match subcommand {
+                    1..=4 => sys.flags.set_value(data, sys.sound.volumes[channel]),
+                    0x11..=0x14 => sys.sound.set_volume(channel, data),
+                    0x21..=0x24 => sys.sound.set_mute(channel, data != 0),
                     _ => sys.warn(format!("0x75 subcommand {subcommand:#04x}")),
                 }
                 self.cmd = 0;
@@ -1049,6 +1218,20 @@ impl Scenario {
 
     /// `0x0b` picture loading.
     fn graphics_load(&mut self, sys: &mut System) -> bool {
+        // 42C620 and 42C0E0 join the animation workers before replacing
+        // the scene. Leave the selector unread while the last stream runs.
+        let native = sys.version == 1613;
+        let mode = self.peek();
+        if native && matches!(mode, 5 | 6 | 0x22 | 0x24) {
+            sys.stop_tracks(None, sys.ini().value("ANMMULTI_STOP_KILL") != 0);
+            if sys.waiting_for_stop() {
+                self.multi_anm = 1;
+                return true;
+            }
+            if mode != 0x24 {
+                sys.edit_macros(0x30, 0);
+            }
+        }
         sys.mes_hide();
         let subcommand = self.byte();
         match subcommand {
@@ -1056,7 +1239,11 @@ impl Scenario {
                 let name = self.text(sys);
                 let index = self.value(sys);
                 let effect = sys.copy_sel(index);
-                sys.snr_load_effect(&name, &effect);
+                if native && subcommand <= 2 {
+                    sys.load_work_picture(&name);
+                } else {
+                    sys.snr_load_effect(&name, &effect);
+                }
                 self.start_effect(sys, effect);
             }
             0x02 | 0x04 | 0x06 => {
@@ -1085,7 +1272,23 @@ impl Scenario {
                     dstpdt: 0,
                     ..Effect::default()
                 };
-                sys.snr_load_effect(&name, &effect);
+                if native && subcommand <= 2 {
+                    sys.load_work_picture(&name);
+                } else {
+                    sys.snr_load_effect(&name, &effect);
+                }
+                self.start_effect(sys, effect);
+            }
+            0x09 | 0x11 | 0x13 if native => {
+                // The ordinary load path reads a name. Only 10 has a PDT argument.
+                let name = self.text(sys);
+                sys.load_work_picture(&name);
+            }
+            0x54 if native => {
+                let name = self.text(sys);
+                let index = self.value(sys);
+                let effect = sys.copy_sel(index);
+                sys.overlay_picture(&name, &effect);
                 self.start_effect(sys, effect);
             }
             0x09 | 0x10 | 0x54 => {
@@ -1096,7 +1299,7 @@ impl Scenario {
             0x11 => {
                 self.text(sys);
             }
-            0x13 => {}
+            0x13 => sys.warn(format!("0x0b:13 not verified for {}", sys.version)),
             0x22 | 0x24 => {
                 let count = self.byte();
                 let mut name = if subcommand == 0x22 {
@@ -1148,14 +1351,23 @@ impl Scenario {
                 sys.snr_commit_multi();
                 self.start_effect(sys, effect);
             }
-            0x30 => {}
+            0x30 => sys.edit_macros(0x30, 0),
             0x31 | 0x32 => {
-                self.value(sys);
+                let count = self.value(sys);
+                sys.edit_macros(subcommand, count);
             }
             0x33 => {
                 let index = self.value(sys);
                 let count = sys.macro_count();
                 sys.flags.set_value(index, count);
+            }
+            0x50 if native => sys.remember_picture(),
+            0x52 if native => {
+                let index = self.value(sys);
+                if sys.restore_picture() {
+                    let effect = sys.copy_sel(index);
+                    self.start_effect(sys, effect);
+                }
             }
             0x50 => sys.snr_copy(Rect::full(), 0, 0, 0, HIDEPDT as i32, 0),
             0x52 => {
@@ -1166,6 +1378,11 @@ impl Scenario {
                 self.start_effect(sys, effect);
             }
             other => sys.warn(format!("0x0b subcommand {other:#04x}")),
+        }
+        // 42C620 sleeps 10 ms after the ordinary load path. Keep polling
+        // input and the independent animation workers during the delay.
+        if native && matches!(mode, 1..=6 | 9 | 0x10 | 0x11 | 0x13) {
+            self.picture_ready = sys.now().saturating_add(10);
         }
         self.cmd = 0;
         false
@@ -1181,74 +1398,92 @@ impl Scenario {
             return true;
         }
         let subcommand = self.byte();
+        self.cmd = 0;
         match subcommand {
-            0x10 | 0x16 | 0x18 => {
+            0x21 | 0x25 => sys.stop_tracks(None, subcommand == 0x25),
+            0x10 | 0x16 | 0x13 | 0x19 => {
                 let name = self.name(sys);
-                let seen = if subcommand == 0x18 {
-                    0
+                let seen = self.value(sys);
+                let follow = matches!(subcommand, 0x13 | 0x19).then(|| self.value(sys));
+                let offset = if matches!(subcommand, 0x16 | 0x19) {
+                    [self.value(sys), self.value(sys)]
                 } else {
-                    self.value(sys)
+                    [0, 0]
                 };
-                if subcommand != 0x10 {
-                    self.value(sys);
-                    self.value(sys);
-                }
-                if sys.animation_setup(&name, seen) {
-                    self.anm_flag = true;
-                } else {
-                    self.cmd = 0;
+                if sys.animation_track(&name, seen, offset, subcommand, follow) {
+                    if follow.is_none() {
+                        self.anm_flag = true;
+                        self.cmd = 0x0c;
+                    } else {
+                        self.multi_anm = 1;
+                    }
                 }
             }
-            0x12 | 0x30 => {
+            0x11 | 0x12 | 0x17 | 0x18 | 0x1a | 0x30 | 0x20 | 0x24 => {
                 let name = self.name(sys);
+                let stride = if matches!(subcommand, 0x17 | 0x18 | 0x1a) {
+                    3
+                } else {
+                    1
+                };
+                let mut args = Vec::new();
                 while self.peek() != 0 {
-                    let seen = self.value(sys);
-                    sys.multi_animation_setup(&name, seen);
+                    let v = self.value(sys);
+                    if args.len() <= 16 * stride {
+                        args.push(v);
+                    }
                 }
-                self.pos += 1;
-                self.multi_anm = if subcommand == 0x30 { -1 } else { 1 };
-                self.cmd = 0;
-            }
-            0x13 => self.cmd = 0,
-            0x20 | 0x24 => {
-                self.text(sys);
-                while self.peek() != 0 {
-                    let seen = self.value(sys);
-                    sys.multi_animation_stop(seen);
+                self.byte();
+                if args.len() > 16 * stride || args.len() % stride != 0 {
+                    sys.warn(format!(
+                        "ANM {name}: invalid list for subcommand {subcommand:#x}"
+                    ));
+                    return true;
                 }
-                self.pos += 1;
-                self.cmd = 0;
+                for p in args.chunks_exact(stride) {
+                    if matches!(subcommand, 0x20 | 0x24) {
+                        sys.stop_tracks(Some((&name, p[0])), subcommand == 0x24);
+                    } else {
+                        let offset = if stride == 3 { [p[1], p[2]] } else { [0, 0] };
+                        if sys.animation_track(&name, p[0], offset, subcommand, None) {
+                            self.multi_anm = 1;
+                        }
+                    }
+                }
             }
-            0x21 | 0x25 => {
-                sys.multi_animation_clear();
-                self.multi_anm = 0;
-                self.cmd = 0;
-            }
-            other => {
-                sys.warn(format!("0x0c subcommand {other:#04x}"));
-                self.cmd = 0;
-            }
+            _ => sys.warn(format!("0x0c subcommand {subcommand:#04x}")),
         }
         true
     }
 
-    /// `0x0e` BGM, effects, voice and movies.
     fn sound(&mut self, sys: &mut System) -> bool {
         if self.sound_wait != 0 {
             let playing = match self.sound_wait {
                 0x02 | 0x06 => sys.sound.bgm_playing(),
                 0x20 => sys.sound.koe_playing(),
                 0x34 | 0x35 => sys.sound.wav_playing(),
-                0x52..=0x55 => {
-                    let cancellable = matches!(self.sound_wait, 0x53 | 0x55);
+                0x72 | 0x73 => {
                     let now = sys.now();
-                    if let Some((movie, _)) = self.movie.as_mut() {
-                        if let Err(error) = movie.tick(&mut sys.gfx) {
+                    if self.sound_wait == 0x73 && (sys.mouse.button(now) || sys.check_skip()) {
+                        self.close_mpeg(sys);
+                    } else {
+                        self.step_mpeg(sys);
+                    }
+                    self.mpeg.is_some()
+                }
+                0x52..=0x57 => {
+                    let cancellable = matches!(self.sound_wait, 0x53 | 0x55 | 0x57);
+                    let now = sys.now();
+                    if let Some(movie) = self.movie.as_mut() {
+                        if let Err(error) = movie.tick(&mut sys.gfx, now) {
                             sys.warn(format!("movie: {error:#}"));
                             movie.stop();
                         }
                         if cancellable && (sys.mouse.button(now) || sys.check_skip()) {
                             movie.stop();
+                            if self.sound_wait >= 0x54 {
+                                sys.sound.wav_stop(Some(0));
+                            }
                         }
                         movie.active()
                     } else {
@@ -1257,11 +1492,11 @@ impl Scenario {
                 }
                 _ => false,
             };
-            let skipping = sys.check_skip() && !matches!(self.sound_wait, 0x52 | 0x54);
+            let skipping =
+                sys.check_skip() && !matches!(self.sound_wait, 0x52 | 0x54 | 0x56 | 0x72);
             if !playing || skipping {
-                if matches!(self.sound_wait, 0x52..=0x55) {
-                    self.movie = None;
-                    sys.sound.movie_stop();
+                if matches!(self.sound_wait, 0x52..=0x57) {
+                    self.close_movie(sys);
                 }
                 self.cmd = 0;
                 self.sound_wait = 0;
@@ -1296,12 +1531,20 @@ impl Scenario {
                 sys.sound.bgm_stop(fade(time));
             }
             0x11 | 0x12 | 0x16 => sys.sound.bgm_stop(0),
+            0x13 | 0x14 => {
+                // 41C340/41C360 only transport CD and MCI MIDI, never DirectSound.
+                if matches!(sys.ini().music_type, 0 | 1 | 3) {
+                    sys.sound.pause(false, subcommand == 0x13);
+                }
+            }
             0x20..=0x22 => {
                 let id = self.value(sys);
-                if subcommand == 0x22 {
-                    self.value(sys);
-                }
-                sys.koe_play(id);
+                let target = if subcommand == 0x22 {
+                    self.value(sys)
+                } else {
+                    -1
+                };
+                sys.koe_play_target(id, target);
                 // `#KOE_TEXT_TYPE`: voiced lines are heard, not shown.
                 if sys.ini().value("KOE_TEXT_TYPE") != 0
                     && sys.sound.koe_playing()
@@ -1323,15 +1566,29 @@ impl Scenario {
             }
             0x30..=0x35 => {
                 let name = self.name(sys);
-                let channel = matches!(subcommand, 0x31 | 0x33 | 0x35).then(|| self.value(sys));
+                let channel = Some(if matches!(subcommand, 0x31 | 0x33 | 0x35) {
+                    self.value(sys)
+                } else {
+                    0
+                });
                 sys.wav_play(&name, matches!(subcommand, 0x32 | 0x33), channel);
                 if matches!(subcommand, 0x34 | 0x35) {
                     self.sound_wait = subcommand;
                     return true;
                 }
             }
-            0x36 | 0x38 => sys.sound.wav_stop(None),
-            0x37 | 0x39 => {
+            0x36 => sys.sound.wav_stop(Some(0)),
+            0x38 => {
+                sys.sound.wav_stop(None);
+            }
+            // AVG3216M 41D8D0 selects PCM primary format, but the only
+            // callee (4044D0) is xor eax,eax / ret. No channel is stopped.
+            0x39 | 0x3a => {
+                if subcommand == 0x39 {
+                    let _ = self.value(sys);
+                }
+            }
+            0x37 => {
                 let channel = self.value(sys);
                 sys.sound.wav_stop(Some(channel));
             }
@@ -1339,65 +1596,165 @@ impl Scenario {
                 let index = self.value(sys);
                 sys.play_se(index);
             }
-            0x50..=0x55 => {
+            0x50..=0x57 | 0x70..=0x73 => {
                 let name = self.name(sys);
-                if subcommand >= 0x54 {
-                    self.text(sys);
-                }
-                let rect = self.rect(sys);
-                self.start_movie(sys, &name, subcommand == 0x51, rect);
-                if subcommand >= 0x52 && self.movie.is_some() {
-                    self.sound_wait = subcommand;
-                    return true;
+                let wav = matches!(subcommand, 0x54..=0x57).then(|| self.name(sys));
+                let x = self.value(sys);
+                let y = self.value(sys);
+                let width = self.value(sys);
+                let height = self.value(sys);
+                let restore = matches!(subcommand, 0x56 | 0x57).then(|| self.value(sys));
+                // SetWindowPos takes x, y, width and height. Convert once
+                // to inclusive destination bounds for the PDT blitter.
+                let rect = if width <= 0 || height <= 0 {
+                    Rect::full()
+                } else {
+                    Rect::new(
+                        x,
+                        y,
+                        x.saturating_add(width - 1),
+                        y.saturating_add(height - 1),
+                    )
+                };
+                if subcommand >= 0x70 {
+                    self.close_mpeg(sys);
+                    let now = sys.now();
+                    match Self::movie_bytes(sys, &name, "MPG").and_then(|bytes| {
+                        crate::mpeg::MpegPlayer::start(
+                            bytes,
+                            rect,
+                            subcommand == 0x71,
+                            now,
+                            &mut sys.gfx,
+                            &mut sys.sound,
+                        )
+                    }) {
+                        Ok(player) => self.mpeg = Some(player),
+                        Err(error) => sys.warn(format!("MPEG {name}: {error:#}")),
+                    }
+                    if subcommand >= 0x72 && self.mpeg.is_some() {
+                        self.sound_wait = subcommand;
+                        return true;
+                    }
+                } else {
+                    self.close_movie(sys);
+                    self.start_movie(sys, &name, subcommand == 0x51, rect, wav, restore);
+                    if self.movie.is_none() {
+                        self.restore = None;
+                    } else if subcommand >= 0x52 {
+                        self.sound_wait = subcommand;
+                        return true;
+                    }
                 }
             }
-            0x60 => {}
+            0x60 => self.close_movie(sys),
+            0x61 | 0x62 => {
+                let paused = subcommand == 0x61;
+                if self
+                    .movie
+                    .as_mut()
+                    .is_some_and(|m| m.pause(paused, sys.now()))
+                {
+                    sys.sound.pause(true, paused);
+                }
+            }
+            0x78 => self.close_mpeg(sys),
             other => sys.warn(format!("0x0e subcommand {other:#04x}")),
         }
         self.cmd = 0;
         true
     }
 
-    fn start_movie(&mut self, sys: &mut System, name: &str, looped: bool, rect: Rect) {
-        let bytes = sys.game.resources.read("AVI", name).or_else(|_| {
-            let directory = sys.ini().mov_dir.clone();
-            crate::sound::find_file(
+    fn movie_bytes(sys: &System, name: &str, ext: &str) -> anyhow::Result<Vec<u8>> {
+        sys.game.resources.read(ext, name).or_else(|_| {
+            let path = crate::sound::find_file(
                 sys.game.resources.root(),
-                &directory,
-                &format!("{name}.AVI"),
+                &sys.ini().mov_dir,
+                &format!("{name}.{ext}"),
             )
-            .ok_or_else(|| anyhow::anyhow!("movie {name} not found"))
-            .and_then(|path| Ok(game_fs::read(path)?))
-        });
-        let movie = match bytes.and_then(|bytes| AviMovie::parse(&bytes)) {
-            Ok(movie) => movie,
-            Err(error) => {
-                sys.warn(format!("movie {name}: {error:#}"));
-                return;
+            .ok_or_else(|| anyhow::anyhow!("movie {name}.{ext} not found"))?;
+            Ok(game_fs::read(path)?)
+        })
+    }
+    fn start_movie(
+        &mut self,
+        sys: &mut System,
+        name: &str,
+        looped: bool,
+        rect: Rect,
+        wav: Option<String>,
+        restore: Option<i32>,
+    ) {
+        let now = sys.now();
+        let run = || -> anyhow::Result<()> {
+            let movie = AviMovie::parse(&Self::movie_bytes(sys, name, "AVI")?)?;
+            if let Some(id) = restore {
+                self.restore = sys
+                    .gfx
+                    .get(id.max(0) as usize)
+                    .cloned()
+                    .map(|source| (rect, source));
+                if self.restore.is_none() {
+                    sys.warn(format!("movie restore PDT {id} unavailable"));
+                }
             }
+            self.movie = MoviePlayer::start(&movie, looped, rect, &mut sys.gfx, now)?;
+            if self.movie.is_some() {
+                if let Some(name) = wav.filter(|s| !s.is_empty()) {
+                    sys.wav_play(&name, false, Some(0));
+                } else if let Some(audio) = &movie.audio {
+                    sys.sound.movie_pcm(
+                        audio.sample_rate,
+                        audio.channels,
+                        audio.bits_per_sample,
+                        &audio.pcm,
+                        looped,
+                    );
+                }
+            }
+            Ok(())
         };
-        if let Some(audio) = &movie.audio {
-            sys.sound.movie_play(
-                audio.sample_rate,
-                audio.channels,
-                audio.bits_per_sample,
-                &audio.pcm,
-            );
-        }
-        match MoviePlayer::start(&movie, looped, rect, &mut sys.gfx) {
-            Ok(Some(player)) => self.movie = Some((player, looped)),
-            Ok(None) => {}
-            Err(error) => sys.warn(format!("movie {name}: {error:#}")),
+        if let Err(error) = run() {
+            sys.warn(format!("movie {name}: {error:#}"));
         }
     }
-
-    /// Non-blocking movies keep playing underneath the scenario.
+    fn close_movie(&mut self, sys: &mut System) {
+        if self.movie.take().is_some() {
+            sys.sound.movie_stop();
+        }
+        if let Some((rect, source)) = self.restore.take() {
+            sys.gfx.stretch_from(&source, rect, rect, 0);
+        }
+    }
+    fn close_mpeg(&mut self, sys: &mut System) {
+        if self.mpeg.take().is_some() {
+            sys.sound.movie_stop();
+        }
+    }
+    fn step_mpeg(&mut self, sys: &mut System) {
+        let now = sys.now();
+        if let Some(m) = &mut self.mpeg {
+            match m.tick(&mut sys.gfx, now) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(e) => sys.warn(format!("MPEG: {e:#}")),
+            }
+            self.close_mpeg(sys);
+        }
+    }
     pub fn tick_background(&mut self, sys: &mut System) {
-        if self.sound_wait == 0 {
-            if let Some((movie, _)) = self.movie.as_mut() {
-                if movie.tick(&mut sys.gfx).is_err() || !movie.active() {
-                    self.movie = None;
-                    sys.sound.movie_stop();
+        let now = sys.now();
+        if !matches!(self.sound_wait, 0x72 | 0x73) {
+            self.step_mpeg(sys);
+        }
+        if !matches!(self.sound_wait, 0x52..=0x57) {
+            if let Some(m) = &mut self.movie {
+                if let Err(e) = m.tick(&mut sys.gfx, now) {
+                    sys.warn(format!("movie: {e:#}"));
+                    m.stop();
+                }
+                if !m.active() {
+                    self.close_movie(sys);
                 }
             }
         }
@@ -1496,6 +1853,7 @@ impl Scenario {
                 self.cmd = 0;
             }
         }
+        sys.multi_animation_clear();
         self.multi_anm = 0;
         false
     }
@@ -1563,6 +1921,12 @@ impl Scenario {
                 self.cmd = 0;
             }
             0x10..=0x13 => {
+                if self.wait_cmd < 0x12 {
+                    sys.ini_mut()
+                        .set_value("FF_MODE_MENU", i32::from(self.wait_cmd == 0x10));
+                } else {
+                    sys.skip_mode = self.wait_cmd == 0x12;
+                }
                 self.wait_cmd = 0;
                 self.cmd = 0;
             }
@@ -1575,37 +1939,211 @@ impl Scenario {
         true
     }
 
-    /// The `0x2c`-`0x31` family (only `0x2e` has a known
-    /// meaning: it re-targets the scenario-menu availability bits).
-    fn legacy(&mut self, sys: &mut System) {
-        let subcommand = self.byte();
-        match (self.cmd, subcommand) {
-            (0x2c, 1) | (0x2d, 1) | (0x2d, 2) | (0x31, 1) => {
-                self.value(sys);
+    // 42F0F0 pumps messages and sleeps for 10ms before copying, without
+    // changing the caller's destination on cancellation. Yield cooperatively.
+    fn input_snapshot(&mut self, sys: &mut System) -> bool {
+        if let Some((sub, start, at)) = self.probe {
+            if sys.now().saturating_sub(at) < 10 {
+                return true;
             }
-            (0x2d, 3) | (0x2d, 4) => {
-                self.value(sys);
-                self.value(sys);
+            self.probe = None;
+            for i in 0..256 {
+                let Some(dest) = start.checked_add(i).filter(|d| (0..2000).contains(d)) else {
+                    break;
+                };
+                // 404490 explicitly clears all 256 high bits in the 1613 player.
+                let value = if sub == 0x10 {
+                    sys.scan_codes[i as usize]
+                } else {
+                    0
+                };
+                sys.flags.set_value(dest, i32::from(value));
             }
-            (0x2e, 1) => {
-                let value = self.value(sys);
-                self.menu.bit_count = (value - 1).clamp(0, 7) as u8;
-                self.menu.bit = 1 << self.menu.bit_count;
+        } else {
+            let sub = self.byte();
+            match sub {
+                1 => {} // nullsub_5
+                0x10 | 0x11 => {
+                    let dest = self.value(sys);
+                    self.probe = Some((sub, dest, sys.now()));
+                    return true;
+                }
+                _ => sys.warn(format!("0x08 subcommand {sub:#04x}")),
             }
-            (0x2e, 2) => {
-                self.value(sys);
-                let value = self.value(sys);
-                self.menu.sub_bit_count = (value - 1).clamp(0, 7) as u8;
-                self.menu.sub_bit = 1 << self.menu.sub_bit_count;
+        }
+        self.cmd = 0;
+        false
+    }
+
+    // 42C620 -> 414C60: A value/bit selects a unique foreground tile
+    // or the common background tile. Bounds are inclusive in the PDT API.
+    fn draw_grid(&mut self, sys: &mut System) {
+        let bits = self.byte() != 1;
+        let [
+            start,
+            x,
+            y,
+            w,
+            h,
+            gx,
+            gy,
+            cols,
+            count,
+            dst,
+            ax,
+            ay,
+            agx,
+            agy,
+            on,
+            bx,
+            by,
+            off,
+        ]: [i32; 18] = std::array::from_fn(|_| self.value(sys));
+        if cols <= 0
+            || count < 0
+            || w > 640
+            || h > 480
+            || w <= 0
+            || h <= 0
+            || start < 0
+            || start.saturating_add(count) > 2000
+        {
+            sys.warn("invalid 0x65 grid");
+            return;
+        }
+        let handle = |id| if (1..=7).contains(&id) { id } else { 0 };
+        let dest = if handle(dst) == 0 { -1 } else { dst };
+        let axis = |pos: i32, n: i32, size: i32, gap: i32| {
+            (i64::from(pos) + i64::from(n) * (i64::from(size) + i64::from(gap)))
+                .clamp(-2147483647, 2147483647) as i32
+        };
+        for i in 0..count {
+            let (col, row) = (i % cols, i / cols);
+            let selected = if bits {
+                sys.flags.bit(start + i)
+            } else {
+                sys.flags.value(start + i) != 0
+            };
+            let (sx, sy, src) = if selected {
+                (axis(ax, col, w, agx), axis(ay, row, h, agy), on)
+            } else {
+                (bx, by, off)
+            };
+            let (dx, dy) = (axis(x, col, w, gx), axis(y, row, h, gy));
+            if sx < -640
+                || sy < -480
+                || sx >= 640
+                || sy >= 480
+                || dx < -640
+                || dy < -480
+                || dx >= 640
+                || dy >= 480
+                || dx.saturating_add(w) <= 0
+                || dy.saturating_add(h) <= 0
+            {
+                continue;
             }
-            (0x2f, 1) => {
-                for _ in 0..3 {
-                    self.value(sys);
+            let rect = Rect::new(sx, sy, sx.saturating_add(w - 1), sy.saturating_add(h - 1));
+            sys.gfx.copy_rgb(rect, handle(src), dx, dy, dest);
+        }
+        if dst == 0 {
+            let right = axis(x, cols - 1, w, gx).saturating_add(w - 1);
+            let bottom = axis(y, count / cols, h, gy).saturating_add(h - 1);
+            sys.gfx.present(Rect::new(x, y, right, bottom));
+        }
+    }
+
+    // 427D1E..42806E. Script indices are one-based, but a destination in
+    // a block action packs three zero-based five-bit fields.
+    fn menu_command(&mut self, sys: &mut System) {
+        let sub = self.byte();
+        let index = |v: i32| v.wrapping_sub(1) as usize;
+        match (self.cmd, sub) {
+            (0x2c, 1) => sys.history.record_mut().main = index(self.value(sys)) as u8,
+            (0x2d, 1..=4) => {
+                let group = index(self.value(sys));
+                let row = (sub > 2).then(|| index(self.value(sys)));
+                let target = self
+                    .header
+                    .as_mut()
+                    .and_then(|h| h.menus.get_mut(group))
+                    .and_then(|menu| match row {
+                        None => Some(&mut menu.id),
+                        Some(i) => menu.submenus.get_mut(i).map(|s| &mut s.id),
+                    });
+                if let Some(id) = target {
+                    *id = if sub & 1 == 0 { 255 } else { 0 };
+                } else {
+                    sys.warn("invalid scenario menu index".to_owned());
                 }
             }
-            (0x30, 1) | (0x31, 2) => {}
-            (command, other) => sys.warn(format!("{command:#04x} subcommand {other:#04x}")),
+            (0x2e, 1) => sys.history.record_mut().page = index(self.value(sys)) as u8,
+            (0x2e, 2) => {
+                let m = index(self.value(sys));
+                let page = index(self.value(sys)) as u8;
+                if let Some(p) = sys.history.record_mut().subpages.get_mut(m) {
+                    *p = page;
+                } else {
+                    sys.warn("invalid submenu page index".to_owned());
+                }
+            }
+            (0x2f, 1) => {
+                let m = index(self.value(sys));
+                let s = index(self.value(sys));
+                let block = index(self.value(sys)) as u8;
+                if let Some(slot) = sys
+                    .history
+                    .record_mut()
+                    .blocks
+                    .get_mut(m)
+                    .and_then(|r| r.get_mut(s))
+                {
+                    *slot = block;
+                } else {
+                    sys.warn("invalid submenu block index".to_owned());
+                }
+            }
+            (0x30, 1) => {
+                let result = self
+                    .header
+                    .as_ref()
+                    .is_some_and(|h| sys.history.record().can_advance(h));
+                let dest = self.value(sys);
+                sys.flags.set_value(dest, i32::from(result));
+            }
+            (0x31, 1) => {
+                while self.peek() != 0 {
+                    let seen = self.value(sys);
+                    sys.history.clear(Some(seen));
+                }
+                self.byte();
+            }
+            (0x31, 2) => sys.history.clear(None),
+            (op, sub) => sys.warn(format!("{op:#04x} subcommand {sub:#04x}")),
         }
+    }
+
+    fn select_block(&mut self, sys: &mut System, m: usize, s: usize) -> bool {
+        let block = usize::from(sys.history.record().blocks[m][s]);
+        let Some(start) = self
+            .header
+            .as_ref()
+            .and_then(|h| h.menus.get(m))
+            .and_then(|menu| menu.submenus.get(s))
+            .and_then(|row| row.starts.get(block))
+            .copied()
+        else {
+            sys.warn(format!("invalid scenario menu block {m}/{s}/{block}"));
+            return false;
+        };
+        self.pos = start;
+        self.menu.start = start + self.int_at(start - 4) - 1;
+        self.menu.main_done = true;
+        self.menu.active = Some((m, s, block));
+        sys.history.active = Some((m, s));
+        sys.history.base = start;
+        self.jump_base = start;
+        true
     }
 
     /// Variable and bit arithmetic.
@@ -1885,6 +2423,7 @@ impl Scenario {
             return true;
         }
         match self.byte() {
+            0x01 => sys.save_global_flags(),
             0x02 => {
                 let slot = self.value(sys);
                 if let Some((seen, pos)) = sys.load(slot - 1) {
@@ -1900,16 +2439,37 @@ impl Scenario {
                 // A scripted save resumes right after this command, so it
                 // records the current call stack rather than the one at
                 // the last save point.
-                let saved = sys.flags.saved_stack().to_vec();
+                let saved = std::mem::take(&mut sys.flags.saved_stack);
                 sys.flags.save_stack();
                 sys.save(slot - 1, self.seen, self.pos);
-                sys.flags.restore_saved_stack(saved);
+                sys.flags.saved_stack = saved;
             }
             0x04 => {
                 let (title, _, _) = self.formatted_text(sys);
                 sys.set_window_title(title);
             }
             0x05 => sys.open_context_menu(),
+            0x10 => {
+                let dst = self.value(sys);
+                if let Some(serial) = sys.sound.bgm_volume_serial(&sys.ini().bgm_dir) {
+                    sys.flags.set_value(dst, serial as i32);
+                } else {
+                    sys.warn("0x60:10: BGM volume serial unavailable".to_owned());
+                }
+            }
+            0x11 => {
+                let dst = self.value(sys);
+                if let Some(drive) = sys.ini().cd_drive.or_else(crate::sound::windows_drive) {
+                    sys.flags.set_string(dst, &[drive]);
+                } else {
+                    sys.warn("0x60:11: CD_DRIVE and Windows directory unavailable".to_owned());
+                }
+            }
+            sub @ (0x14 | 0x15) => {
+                let track = (sub == 0x15).then(|| self.value(sys));
+                let dst = self.value(sys);
+                sys.flags.set_value(dst, sys.sound.cd_status(track));
+            }
             0x20 => sys.running = false,
             sub @ (0x30 | 0x35) => {
                 let slot = self.value(sys);
@@ -2047,7 +2607,7 @@ impl Scenario {
                 self.name_wait = true;
                 return true;
             }
-            0x30 | 0x31 => {}
+            sub @ (0x30 | 0x31) => sys.ime_requested = Some(sub == 0x30),
             other => sys.warn(format!("0x61 subcommand {other:#04x}")),
         }
         self.cmd = 0;
@@ -2469,6 +3029,9 @@ impl Scenario {
     /// `0x6c` click areas (`.ARD` maps).
     fn area_control(&mut self, sys: &mut System) -> bool {
         match self.byte() {
+            0x01 => {
+                let _ = self.value(sys);
+            }
             0x02 => {
                 let cursor = self.name(sys);
                 let name = self.name(sys);
@@ -2829,6 +3392,10 @@ impl Scenario {
                         "MOJI_COLOR" => sys.ini().font_color,
                         "FADE_TIME" => sys.ini().default_fade_time,
                         "CTRL_KEY" => i32::from(!sys.skip_enabled),
+                        "GAME_SPECK_INIT" => match sys.ini().value(key) {
+                            v @ (1 | 2) => v,
+                            _ => 0,
+                        },
                         _ => sys.ini().value(key),
                     };
                     sys.flags.set_value(index, value);
@@ -2888,12 +3455,37 @@ impl Scenario {
     /// opcodes.
     fn unknown(&mut self, sys: &mut System) -> bool {
         if self.cmd == 0 {
-            let has_menu = self
-                .header
-                .as_ref()
-                .is_some_and(|header| !header.menus.is_empty());
-            if has_menu && self.pos - 1 == self.menu.start {
+            if let Some(block) = self.suspended.take() {
+                self.code_offset = self.header.as_ref().unwrap().code_offset;
+                self.pos = block.pos;
+                self.jump_base = block.base;
+                self.finish_hook(block.hook, sys);
+                return false;
+            }
+            if let Some(header) = self.header.as_ref()
+                && self.pos - 1 == self.menu.start
+            {
                 self.pos -= 1;
+                let completed = self.menu.active.is_some() || !self.menu.main_done;
+                if let Some((m, s, block)) = self.menu.active.take() {
+                    let actions = &header.menus[m].submenus[s].actions[block];
+                    sys.history.record_mut().apply(actions);
+                    sys.history.active = None;
+                } else if !self.menu.main_done {
+                    self.menu.main_done = true;
+                    if self.menu.main + 1 < header.main_blocks.len() {
+                        let progress = sys.history.record_mut();
+                        progress.main = progress.main.wrapping_add(1);
+                    }
+                }
+                if completed {
+                    self.pending_hook = Some(Hook::Common);
+                    return false;
+                }
+                if header.menus.is_empty() {
+                    sys.running = false;
+                    return true;
+                }
                 self.scenario_menu(sys);
                 return true;
             }
@@ -2921,7 +3513,7 @@ impl Scenario {
     /// The two-level scenario menu of scenes whose
     /// header carries one.
     fn scenario_menu(&mut self, sys: &mut System) {
-        let Some(header) = self.header.clone() else {
+        let Some(header) = self.header.as_ref() else {
             return;
         };
         if self.select_flag != 0 {
@@ -2944,35 +3536,11 @@ impl Scenario {
                 self.menu.cur = chosen - 1;
                 return;
             }
-            let (menu, sub) = (self.menu.cur as usize, (chosen - 1).max(0) as usize);
-            self.menu.cur_sub = sub as i32;
-            let Some(submenu) = header
-                .menus
-                .get(menu)
-                .and_then(|menu| menu.submenus.get(sub))
-            else {
-                self.menu.cur = -1;
-                return;
-            };
-            let repeat = usize::from(self.menu.sub_count[menu.min(7)][sub.min(7)]);
-            if repeat + 1 < submenu.starts.len() {
-                self.menu.sub_count[menu.min(7)][sub.min(7)] += 1;
-            }
-            let repeat = repeat.min(submenu.starts.len().saturating_sub(1));
-            self.pos = submenu.starts.get(repeat).copied().unwrap_or(0);
-            self.menu.start = self.pos + self.int_at(self.pos - 4) - 1;
-            let flag = submenu.flags.get(repeat).copied().unwrap_or(0);
-            if flag != 0 {
-                if flag & 0x80 != 0 {
-                    self.menu.bit_count = (self.menu.bit_count + 1).min(7);
-                    self.menu.bit = 1 << self.menu.bit_count;
-                } else {
-                    self.menu.sub_bit_count = flag.min(7);
-                    self.menu.sub_bit = 1 << self.menu.sub_bit_count;
-                }
-            }
+            let m = self.menu.cur as usize;
             self.menu.cur = -1;
-            self.jump_base = self.pos;
+            if chosen > 0 && !self.select_block(sys, m, chosen as usize - 1) {
+                sys.running = false;
+            }
             return;
         }
         sys.mes_clear();
@@ -2983,29 +3551,47 @@ impl Scenario {
                 self.menu.cur = 0;
                 self.select_flag = 0;
             } else {
+                let mask = crate::scenario_menu::page_mask(
+                    sys.history.record().page,
+                    header.menus.iter().map(|menu| menu.id),
+                );
+                if mask == 0 {
+                    self.menu.cur = 0;
+                    self.select_flag = 0;
+                    return;
+                }
                 for menu in &header.menus {
                     let text = header
                         .menu_strings
                         .get(menu.string)
                         .cloned()
                         .unwrap_or_default();
-                    let enable = if menu.id & self.menu.bit != 0 { 1 } else { -1 };
+                    let enable = if menu.id & mask != 0 { 1 } else { -1 };
                     sys.select_add_item(&text, enable, 0);
                 }
             }
         } else if let Some(menu) = header.menus.get(self.menu.cur as usize) {
             if menu.submenus.len() >= 2 {
+                let mask = crate::scenario_menu::page_mask(
+                    sys.history.record().subpages[self.menu.cur as usize],
+                    menu.submenus.iter().map(|sub| sub.id),
+                );
+                if mask == 0 {
+                    let m = self.menu.cur as usize;
+                    self.menu.cur = -1;
+                    self.select_flag = 0;
+                    if !self.select_block(sys, m, 0) {
+                        sys.running = false;
+                    }
+                    return;
+                }
                 for submenu in &menu.submenus {
                     let text = header
                         .menu_strings
                         .get(submenu.string)
                         .cloned()
                         .unwrap_or_default();
-                    let enable = if submenu.id & self.menu.sub_bit != 0 {
-                        1
-                    } else {
-                        -1
-                    };
+                    let enable = if submenu.id & mask != 0 { 1 } else { -1 };
                     sys.select_add_item(&text, enable, 0);
                 }
             }
