@@ -9,8 +9,6 @@ This project is non-commercial and intended for research purposes.
 Architectural decisions are recorded in [docs/adr](docs/adr/README.md).
 Accepted decisions describe the intended design, not necessarily implemented features.
 
-Siglus improves spacing for Unicode text automatically. See [ADR 0001](docs/adr/0001-unicode-text-layout.md) for details and limitations.
-
 <br clear="left"/>
 
 ## Example screenshots
