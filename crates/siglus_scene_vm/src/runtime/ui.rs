@@ -2415,6 +2415,7 @@ impl UiRuntime {
 
     pub fn apply_mwnd_projection_set(
         &mut self,
+        layers: &mut crate::layer::LayerManager,
         projections: Vec<((u32, i64, usize), MwndProjectionState)>,
         preferred: Option<(u32, i64, usize)>,
     ) {
@@ -2427,6 +2428,14 @@ impl UiRuntime {
                     .map(|(key, _)| *key)
             })
             .or_else(|| projections.first().map(|(key, _)| *key));
+        // The primary runtime owns the current PRINT/wait state. A former
+        // secondary copy must not draw or write back a second reveal count.
+        if let Some(key) = primary
+            && let Some(child) = self.mwnd_instances.remove(&key)
+            && let Some(layer) = child.mwnd.layer
+        {
+            layers.clear_layer(layer);
+        }
         self.primary_mwnd_key = primary;
 
         let mut active = std::collections::HashSet::new();
@@ -5083,6 +5092,28 @@ mod projection_dirty_tests {
                 .unwrap();
             assert_eq!(filter.visible, appear);
         }
+    }
+
+    #[test]
+    fn promoted_message_window_has_one_reveal_clock() {
+        let mut ui = UiRuntime::default();
+        let mut layers = crate::layer::LayerManager::new();
+        let first = (49, 0, 0);
+        let next = (49, 1, 0);
+        let projection = || MwndProjectionState {
+            open: true,
+            msg_text: "abcdefghij".into(),
+            ..Default::default()
+        };
+        ui.apply_mwnd_projection_set(
+            &mut layers,
+            vec![(first, projection()), (next, projection())],
+            Some(first),
+        );
+        let child = ui.mwnd_instances.get_mut(&next).unwrap();
+        child.mwnd.msg.visible_chars = 9;
+        ui.apply_mwnd_projection_set(&mut layers, vec![(next, projection())], Some(next));
+        assert_eq!(ui.mwnd_reveal_counts(), vec![(next, 0)]);
     }
 
     #[test]
