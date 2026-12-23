@@ -34,7 +34,30 @@ pub struct SiglusPumpHandle {
     app: PumpApp,
 }
 
+#[derive(Default)]
+struct WindowTitle {
+    game: String,
+    scene: String,
+}
+
+impl WindowTitle {
+    fn update(&mut self, scene: &str) -> Option<String> {
+        let scene = scene.trim();
+        if self.scene == scene {
+            return None;
+        }
+        self.scene.clear();
+        self.scene.push_str(scene);
+        Some(if scene.is_empty() || scene == self.game {
+            self.game.clone()
+        } else {
+            format!("{} - {scene}", self.game)
+        })
+    }
+}
+
 struct PumpApp {
+    title: WindowTitle,
     config: SiglusHostConfig,
     window: Option<&'static dyn Window>,
     window_id: Option<WindowId>,
@@ -130,6 +153,7 @@ impl PumpApp {
         Self {
             physical_pixels: false,
             config,
+            title: WindowTitle::default(),
             window: None,
             window_id: None,
             host: None,
@@ -157,6 +181,7 @@ impl PumpApp {
         let width = self.config.width.unwrap_or(1280).max(1);
         let height = self.config.height.unwrap_or(720).max(1);
         let title = resolve_game_name_from_project_dir(&self.config.project_dir);
+        self.title.game.clone_from(&title);
         let attributes = WindowAttributes::default().with_title(title);
         let attributes = if self.physical_pixels {
             attributes.with_surface_size(winit::dpi::PhysicalSize::new(width, height))
@@ -334,6 +359,10 @@ impl PumpApp {
                     self.exit_requested = true;
                     elwt.exit();
                 } else if let Some(window) = self.window.as_ref() {
+                    let scene = &host.vm_mut().ctx.globals.syscom.current_save_scene_title;
+                    if let Some(title) = self.title.update(scene) {
+                        window.set_title(&title);
+                    }
                     if let Some((x, y)) = host.vm_mut().ctx.pending_cursor_position.take()
                         && window.has_focus()
                         && let Some(viewport) = viewport
@@ -799,6 +828,22 @@ mod window_mode_tests {
     use crate::runtime::CommandContext;
     use crate::runtime::forms::codes::syscom_op::GET_WINDOW_MODE;
     use crate::runtime::forms::syscom;
+
+    #[test]
+    fn title_tracks_scene_changes_and_clears_on_empty_title() {
+        let mut title = WindowTitle {
+            game: "Game".into(),
+            ..Default::default()
+        };
+        assert_eq!(title.update(""), None);
+        assert_eq!(
+            title.update("Ｄａｙ ３").as_deref(),
+            Some("Game - Ｄａｙ ３")
+        );
+        assert_eq!(title.update("Ｄａｙ ３"), None);
+        assert_eq!(title.update("春").as_deref(), Some("Game - 春"));
+        assert_eq!(title.update(" ").as_deref(), Some("Game"));
+    }
 
     #[test]
     fn windowed_startup_is_applied_only_once() {

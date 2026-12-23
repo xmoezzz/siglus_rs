@@ -276,6 +276,8 @@ struct CallFrame {
     /// keep it as None and use the caller-frame continuation.
     return_override: Option<(usize, i32)>,
     excall_proc: bool,
+    // Only direct button EXCALLs interrupt an existing wait outside the system menu.
+    button_wait: Option<Box<runtime::wait::VmWait>>,
     frame_action_proc: bool,
     arg_cnt: usize,
     delayed_ret_form: Option<i32>,
@@ -755,6 +757,7 @@ impl<'a> SceneVm<'a> {
             return_line_no: -1,
             ret_form,
             return_override: None,
+            button_wait: None,
             excall_proc,
             frame_action_proc,
             arg_cnt,
@@ -790,6 +793,7 @@ impl<'a> SceneVm<'a> {
         frame.return_line_no = -1;
         frame.ret_form = ret_form;
         frame.return_override = None;
+        frame.button_wait = None;
         frame.excall_proc = excall_proc;
         frame.frame_action_proc = frame_action_proc;
         frame.arg_cnt = arg_cnt;
@@ -815,6 +819,7 @@ impl<'a> SceneVm<'a> {
     fn recycle_call_frame(&mut self, mut frame: CallFrame) {
         frame.user_props.clear();
         frame.return_override = None;
+        frame.button_wait = None;
         frame.delayed_ret_form = None;
         // C_elm_call_list::sub_call() keeps the slot allocated and add_call()
         // reinitializes it on the next call. Keep the Rust frame allocated too
@@ -959,6 +964,7 @@ impl<'a> SceneVm<'a> {
             return_line_no: -1,
             ret_form: cfg.fm_void,
             return_override: None,
+            button_wait: None,
             excall_proc: false,
             frame_action_proc: false,
             arg_cnt: 0,
@@ -1019,6 +1025,7 @@ impl<'a> SceneVm<'a> {
             return_line_no: -1,
             ret_form: cfg.fm_void,
             return_override: None,
+            button_wait: None,
             excall_proc: false,
             frame_action_proc: false,
             arg_cnt: 0,
@@ -3362,6 +3369,7 @@ impl<'a> SceneVm<'a> {
                         scn_name, cmd_name, z_no
                     );
                 }
+                let depth = self.call_stack.len();
                 if !cmd_name.is_empty() {
                     let _ = self.enter_scene_user_cmd_call(Some(&scn_name), &cmd_name, &[])?;
                 } else if z_no >= 0 {
@@ -3372,6 +3380,15 @@ impl<'a> SceneVm<'a> {
                         true,
                         &[],
                     )?;
+                }
+                // Only a newly pushed EXCALL owns the interruption. Ordinary
+                // calls and the host's explicit SAVE/LOAD scenes keep their path.
+                if self.call_stack.len() > depth
+                    && let Some(frame) = self.call_stack.last_mut()
+                    && frame.excall_proc
+                {
+                    frame.button_wait = Some(Box::new(std::mem::take(&mut self.ctx.wait)));
+                    self.ctx.script_input.use_current();
                 }
             }
             PendingButtonActionKind::Syscom {
@@ -8723,6 +8740,11 @@ impl<'a> SceneVm<'a> {
 
         script.quake_stop_flag = rd.bool()?;
         script.emote_mouth_stop_flag = rd.bool()?;
+        if rd.extended_native {
+            // The 360-byte native POD has a word at offset 344. Its -1
+            // sentinel otherwise sets four flags, including dont_set_save_point.
+            rd.skip(4)?;
+        }
         self.ctx.globals.cg_table_off = rd.bool()?;
         script.bgmfade_flag = rd.bool()?;
         script.dont_set_save_point = rd.bool()?;
@@ -9226,6 +9248,7 @@ impl<'a> SceneVm<'a> {
             return_line_no: line_no,
             ret_form,
             return_override: None,
+            button_wait: None,
             excall_proc: false,
             // C_elm_call::save() does not persist excall_flag or
             // frame_action_flag. Do not reinterpret USER_CMD as frame_action.
@@ -9908,7 +9931,7 @@ impl<'a> SceneVm<'a> {
         } else {
             Some(gan_file)
         };
-        if rd.layout != NativeLocalLayout::Current {
+        if rd.extended_native || rd.layout != NativeLocalLayout::Current {
             // C_tnm_gan::save follows the name with three ints and seven
             // bools, even for an object with no animation.
             obj.gan.read_original_work(rd)?;
@@ -11109,6 +11132,10 @@ impl<'a> SceneVm<'a> {
         let mut param = [0i64; 28];
         for value in &mut param {
             *value = rd.i32()? as i64;
+        }
+        if rd.extended_native {
+            // Two additional words before the selection flags.
+            rd.skip(8)?;
         }
         let appear_flag = rd.bool()?;
         let processing_flag_0 = rd.bool()?;
@@ -13007,9 +13034,17 @@ impl<'a> SceneVm<'a> {
         Ok(())
     }
 
+    fn restore_button_wait(&mut self, callee: &mut CallFrame) {
+        if let Some(wait) = callee.button_wait.take() {
+            self.ctx.wait = *wait;
+            self.ctx.input.clear_all();
+            self.ctx.script_input.clear_all();
+        }
+    }
+
     fn exec_return(&mut self, args: Vec<Value>) -> Result<bool> {
         // Pop callee frame.
-        let Some(callee) = self.call_stack.pop() else {
+        let Some(mut callee) = self.call_stack.pop() else {
             return Ok(false);
         };
 
@@ -13065,6 +13100,7 @@ impl<'a> SceneVm<'a> {
         if excall_proc {
             self.mark_excall_script_proc_pop_requested();
         }
+        self.restore_button_wait(&mut callee);
         self.recycle_call_frame(callee);
 
         Ok(frame_action_proc)
@@ -13308,7 +13344,7 @@ impl<'a> SceneVm<'a> {
             );
         }
 
-        let callee = self
+        let mut callee = self
             .call_stack
             .pop()
             .ok_or_else(|| anyhow!("call stack underflow returning from scene"))?;
@@ -13358,6 +13394,7 @@ impl<'a> SceneVm<'a> {
 
         let was_excall_proc = callee.excall_proc;
         let was_frame_action_proc = callee.frame_action_proc;
+        self.restore_button_wait(&mut callee);
         self.recycle_call_frame(callee);
         if was_excall_proc {
             self.mark_excall_script_proc_pop_requested();
@@ -15220,6 +15257,41 @@ mod command_dispatch_tests {
     }
 
     #[test]
+    fn extended_settings_skip_native_word_before_savepoint_flags() {
+        let mut vm = test_vm();
+        for disabled in [false, true] {
+            let mut bytes = [0u8; 360];
+            bytes[344..348].fill(0xff);
+            bytes[350] = u8::from(disabled);
+            let mut rd = crate::original_save::OriginalStreamReader::new(&bytes);
+            rd.extended_native = true;
+            vm.read_cpp_local_data_pod(&mut rd, true).unwrap();
+            assert_eq!(vm.ctx.globals.script.dont_set_save_point, disabled);
+            assert!(!vm.ctx.globals.cg_table_off);
+            vm.ctx.request_auto_savepoint();
+            assert_eq!(vm.ctx.take_pending_auto_savepoint(), !disabled);
+        }
+    }
+
+    #[test]
+    fn detects_extended_native_settings_by_flag_boundaries() {
+        for size in [356usize, 360] {
+            // Empty font, settings, three stacks, clocks/menu and empty fog.
+            let mut bytes = vec![0u8; 4 + size + 12 + 88 + 4 + 52];
+            for _ in 0..7 {
+                bytes.extend_from_slice(&((bytes.len() + 8) as i32).to_le_bytes());
+                bytes.extend_from_slice(&0i32.to_le_bytes());
+            }
+            let mut rd = crate::original_save::OriginalStreamReader::new(&bytes);
+            rd.detect_local_layout().unwrap();
+            assert_eq!(rd.extended_native, size == 360);
+            bytes.pop();
+            let mut truncated = crate::original_save::OriginalStreamReader::new(&bytes);
+            assert!(truncated.detect_local_layout().is_err());
+        }
+    }
+
+    #[test]
     fn current_local_save_layout_still_restores_font_and_stacks() {
         let mut source = test_vm();
         source.current_scene_name = Some("saved_scene".to_owned());
@@ -16548,6 +16620,7 @@ mod call_frame_save_metadata_tests {
         return_override: Option<(usize, i32)>,
     ) -> CallFrame {
         CallFrame {
+            button_wait: None,
             call_type: 3,
             return_pc,
             return_scene_no: None,
@@ -16563,6 +16636,52 @@ mod call_frame_save_metadata_tests {
             int_args: Vec::new(),
             str_args: Vec::new(),
         }
+    }
+
+    #[test]
+    fn button_excall_runs_immediately_and_restores_the_message_wait() {
+        use crate::runtime::input::VmMouseButton;
+
+        // The caller waits at EOF. Its button calls a command that returns
+        // immediately, so it must not need or consume another dialogue click.
+        let chunk = scene_chunk_with_code(&[CD_EOF, CD_RETURN, 0, 0, 0, 0]);
+        let stream = SceneStream::new(&chunk).unwrap();
+        let mut vm = SceneVm::new(stream, CommandContext::new(PathBuf::from(".")));
+        vm.current_scene_no = Some(0);
+        vm.scene_name_resolve_cache.insert("story".into(), Some(0));
+        vm.user_cmd_resolve_cache.entry(0).or_default().insert(
+            "dialog".into(),
+            ResolvedUserCommand {
+                encoded_no: 0,
+                name: "dialog".into(),
+                target_scene_no: 0,
+                target_offset: 1,
+                include_command: false,
+            },
+        );
+        vm.ctx.ui.begin_wait_message();
+        vm.ctx.wait.wait_message_reveal_then_key();
+        vm.ctx.wait.finish_message_reveal();
+        vm.ctx
+            .globals
+            .pending_button_actions
+            .push(PendingButtonAction {
+                kind: PendingButtonActionKind::UserCall {
+                    scn_name: "story".into(),
+                    cmd_name: "dialog".into(),
+                    z_no: -1,
+                },
+            });
+        vm.process_pending_button_actions().unwrap();
+        assert!(vm.take_script_proc_request());
+        assert!(!vm.is_blocked());
+        assert!(vm.run_script_proc().unwrap());
+        assert!(vm.take_script_proc_pop_request());
+        assert!(vm.ctx.wait.message_key_waiting());
+        assert!(vm.is_blocked());
+        vm.ctx.on_mouse_down(VmMouseButton::Left);
+        vm.ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(!vm.ctx.wait.message_key_waiting());
     }
 
     #[test]
@@ -16620,6 +16739,7 @@ mod call_frame_save_metadata_tests {
             return_line_no: 2605,
             ret_form: vm.cfg.fm_void,
             return_override: None,
+            button_wait: None,
             excall_proc: false,
             frame_action_proc: false,
             arg_cnt: 0,
