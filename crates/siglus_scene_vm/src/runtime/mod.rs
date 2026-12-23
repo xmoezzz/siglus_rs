@@ -3214,6 +3214,9 @@ impl CommandContext {
         // Press starts the push state; release inside the same button decides it.
         self.update_object_button_hover();
         if matches!(b, input::VmMouseButton::Left) && self.handle_mwnd_message_button_mouse_down() {
+            // The selector must route the matching release back here, even
+            // when the pointer leaves the inline button before mouse-up.
+            self.button_decide_capture = true;
             return true;
         }
 
@@ -3837,7 +3840,7 @@ impl CommandContext {
             }
             return false;
         }
-        if !self.excall_state.ex_call_flag && self.handle_selbtn_key(k) {
+        if self.selbtn_input_enabled() && self.handle_selbtn_key(k) {
             return false;
         }
         if self.is_vm_key_disabled(k) {
@@ -4132,9 +4135,8 @@ impl CommandContext {
         if self.update_editbox_drag_selection() {
             return;
         }
-        if !self.excall_state.ex_call_flag
-            && let Some(idx) = self.selbtn_hit_index(x, y)
-        {
+        let selbtn_enabled = self.selbtn_input_enabled();
+        if selbtn_enabled && let Some(idx) = self.selbtn_hit_index(x, y) {
             if let Some(pressed) = self.globals.selbtn.pressed_index {
                 let inside = pressed == idx;
                 if self.globals.selbtn.pressed_inside != inside {
@@ -4148,7 +4150,10 @@ impl CommandContext {
             }
             return;
         }
-        if self.globals.selbtn.pressed_index.is_some() && self.globals.selbtn.pressed_inside {
+        if selbtn_enabled
+            && self.globals.selbtn.pressed_index.is_some()
+            && self.globals.selbtn.pressed_inside
+        {
             self.globals.selbtn.pressed_inside = false;
             self.sync_selbtn_item_selection();
         }
@@ -4179,7 +4184,7 @@ impl CommandContext {
             self.input.on_mouse_down(b);
             return;
         }
-        if !self.excall_state.ex_call_flag && self.handle_selbtn_mouse_down(b) {
+        if self.selbtn_input_enabled() && self.handle_selbtn_mouse_down(b) {
             return;
         }
         let handled_mwnd_selection = self.handle_mwnd_selection_click(b);
@@ -4293,7 +4298,7 @@ impl CommandContext {
         if self.handle_msg_back_mouse_up(b) {
             return;
         }
-        if !self.excall_state.ex_call_flag && self.handle_selbtn_mouse_up(b) {
+        if self.selbtn_input_enabled() && self.handle_selbtn_mouse_up(b) {
             return;
         }
         let left_down_up =
@@ -6852,6 +6857,13 @@ impl CommandContext {
         let t = (current - end) as f64;
         let d = (end - start) as f64;
         (-t * t * (end_value - start_value) as f64 / (d * d) + end_value as f64) as i64
+    }
+
+    fn selbtn_input_enabled(&self) -> bool {
+        // EXCALL parks the caller's wait but leaves its selection visible.
+        // Only a new SELBTN wait belongs to the modal scene. A button group
+        // waiting for a decision must not reactivate the caller's choices.
+        !self.excall_state.ex_call_flag || self.wait.selbtn_waiting()
     }
 
     fn selbtn_accepts_input(&self) -> bool {
@@ -17830,6 +17842,91 @@ mod msg_back_voice_tests {
 mod selbtn_continuous_frame_tests {
     use super::*;
     use std::path::PathBuf;
+
+    fn start_choice(ctx: &mut CommandContext) {
+        let args = [Value::Str("First".into()), Value::Str("Second".into())];
+        let op = constants::elm_value::GLOBAL_SELBTN as u32;
+        assert!(forms::global::dispatch_global_form(ctx, op, &args).unwrap());
+        ctx.update_selbtn_animation(ctx.globals.selbtn.open_anime_time);
+        assert!(ctx.selbtn_accepts_input());
+    }
+
+    #[test]
+    fn excall_can_decide_its_own_choice_by_keyboard_or_mouse() {
+        use input::{VmKey, VmMouseButton};
+        for mouse in [false, true] {
+            let mut ctx = CommandContext::new(PathBuf::from("."));
+            ctx.excall_state.ex_call_flag = true;
+            start_choice(&mut ctx);
+            if mouse {
+                let (x, y) = ctx.globals.selbtn.choices[1].pos;
+                ctx.on_mouse_move(x as i32, y as i32);
+                assert_eq!(ctx.globals.selbtn.cursor, 1);
+                ctx.on_mouse_down(VmMouseButton::Left);
+                ctx.on_mouse_up(VmMouseButton::Left);
+            } else {
+                ctx.on_key_down(VmKey::ArrowDown);
+                ctx.on_key_down(VmKey::Enter);
+            }
+            assert!(!ctx.globals.selbtn.started);
+            assert_eq!(ctx.globals.selbtn.result, 1);
+        }
+    }
+
+    #[test]
+    fn excall_group_wait_does_not_activate_the_callers_choice() {
+        use input::{VmKey, VmMouseButton};
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        start_choice(&mut ctx);
+        let caller_wait = std::mem::take(&mut ctx.wait);
+        ctx.excall_state.ex_call_flag = true;
+        ctx.wait
+            .wait_group_selection(ctx.ids.form_global_stage, 0, 0);
+        let (x, y) = ctx.globals.selbtn.choices[1].pos;
+        ctx.on_mouse_move(x as i32, y as i32);
+        ctx.on_mouse_down(VmMouseButton::Left);
+        ctx.on_mouse_up(VmMouseButton::Left);
+        ctx.on_key_down(VmKey::Enter);
+        assert_eq!(ctx.globals.selbtn.cursor, 0);
+        assert!(ctx.globals.selbtn.started);
+
+        ctx.excall_state.ex_call_flag = false;
+        ctx.wait = caller_wait;
+        ctx.on_key_up(VmKey::Enter);
+        ctx.on_key_down(VmKey::Enter);
+        assert!(!ctx.globals.selbtn.started);
+    }
+
+    #[test]
+    fn choice_routes_release_to_the_pressed_inline_message_button() {
+        use input::VmMouseButton;
+        for release_inside in [true, false] {
+            let mut ctx = CommandContext::new(PathBuf::from("."));
+            ctx.globals.selbtn.started = true;
+            ctx.globals.selbtn.appear_flag = true;
+            ctx.wait.wait_selbtn();
+            // Supply the inline text hit directly, without a rendered window.
+            let form = ctx.active_button_stage_form_id().unwrap();
+            let stage = ctx.globals.stage_forms.entry(form).or_default();
+            let mut group = globals::GroupState::default();
+            group.start();
+            group.hit_message_button = true;
+            group.hit_button_no = 7;
+            stage.group_lists.insert(0, vec![group]);
+
+            ctx.on_mouse_down(VmMouseButton::Left);
+            let stage = ctx.globals.stage_forms.get_mut(&form).unwrap();
+            let group = &mut stage.group_lists.get_mut(&0).unwrap()[0];
+            assert!(group.pushed_message_button);
+            group.hit_message_button = release_inside;
+            ctx.on_mouse_up(VmMouseButton::Left);
+            let group = &ctx.globals.stage_forms[&form].group_lists[&0][0];
+            assert!(!group.pushed_message_button);
+            assert_eq!(group.decided_button_no == 7, release_inside);
+            assert!(!ctx.button_decide_capture);
+            assert!(ctx.globals.selbtn.started);
+        }
+    }
 
     #[test]
     fn wheel_shortcuts_require_dialogue_and_a_complete_notch() {

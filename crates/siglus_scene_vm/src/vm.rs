@@ -16639,6 +16639,52 @@ mod call_frame_save_metadata_tests {
     }
 
     #[test]
+    fn button_excall_runs_immediately_and_restores_the_message_wait() {
+        use crate::runtime::input::VmMouseButton;
+
+        // The caller waits at EOF. Its button calls a command that returns
+        // immediately, so it must not need or consume another dialogue click.
+        let chunk = scene_chunk_with_code(&[CD_EOF, CD_RETURN, 0, 0, 0, 0]);
+        let stream = SceneStream::new(&chunk).unwrap();
+        let mut vm = SceneVm::new(stream, CommandContext::new(PathBuf::from(".")));
+        vm.current_scene_no = Some(0);
+        vm.scene_name_resolve_cache.insert("story".into(), Some(0));
+        vm.user_cmd_resolve_cache.entry(0).or_default().insert(
+            "dialog".into(),
+            ResolvedUserCommand {
+                encoded_no: 0,
+                name: "dialog".into(),
+                target_scene_no: 0,
+                target_offset: 1,
+                include_command: false,
+            },
+        );
+        vm.ctx.ui.begin_wait_message();
+        vm.ctx.wait.wait_message_reveal_then_key();
+        vm.ctx.wait.finish_message_reveal();
+        vm.ctx
+            .globals
+            .pending_button_actions
+            .push(PendingButtonAction {
+                kind: PendingButtonActionKind::UserCall {
+                    scn_name: "story".into(),
+                    cmd_name: "dialog".into(),
+                    z_no: -1,
+                },
+            });
+        vm.process_pending_button_actions().unwrap();
+        assert!(vm.take_script_proc_request());
+        assert!(!vm.is_blocked());
+        assert!(vm.run_script_proc().unwrap());
+        assert!(vm.take_script_proc_pop_request());
+        assert!(vm.ctx.wait.message_key_waiting());
+        assert!(vm.is_blocked());
+        vm.ctx.on_mouse_down(VmMouseButton::Left);
+        vm.ctx.on_mouse_up(VmMouseButton::Left);
+        assert!(!vm.ctx.wait.message_key_waiting());
+    }
+
+    #[test]
     fn exec_return_prefers_per_callee_continuation_for_inline_calls() {
         // Keep the caller and callee continuation offsets inside the scene.
         let code = [constants::cd::NONE; 17];
