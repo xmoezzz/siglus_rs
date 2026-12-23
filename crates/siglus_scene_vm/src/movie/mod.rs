@@ -570,6 +570,13 @@ impl MovieManager {
         self.current.as_ref()
     }
 
+    /// Test hook: simulate a movie that a previous OBJECT/global play left as
+    /// `current` without any active playback.
+    #[cfg(test)]
+    pub(crate) fn set_current_for_test(&mut self, info: MovieInfo) {
+        self.current = Some(info);
+    }
+
     pub fn set_current_append_dir(&mut self, append_dir: impl Into<String>) {
         let append_dir = append_dir.into();
         if self.current_append_dir != append_dir {
