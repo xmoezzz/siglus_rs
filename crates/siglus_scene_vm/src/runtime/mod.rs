@@ -6323,6 +6323,10 @@ impl CommandContext {
         }
         match b {
             input::VmMouseButton::Right => {
+                // The matching right-up is still delivered after close_msg_back_proc()
+                // turns msg_back_open off. Consume it here so the same click cannot
+                // also open the syscom menu through cancel_call_proc().
+                self.suppress_next_right_syscom_open = true;
                 self.close_msg_back_proc();
             }
             input::VmMouseButton::Left => {
@@ -17693,6 +17697,33 @@ mod msg_back_voice_tests {
         ctx.on_mouse_move(x, y - 100);
         assert_eq!(ctx.globals.syscom.msg_back_scroll_pos, scroll);
         assert!(ctx.globals.syscom.msg_back_open);
+    }
+
+    #[test]
+    fn right_click_closes_backlog_without_opening_syscom_menu() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-right-click"));
+        ctx.globals.syscom.msg_back_open = true;
+
+        ctx.on_mouse_down(input::VmMouseButton::Right);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+
+        ctx.on_mouse_up(input::VmMouseButton::Right);
+        assert!(
+            ctx.globals.syscom.pending_proc.is_none(),
+            "the right-up that closes the backlog must not open the syscom menu"
+        );
+
+        // A later, independent right click still opens the menu.
+        ctx.on_mouse_down(input::VmMouseButton::Right);
+        ctx.on_mouse_up(input::VmMouseButton::Right);
+        assert!(matches!(
+            ctx.globals.syscom.pending_proc,
+            Some(globals::SyscomPendingProc {
+                kind: globals::SyscomPendingProcKind::OpenSyscomMenu,
+                ..
+            })
+        ));
     }
 
     #[test]
