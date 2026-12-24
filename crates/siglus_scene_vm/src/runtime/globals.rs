@@ -4684,7 +4684,7 @@ pub struct ObjectRectParam {
     pub right: i64,
     pub bottom: i64,
     /// Packed C++ `C_argb` value: 0xAARRGGBB.
-    pub color_argb: i64,
+    pub color_argb: u32,
 }
 
 #[derive(Debug, Default, Clone)]
