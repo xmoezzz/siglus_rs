@@ -4824,7 +4824,7 @@ fn rebuild_object_after_change_file(
             let rp = obj.rect_param;
             let width = rp.left.abs_diff(rp.right).clamp(1, 32767) as u32;
             let height = rp.top.abs_diff(rp.bottom).clamp(1, 32767) as u32;
-            let packed = rp.color_argb as u32;
+            let packed = rp.color_argb;
             let rgba = (
                 ((packed >> 16) & 0xff) as u8,
                 ((packed >> 8) & 0xff) as u8,
@@ -6817,7 +6817,7 @@ fn restore_object_backend_after_load(
                 let rp = obj.rect_param;
                 let width = rp.left.abs_diff(rp.right).clamp(1, 32767) as u32;
                 let height = rp.top.abs_diff(rp.bottom).clamp(1, 32767) as u32;
-                let packed = rp.color_argb as u32;
+                let packed = rp.color_argb;
                 let rgba = (
                     ((packed >> 16) & 0xff) as u8,
                     ((packed >> 8) & 0xff) as u8,
@@ -12172,7 +12172,7 @@ fn dispatch_object_state_op(
             obj.rect_param.right = r;
             obj.rect_param.bottom = b;
             obj.rect_param.color_argb =
-                ((aa as i64) << 24) | ((rr as i64) << 16) | ((gg as i64) << 8) | bb as i64;
+                ((aa as u32) << 24) | ((rr as u32) << 16) | ((gg as u32) << 8) | bb as u32;
             obj.set_int_prop(&ctx.ids, ctx.ids.obj_disp, if disp { 1 } else { 0 });
             if ctx.ids.obj_x != 0 {
                 obj.set_int_prop(&ctx.ids, ctx.ids.obj_x, x as i64);

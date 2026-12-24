@@ -3187,6 +3187,7 @@ impl App {
                     }
                     if start {
                         self.start_game_end_wipe();
+                        self.script_resume_after_redraw = true;
                         break;
                     }
                     let wipe_done = self
@@ -3198,6 +3199,7 @@ impl App {
                         self.flow.pop();
                         continue;
                     }
+                    self.script_resume_after_redraw = true;
                     break;
                 }
                 ProcType::ReturnToMenu => {
@@ -3228,6 +3230,7 @@ impl App {
                         self.flow.pop();
                         continue;
                     }
+                    self.script_resume_after_redraw = true;
                     break;
                 }
             }
@@ -3787,7 +3790,7 @@ impl App {
         if self
             .flow
             .top()
-            .map(|p| p.ty == ProcType::TimeWait)
+            .map(|p| matches!(p.ty, ProcType::TimeWait | ProcType::GameEndWipe))
             .unwrap_or(false)
         {
             return true;

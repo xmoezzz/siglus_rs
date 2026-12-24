@@ -3694,6 +3694,10 @@ impl ObjectButtonState {
         Some(self.group_no as usize)
     }
 
+    pub fn is_selected(&self) -> bool {
+        self.enabled && self.state == 3
+    }
+
     pub fn is_disabled(&self) -> bool {
         self.enabled && self.state == 4
     }
@@ -4689,7 +4693,7 @@ pub struct ObjectRectParam {
     pub right: i64,
     pub bottom: i64,
     /// Packed C++ `C_argb` value: 0xAARRGGBB.
-    pub color_argb: i64,
+    pub color_argb: u32,
 }
 
 #[derive(Debug, Default, Clone)]

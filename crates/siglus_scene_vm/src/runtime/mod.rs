@@ -2828,7 +2828,7 @@ impl CommandContext {
                             } else {
                                 // The native button manager still owns the hit,
                                 // but C_elm_object::button_event() returns before
-                                // notifying its group when the real state is DISABLE.
+                                // notifying its group when the real state is SELECT or DISABLE.
                                 g.hit_button_no = -1;
                                 g.hit_runtime_slot = None;
                             }
@@ -10361,7 +10361,12 @@ fn pushed_group_button_recursive(
     obj: &globals::ObjectState,
     group_idx: usize,
 ) -> Option<(i64, usize)> {
-    if obj.button.enabled && obj.button.pushed && obj.button.group_idx() == Some(group_idx) {
+    if obj.button.enabled
+        && obj.button.pushed
+        && !obj.button.is_disabled()
+        && !obj.button.is_selected()
+        && obj.button.group_idx() == Some(group_idx)
+    {
         return Some((obj.button.button_no, object_runtime_slot(obj_idx, obj)));
     }
     obj.runtime
@@ -10651,13 +10656,16 @@ fn button_sort_ge(lhs: ButtonSortKey, rhs: ButtonSortKey) -> bool {
 
 fn has_standalone_button_registration(obj: &globals::ObjectState) -> bool {
     // C_elm_object::regist_button() registers an action button independently
-    // of get_button_real_state().  DISABLE is an event-layer state: the button
-    // manager must still hit/capture it so DECIDE cannot leak to the script.
+    // of get_button_real_state().  SELECT and DISABLE are event-layer states:
+    // the button manager must still hit/capture them so DECIDE cannot leak to
+    // the script.
     obj.button.enabled && obj.button.group_idx().is_none() && obj.button.action_no >= 0
 }
 
 fn has_standalone_button_action(obj: &globals::ObjectState) -> bool {
-    has_standalone_button_registration(obj) && !obj.button.is_disabled()
+    has_standalone_button_registration(obj)
+        && !obj.button.is_disabled()
+        && !obj.button.is_selected()
 }
 
 fn button_event_enabled(
@@ -10666,7 +10674,11 @@ fn button_event_enabled(
     mwnd_button_idx: Option<usize>,
     read_skip_runtime_enabled: bool,
 ) -> bool {
+    // C_elm_object::button_event() suppresses hover/push/decide notifications,
+    // SE, and decided actions when the button state is SELECT or DISABLE while
+    // keeping visual state (SELECT vs DISABLE) and hit capture intact.
     !syscom.mwnd_btn_touch_disable
+        && !obj.button.is_selected()
         && !button_effective_disabled(syscom, obj, mwnd_button_idx, read_skip_runtime_enabled)
 }
 
@@ -16347,6 +16359,140 @@ mod rectangle_button_tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn selected_state_group_button_keeps_select_visual_but_ignores_hover_and_click() {
+        let mut ctx = gallery_buttons();
+        let form = ctx.ids.form_global_stage;
+        {
+            let stage = ctx.globals.stage_forms.get_mut(&form).unwrap();
+            let parent = &mut stage.object_lists.get_mut(&1).unwrap()[0];
+            // Mark the first button (button_no = 14) as SELECT, leave the second (13) NORMAL.
+            parent.runtime.child_objects[0].button.state = TNM_BTN_STATE_SELECT;
+        }
+
+        // Visual state stays SELECT (not DISABLE).
+        let stage_ref = &ctx.globals.stage_forms[&form];
+        let first_btn = &stage_ref.object_lists[&1][0].runtime.child_objects[0];
+        assert_eq!(
+            button_real_state_for_visual(
+                &ctx.globals.syscom,
+                stage_ref,
+                1,
+                first_btn,
+                None,
+                ctx.runtime_read_skip_is_enable(),
+            ),
+            TNM_BTN_STATE_SELECT
+        );
+
+        // Hovering and clicking the SELECT button must not report hit/push/decide to the group,
+        // while still capturing the click so it cannot leak to underlying script input.
+        ctx.on_mouse_move(93, 300);
+        assert_eq!(
+            ctx.globals.stage_forms[&form].group_lists[&1][0].hit_button_no,
+            -1
+        );
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert_eq!(
+            ctx.globals.stage_forms[&form].group_lists[&1][0].pushed_button_no,
+            -1
+        );
+        assert!(ctx.button_decide_capture);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert_eq!(
+            ctx.globals.stage_forms[&form].group_lists[&1][0].decided_button_no,
+            globals::TNM_GROUP_NOT_DECIDED
+        );
+        assert!(!ctx.button_decide_capture);
+
+        // A sibling NORMAL button in the same group still hovers and decides normally.
+        ctx.on_mouse_move(193, 300);
+        assert_eq!(
+            ctx.globals.stage_forms[&form].group_lists[&1][0].hit_button_no,
+            13
+        );
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert_eq!(
+            ctx.globals.stage_forms[&form].group_lists[&1][0].decided_button_no,
+            13
+        );
+    }
+
+    #[test]
+    fn selected_state_standalone_button_ignores_decided_action_and_captures_click() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        let form = ctx.ids.form_global_stage;
+        let layer_id = ctx.layers.create_layer();
+        let image_id = ctx.images.solid_rgba((255, 255, 255, 255));
+        let sprite_id = ctx.layers.layer_mut(layer_id).unwrap().create_sprite();
+        let sprite = ctx
+            .layers
+            .layer_mut(layer_id)
+            .unwrap()
+            .sprite_mut(sprite_id)
+            .unwrap();
+        sprite.image_id = Some(image_id);
+        sprite.x = 40;
+        sprite.y = 40;
+        sprite.size_mode = SpriteSizeMode::Explicit {
+            width: 120,
+            height: 40,
+        };
+
+        let mut btn = globals::ObjectState::default();
+        btn.init_param_like();
+        btn.used = true;
+        btn.object_type = 1;
+        btn.backend = globals::ObjectBackend::Rect {
+            layer_id,
+            sprite_id,
+            width: 120,
+            height: 40,
+        };
+        btn.rect_param.left = 40;
+        btn.rect_param.top = 40;
+        btn.rect_param.right = 160;
+        btn.rect_param.bottom = 80;
+        btn.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
+        btn.button.enabled = true;
+        btn.button.button_no = 1;
+        btn.button.group_no = -1;
+        btn.button.action_no = 1;
+        btn.button.state = TNM_BTN_STATE_SELECT;
+        btn.button.decided_action_scn_name = "test_scn".to_string();
+        btn.button.decided_action_cmd_name = "test_cmd".to_string();
+
+        ctx.globals
+            .stage_forms
+            .entry(form)
+            .or_default()
+            .object_lists
+            .insert(1, vec![btn]);
+
+        ctx.on_mouse_move(60, 50);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.button_decide_capture);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(ctx.globals.pending_button_actions.is_empty());
+        assert!(!ctx.button_decide_capture);
+
+        // Switching back to NORMAL restores decided action execution.
+        ctx.globals
+            .stage_forms
+            .get_mut(&form)
+            .unwrap()
+            .object_lists
+            .get_mut(&1)
+            .unwrap()[0]
+            .button
+            .state = TNM_BTN_STATE_NORMAL;
+        ctx.on_mouse_move(60, 50);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert_eq!(ctx.globals.pending_button_actions.len(), 1);
     }
 }
 

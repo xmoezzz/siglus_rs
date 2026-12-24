@@ -9570,7 +9570,7 @@ impl<'a> SceneVm<'a> {
         w.push_i32(Self::save_i32(obj.rect_param.top));
         w.push_i32(Self::save_i32(obj.rect_param.right));
         w.push_i32(Self::save_i32(obj.rect_param.bottom));
-        w.push_i32(Self::save_i32(obj.rect_param.color_argb));
+        w.push_u32(obj.rect_param.color_argb);
         // C_elm_object_param_string.
         w.push_i32(Self::save_i32(obj.string_param.moji_size));
         w.push_i32(Self::save_i32(obj.string_param.moji_space_x));
@@ -9793,7 +9793,7 @@ impl<'a> SceneVm<'a> {
         obj.rect_param.top = rd.i32()? as i64;
         obj.rect_param.right = rd.i32()? as i64;
         obj.rect_param.bottom = rd.i32()? as i64;
-        obj.rect_param.color_argb = rd.i32()? as i64;
+        obj.rect_param.color_argb = rd.i32()? as u32;
         obj.string_param.moji_size = rd.i32()? as i64;
         obj.string_param.moji_space_x = rd.i32()? as i64;
         obj.string_param.moji_space_y = rd.i32()? as i64;
@@ -15163,6 +15163,37 @@ mod command_dispatch_tests {
         assert_eq!(object.runtime.prop_events.src_clip_left.value, 12);
         assert_eq!(rd.i32().unwrap(), 12345);
         assert!(rd.remaining().is_empty());
+    }
+
+    #[test]
+    fn native_rect_object_save_round_trip_preserves_high_alpha_argb() {
+        use crate::original_save::{OriginalStreamReader, OriginalStreamWriter};
+        let vm = test_vm();
+        for color_argb in [
+            0xFF00_0000_u32,
+            0xFFFF_FFFF_u32,
+            0xCC12_3456_u32,
+            0x0011_2233_u32,
+        ] {
+            let mut obj = runtime::globals::ObjectState::default();
+            obj.init_param_like();
+            obj.used = true;
+            obj.object_type = 1;
+            obj.rect_param.left = 0;
+            obj.rect_param.top = 0;
+            obj.rect_param.right = 1920;
+            obj.rect_param.bottom = 190;
+            obj.rect_param.color_argb = color_argb;
+
+            let mut w = OriginalStreamWriter::new();
+            vm.write_cpp_object(&mut w, &obj);
+            let bytes = w.into_inner();
+            let mut rd = OriginalStreamReader::new(&bytes);
+            let restored = SceneVm::read_cpp_object(&mut rd).unwrap();
+            assert_eq!(restored.object_type, 1);
+            assert_eq!(restored.rect_param.color_argb, color_argb);
+            assert!(rd.remaining().is_empty());
+        }
     }
 
     #[test]
