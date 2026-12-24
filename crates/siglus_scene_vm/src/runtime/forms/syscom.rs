@@ -529,7 +529,7 @@ fn get_toggle_get(op: i32, st: &crate::runtime::globals::SyscomRuntimeState) -> 
         }
         CHECK_MSG_BACK_ENABLE => st.msg_back.check_enabled(),
         CHECK_MSG_BACK_OPEN => {
-            if st.msg_back_open {
+            if st.msg_back_open || st.msg_back_resume_depth.is_some() {
                 1
             } else {
                 0
@@ -726,6 +726,28 @@ pub fn menu_load_slot(ctx: &mut CommandContext, quick: bool, idx: usize) {
     };
     load_save_slot(ctx, kind, idx);
     ctx.request_runtime_load(runtime_save_kind(kind), idx);
+}
+
+/// tnm_syscom_msgbk_load validates the target before prompting or playing SE.
+pub(crate) fn request_backlog_load(
+    ctx: &mut CommandContext,
+    tid: [u16; 7],
+    warning: bool,
+    se_play: bool,
+    fade_out: bool,
+) {
+    if !ctx.has_backlog_save(tid) {
+        return;
+    }
+    ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
+        kind: SyscomPendingProcKind::BacklogLoad,
+        warning: warning && saveload_alert_on(ctx),
+        se_play,
+        fade_out,
+        leave_msgbk: false,
+        save_id: 0,
+        save_tid: Some(tid),
+    });
 }
 
 fn saveload_alert_on(ctx: &CommandContext) -> bool {
@@ -2471,53 +2493,6 @@ fn load_capture_flags_sidecar(
         }
     }
     true
-}
-
-fn write_msg_back(ctx: &CommandContext) {
-    let form_id = ctx.ids.form_global_msgbk;
-    if form_id == 0 {
-        return;
-    }
-    let Some(st) = ctx.globals.msgbk_forms.get(&form_id) else {
-        return;
-    };
-    let dir = save_dir(&ctx.project_dir);
-    let path = dir.join("msg_back.txt");
-
-    let mut out = String::new();
-    for idx in st.ordered_history_indices() {
-        let Some(entry) = st.history.get(idx) else {
-            continue;
-        };
-        out.push_str(&format!("-- entry {} --\n", idx));
-        if !entry.original_name.is_empty() || !entry.disp_name.is_empty() {
-            out.push_str("NAME: ");
-            out.push_str(&entry.disp_name);
-            out.push('\n');
-        }
-        if !entry.msg_str.is_empty() {
-            if entry.pct_flag {
-                out.push_str(&format!(
-                    "IMG: {} {} {}\n",
-                    entry.msg_str, entry.pct_pos_x, entry.pct_pos_y
-                ));
-            } else {
-                out.push_str("TEXT: ");
-                out.push_str(&entry.msg_str);
-                out.push('\n');
-            }
-        }
-        for (koe_no, chara_no) in entry.koe_no_list.iter().zip(entry.chr_no_list.iter()) {
-            out.push_str(&format!("KOE: {} {}\n", koe_no, chara_no));
-        }
-        if entry.scn_no >= 0 || entry.line_no >= 0 {
-            out.push_str(&format!("SCENE_LINE: {} {}\n", entry.scn_no, entry.line_no));
-        }
-        out.push('\n');
-    }
-    if std::fs::write(&path, out).is_ok() {
-        mark_game_file_written(&path);
-    }
 }
 
 fn open_msg_back_proc(ctx: &mut CommandContext) -> bool {
@@ -4674,6 +4649,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.globals.syscom.end_game = enabled;
             ctx.globals.syscom.save_feature = enabled;
             ctx.globals.syscom.load_feature = enabled;
+            ctx.globals.syscom.msg_back_resume_depth = None;
             ctx.globals.syscom.msg_back_open = false;
             ctx.runtime_update_read_skip_menu();
         }
@@ -4692,6 +4668,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.globals.syscom.last_menu_call = OPEN_MSG_BACK;
         }
         CLOSE_MSG_BACK => {
+            ctx.globals.syscom.msg_back_resume_depth = None;
             ctx.globals.syscom.msg_back_open = false;
             ctx.globals.syscom.msg_back_proc_initialized = false;
             ctx.globals.syscom.last_menu_call = CLOSE_MSG_BACK;
@@ -5007,18 +4984,15 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             return Ok(true);
         }
         MSG_BACK_LOAD => {
-            ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
-                kind: SyscomPendingProcKind::BacklogLoad,
-                warning: p_bool(params, 0),
-                se_play: p_bool(params, 1),
-                fade_out: p_bool(params, 2),
-                leave_msgbk: false,
-                save_id: 0,
-                save_tid: Some(ctx.globals.syscom.msg_back_load_tid),
-            });
+            let tid = ctx.globals.syscom.msg_back_load_tid;
+            request_backlog_load(
+                ctx,
+                tid,
+                p_bool(params, 0),
+                p_bool(params, 1),
+                p_bool(params, 2),
+            );
             ctx.globals.syscom.last_menu_call = MSG_BACK_LOAD;
-            ctx.globals.syscom.msg_back_open = false;
-            write_msg_back(ctx);
         }
         GET_SAVE_CNT => {
             let v = configured_save_count(ctx, false) as i64;

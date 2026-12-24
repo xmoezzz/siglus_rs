@@ -25,7 +25,7 @@ use crate::runtime::globals::{
 };
 use crate::runtime::input::{VmKey, VmMouseButton};
 use crate::runtime::wait::VmWait;
-use crate::runtime::{CommandContext, FrameCaptureBackendRef, ProcKind, native_ui};
+use crate::runtime::{BacklogWipe, CommandContext, FrameCaptureBackendRef, ProcKind, native_ui};
 use crate::scene_stream::SceneStream;
 use crate::vm::{SceneVm, VmConfig};
 
@@ -90,6 +90,8 @@ enum ProcType {
     StartWarning,
     SyscomWarning,
     MsgBack,
+    BacklogLoad([u16; 7]),
+    BacklogWipe(BacklogWipe),
     ReturnToMenu,
     GameEndWipe,
     Disp,
@@ -418,6 +420,8 @@ impl SiglusHost {
         match top {
             Some(
                 ProcType::GameEndWipe
+                | ProcType::BacklogLoad(_)
+                | ProcType::BacklogWipe(_)
                 | ProcType::TimeWait
                 | ProcType::StartWarning
                 | ProcType::Disp
@@ -899,7 +903,12 @@ impl SiglusHost {
 
         self.vm.ctx.globals.syscom.menu_open = false;
         self.vm.ctx.globals.syscom.menu_kind = None;
-        if proc.kind != SyscomPendingProcKind::MsgBack {
+        if !matches!(
+            proc.kind,
+            SyscomPendingProcKind::MsgBack
+                | SyscomPendingProcKind::BacklogLoad
+                | SyscomPendingProcKind::BacklogLoadCall
+        ) {
             self.vm.ctx.globals.syscom.msg_back_open = false;
         }
 
@@ -1008,8 +1017,7 @@ impl SiglusHost {
                     );
                     return Ok(false);
                 };
-                self.vm.ctx.globals.syscom.msg_back_load_tid = tid;
-                match self.vm.start_msg_back_load_call() {
+                match self.vm.start_msg_back_load_call(tid) {
                     Ok(true) => Ok(true),
                     Ok(false) => {
                         self.vm.ctx.unknown.record_note(&format!(
@@ -1030,35 +1038,10 @@ impl SiglusHost {
             SyscomPendingProcKind::BacklogLoad => {
                 if proc.warning {
                     self.begin_syscom_warning(proc);
-                    return Ok(true);
+                } else {
+                    self.queue_backlog_load(proc);
                 }
-                let Some(tid) = proc.save_tid else {
-                    self.vm.ctx.unknown.record_note(
-                        "SYSCOM.MSG_BACK_LOAD did not carry the original seven-WORD backlog target",
-                    );
-                    return Ok(false);
-                };
-                match self.vm.restore_backlog_snapshot(tid) {
-                    Ok(true) => {
-                        let _ = self.vm.take_runtime_load_completed();
-                        self.finish_runtime_load();
-                        Ok(true)
-                    }
-                    Ok(false) => {
-                        self.vm.ctx.unknown.record_note(&format!(
-                            "SYSCOM.MSG_BACK_LOAD target {:?} is not available in the current backlog map",
-                            tid
-                        ));
-                        Ok(false)
-                    }
-                    Err(error) => {
-                        self.vm.ctx.unknown.record_note(&format!(
-                            "SYSCOM.MSG_BACK_LOAD target {:?} could not be restored: {error:#}",
-                            tid
-                        ));
-                        Ok(false)
-                    }
-                }
+                Ok(true)
             }
             SyscomPendingProcKind::MsgBack => {
                 if self.vm.ctx.globals.syscom.msg_back_open {
@@ -1225,10 +1208,9 @@ impl SiglusHost {
                 "#WARNINGINFO.LOAD_WARNING_STR",
                 "WARNINGINFO.LOAD_WARNING_STR",
             ],
-            SyscomPendingProcKind::BacklogLoad => &[
-                "#WARNINGINFO.MSGBK_WARNING_STR",
-                "WARNINGINFO.MSGBK_WARNING_STR",
-            ],
+            SyscomPendingProcKind::BacklogLoad => {
+                &["#LOADINFO.MSGBK_WARNING_STR", "LOADINFO.MSGBK_WARNING_STR"]
+            }
             _ => &[
                 "#WARNINGINFO.RETURNMENU_WARNING_STR",
                 "WARNINGINFO.RETURNMENU_WARNING_STR",
@@ -1244,7 +1226,7 @@ impl SiglusHost {
             SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad => {
                 "セーブデータをロードしてもよろしいですか？"
             }
-            SyscomPendingProcKind::BacklogLoad => "このメッセージ位置へ戻ってもよろしいですか？",
+            SyscomPendingProcKind::BacklogLoad => "ロードしてもよろしいですか？",
             _ => "タイトルに戻ってもよろしいですか？",
         };
         let cfg = self.vm.ctx.tables.gameexe.as_ref();
@@ -1288,6 +1270,18 @@ impl SiglusHost {
             }
         }
         (0, 1000)
+    }
+
+    fn queue_backlog_load(&mut self, proc: SyscomPendingProc) {
+        let vm = &mut self.vm;
+        let Some(tid) = vm.ctx.accept_backlog_load(&proc) else {
+            return;
+        };
+        self.flow.push(ProcType::BacklogLoad(tid), 0);
+        if proc.fade_out {
+            self.flow.push(ProcType::BacklogWipe(BacklogWipe::Out), 0);
+            self.flow.push(ProcType::Disp, 0);
+        }
     }
 
     fn queue_end_game_proc(&mut self, proc: SyscomPendingProc) {
@@ -1627,25 +1621,7 @@ impl SiglusHost {
                                         proc.save_id.max(0) as usize,
                                     );
                                 }
-                                SyscomPendingProcKind::BacklogLoad => {
-                                    let Some(tid) = proc.save_tid else {
-                                        break;
-                                    };
-                                    match self.vm.restore_backlog_snapshot(tid) {
-                                        Ok(true) => {
-                                            let _ = self.vm.take_runtime_load_completed();
-                                            self.finish_runtime_load();
-                                        }
-                                        Ok(false) => self.vm.ctx.unknown.record_note(&format!(
-                                            "SYSCOM.MSG_BACK_LOAD target {:?} is not available in the current backlog map",
-                                            tid
-                                        )),
-                                        Err(error) => self.vm.ctx.unknown.record_note(&format!(
-                                            "SYSCOM.MSG_BACK_LOAD target {:?} could not be restored: {error:#}",
-                                            tid
-                                        )),
-                                    }
-                                }
+                                SyscomPendingProcKind::BacklogLoad => self.queue_backlog_load(proc),
                                 _ => {}
                             }
                         }
@@ -1675,6 +1651,30 @@ impl SiglusHost {
                 ProcType::Disp => {
                     self.flow.pop();
                     self.script_resume_after_redraw = true;
+                    break;
+                }
+                ProcType::BacklogWipe(direction) => {
+                    let vm = &mut self.vm;
+                    if vm.ctx.poll_backlog_wipe(direction) {
+                        self.flow.pop();
+                        continue;
+                    }
+                    self.script_resume_after_redraw = true;
+                    break;
+                }
+                ProcType::BacklogLoad(tid) => {
+                    self.flow.pop();
+                    let vm = &mut self.vm;
+                    if !vm.restore_backlog_snapshot(tid)? {
+                        continue;
+                    }
+                    let _ = vm.take_runtime_load_completed();
+                    self.finish_runtime_load();
+                    // tnm_backlog_load_proc runs one frame before fading in.
+                    self.flow.push(ProcType::BacklogWipe(BacklogWipe::In), 0);
+                    self.script_needs_pump = false;
+                    self.script_resume_after_redraw = true;
+                    self.suppress_render_once = true;
                     break;
                 }
                 ProcType::GameEndWipe => {

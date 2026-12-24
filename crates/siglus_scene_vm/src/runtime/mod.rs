@@ -364,6 +364,13 @@ pub struct RuntimeLoadRequest {
     pub index: usize,
 }
 
+/// The two system wipe ranges used by tnm_backlog_load_proc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacklogWipe {
+    Out,
+    In,
+}
+
 /// Engine-side cache mirroring the C++ `S_tnm_local_save` (a.k.a. `Gp_eng->m_local_save`).
 /// Populated by GLOBAL_SAVEPOINT (`tnm_save_local`) and after a successful load
 /// (`tnm_load_local_on_file`). All save-to-file paths (normal / quick / end) must
@@ -580,8 +587,10 @@ pub struct CommandContext {
     /// snapshot at the next safe boundary, after the auto savepoint for the
     /// message block has been built.
     pending_backlog_message: bool,
-    /// GLOBAL.CLEAR_MSGBK also drops the process-local message-back snapshots.
-    pending_backlog_clear: bool,
+    // A system wipe must not overwrite the scenario's NEXT stage.
+    pub(crate) backlog_wipe: Option<(BacklogWipe, globals::WipeState)>,
+    /// Gp_backlog_save is session state, independent of saved history and scene resets.
+    pub(crate) backlog_saves: std::collections::HashMap<[u16; 7], LocalSaveSnapshot>,
 
     frame_clock_last: Option<crate::platform_time::Instant>,
     /// Nanoseconds left after converting wall-clock frame intervals to the
@@ -593,6 +602,7 @@ pub struct CommandContext {
     /// Last message-back control under the mouse. `#BUTTON.SE.*.HIT` must only
     /// play when the pointer enters a different control.
     msg_back_hovered: Option<ui::MsgBackHitAction>,
+    msg_back_pressed: Option<ui::MsgBackHitAction>,
     stage_button_focus: Option<button_navigation::StageButton>,
     suppress_next_right_syscom_open: bool,
 }
@@ -827,14 +837,8 @@ impl CommandContext {
         std::mem::take(&mut self.pending_backlog_message)
     }
 
-    /// Drop every in-memory message-back snapshot. The original calls
-    /// `tnm_remove_backlog_save()` from GLOBAL.CLEAR_MSGBK and scene loads.
-    pub fn request_backlog_clear(&mut self) {
-        self.pending_backlog_clear = true;
-    }
-
-    pub fn take_pending_backlog_clear(&mut self) -> bool {
-        std::mem::take(&mut self.pending_backlog_clear)
+    pub fn has_backlog_save(&self, tid: [u16; 7]) -> bool {
+        tid != [0; 7] && self.backlog_saves.contains_key(&tid)
     }
 
     pub fn request_sel_point_with_result(&mut self, result: i64) {
@@ -865,6 +869,7 @@ impl CommandContext {
         // torn down here so the save/load menu we're loading away from can't leak
         // through to the restored scene. Without this, a stage that the live save menu
         // populated but the snapshot omits would survive across the load.
+        self.backlog_wipe = None;
         self.layers.clear_all();
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
@@ -884,6 +889,7 @@ impl CommandContext {
         self.disp_because_msg_wait_cnt_max = 0;
         self.last_button_hover_sound_pos = None;
         self.msg_back_hovered = None;
+        self.msg_back_pressed = None;
         self.stage_button_focus = None;
         // The save/load menu runs as an EXCALL scene. Loading replaces that
         // script context without executing EXCALL.FREE, so its ready flag must
@@ -907,6 +913,7 @@ impl CommandContext {
         self.globals.syscom.menu_result = None;
         self.globals.syscom.fallback_dialog = None;
         self.globals.syscom.fallback_origin = None;
+        self.globals.syscom.msg_back_resume_depth = None;
         self.globals.syscom.msg_back_open = false;
         self.globals.syscom.msg_back_proc_initialized = false;
         // The menu hides the game message window before EXCALL. A load replaces
@@ -1719,11 +1726,13 @@ impl CommandContext {
             pending_auto_savepoint: false,
             pending_sel_point_result: None,
             pending_backlog_message: false,
-            pending_backlog_clear: false,
+            backlog_wipe: None,
+            backlog_saves: Default::default(),
             frame_clock_last: None,
             frame_clock_sub_ms_ns: 0,
             last_button_hover_sound_pos: None,
             msg_back_hovered: None,
+            msg_back_pressed: None,
             stage_button_focus: None,
             suppress_next_right_syscom_open: false,
         };
@@ -2578,12 +2587,14 @@ impl CommandContext {
         self.local_save_snapshot = None;
         self.pending_auto_savepoint = false;
         self.pending_sel_point_result = None;
+        self.globals.syscom.msg_back_resume_depth = None;
         self.pending_backlog_message = false;
-        self.pending_backlog_clear = false;
+        self.backlog_wipe = None;
         self.frame_clock_last = None;
         self.frame_clock_sub_ms_ns = 0;
         self.last_button_hover_sound_pos = None;
         self.msg_back_hovered = None;
+        self.msg_back_pressed = None;
         self.stage_button_focus = None;
 
         self.set_active_append(append_dir, append_name);
@@ -3968,6 +3979,15 @@ impl CommandContext {
             return;
         }
         self.input.on_key_up(k);
+        if self.globals.syscom.msg_back_open
+            && let Some(vk @ (0x0d | 0x58)) = input::vmkey_to_vk_code(k)
+        {
+            if self.input.use_vk_down_up_stock(vk) && self.globals.system.messagebox_modal.is_none()
+            {
+                self.msg_back_click_event();
+            }
+            return;
+        }
         if self.editbox_accepts_keyboard_input()
             && !matches!(k, input::VmKey::F(_) | input::VmKey::Other(_))
         {
@@ -4925,6 +4945,10 @@ impl CommandContext {
         } else {
             real_delta_ms
         };
+        if let Some((_, wipe)) = &mut self.backlog_wipe {
+            wipe.advance(game_delta_ms);
+            return;
+        }
         self.update_selbtn_animation(game_delta_ms as i64);
         let trace = env_is_set!("SG_CTX_TICK_TRACE");
         if trace {
@@ -6365,6 +6389,7 @@ impl CommandContext {
         };
         self.globals.syscom.msg_back_slider_dragging = false;
         self.globals.syscom.msg_back_content_dragging = false;
+        self.globals.syscom.msg_back_press_pos = None;
         self.globals.syscom.msg_back_proc_initialized = true;
     }
 
@@ -6375,6 +6400,7 @@ impl CommandContext {
         self.globals.syscom.read_skip.onoff = false;
         self.globals.syscom.msg_back_open = true;
         self.msg_back_hovered = None;
+        self.msg_back_pressed = None;
         self.prepare_text_font();
         self.globals.syscom.pending_proc = Some(globals::SyscomPendingProc {
             kind: globals::SyscomPendingProcKind::MsgBack,
@@ -6390,10 +6416,13 @@ impl CommandContext {
     }
 
     fn close_msg_back_proc(&mut self) {
+        self.globals.syscom.msg_back_resume_depth = None;
         self.globals.syscom.msg_back_open = false;
         self.msg_back_hovered = None;
+        self.msg_back_pressed = None;
         self.globals.syscom.msg_back_slider_dragging = false;
         self.globals.syscom.msg_back_content_dragging = false;
+        self.globals.syscom.msg_back_press_pos = None;
         self.globals.syscom.msg_back_proc_initialized = false;
         self.ui.set_msg_back_projection(None);
         self.ui.set_sys_overlay(false, String::new());
@@ -6434,12 +6463,109 @@ impl CommandContext {
         }
     }
 
+    pub fn accept_backlog_load(&mut self, proc: &globals::SyscomPendingProc) -> Option<[u16; 7]> {
+        let tid = proc.save_tid.filter(|&id| self.has_backlog_save(id))?;
+        self.close_msg_back_proc();
+        self.input.use_current();
+        if proc.se_play
+            && self
+                .tables
+                .se_file_names
+                .get(5)
+                .is_some_and(Option::is_some)
+        {
+            self.play_button_se_no(5); // TNM_SE_TYPE_LOAD
+        }
+        Some(tid)
+    }
+
+    /// Poll only on the host thread. Hold the final black frame until the
+    /// snapshot replaces the old scene, even if no input arrives.
+    pub fn poll_backlog_wipe(&mut self, direction: BacklogWipe) -> bool {
+        if let Some((_, wipe)) = &self.backlog_wipe {
+            if !wipe.is_done() {
+                return false;
+            }
+            self.backlog_wipe = None;
+            return true;
+        }
+        let (kind, time) = self.gameexe_pair_default("LOAD.WIPE", (0, 1000));
+        let skip = self.globals.syscom.original_config.no_wipe_anime_flag || time <= 0;
+        if direction == BacklogWipe::Out {
+            let _ = self.bgm.stop_fade(if skip { 0 } else { time });
+            let _ = self.koe.stop(None);
+            let _ = self.pcm.stop_all(None);
+        }
+        if skip {
+            return true;
+        }
+        let wipe = globals::WipeState::new(
+            self.ids.form_global_stage,
+            None,
+            None,
+            kind as i32,
+            time as i32,
+            0,
+            0,
+            Vec::new(),
+            i32::MIN,
+            i32::MAX,
+            i32::MIN,
+            i32::MAX,
+            true,
+            0,
+            0,
+        );
+        self.backlog_wipe = Some((direction, wipe));
+        false
+    }
+
+    fn msg_back_load_call(&mut self, index: usize) {
+        let Some(tid) = self
+            .msg_back_state()
+            .and_then(|state| state.history.get(index))
+            .map(|entry| entry.save_id)
+            .filter(|&tid| self.has_backlog_save(tid))
+        else {
+            return;
+        };
+        if self.msg_back_load_call_target().is_some() {
+            self.globals.syscom.pending_proc = Some(globals::SyscomPendingProc {
+                kind: globals::SyscomPendingProcKind::BacklogLoadCall,
+                warning: false,
+                se_play: false,
+                fade_out: false,
+                leave_msgbk: false,
+                save_id: 0,
+                save_tid: Some(tid),
+            });
+        } else {
+            forms::syscom::request_backlog_load(self, tid, true, true, true);
+        }
+    }
+
+    fn msg_back_click_event(&mut self) {
+        let Ok(index) = usize::try_from(self.globals.syscom.msg_back_mouse_target_no) else {
+            return;
+        };
+        match self.gameexe_i64_default("MSGBK.MSG_CLICK_ACTION", 1) {
+            1 => self.replay_msg_back_koe(index),
+            2 => self.msg_back_load_call(index),
+            _ => {}
+        }
+    }
+
     fn handle_msg_back_key(&mut self, k: input::VmKey) -> bool {
         if !self.globals.syscom.msg_back_open {
             return false;
         }
         match k {
-            input::VmKey::Escape | input::VmKey::Enter | input::VmKey::Space => {
+            input::VmKey::Enter | input::VmKey::Letter('X' | 'x') => {
+                if !self.is_vm_key_disabled(k) {
+                    self.input.on_key_down(k);
+                }
+            }
+            input::VmKey::Escape | input::VmKey::Space => {
                 self.close_msg_back_proc();
             }
             input::VmKey::ArrowUp | input::VmKey::ArrowLeft => self.msg_back_target_up(),
@@ -6483,45 +6609,14 @@ impl CommandContext {
                     Some(ui::MsgBackHitAction::Close) => self.close_msg_back_proc(),
                     Some(ui::MsgBackHitAction::Up) => self.msg_back_target_up(),
                     Some(ui::MsgBackHitAction::Down) => self.msg_back_target_down(),
-                    Some(ui::MsgBackHitAction::ReplayKoe(index)) => self.replay_msg_back_koe(index),
-                    Some(ui::MsgBackHitAction::Load(history_index)) => {
-                        let tid = self
-                            .msg_back_state()
-                            .and_then(|st| st.history.get(history_index))
-                            .filter(|entry| {
-                                entry.save_id_check_flag
-                                    && entry.save_available
-                                    && entry.save_id != [0; 7]
-                            })
-                            .map(|entry| entry.save_id);
-                        if let Some(tid) = tid {
-                            // C_elm_msg_back::load_call() hands the selected
-                            // seven-WORD S_tid to MSGBK.LOAD_CALL when it is
-                            // configured; otherwise the original engine runs
-                            // its built-in confirmation/load directly.
-                            self.globals.syscom.msg_back_load_tid = tid;
-                            let kind = if self.msg_back_load_call_target().is_some() {
-                                globals::SyscomPendingProcKind::BacklogLoadCall
-                            } else {
-                                globals::SyscomPendingProcKind::BacklogLoad
-                            };
-                            self.globals.syscom.pending_proc =
-                                Some(globals::SyscomPendingProc {
-                                    kind,
-                                    warning: kind == globals::SyscomPendingProcKind::BacklogLoad,
-                                    se_play: true,
-                                    fade_out: true,
-                                    leave_msgbk: false,
-                                    save_id: 0,
-                                    save_tid: Some(tid),
-                                });
-                            self.close_msg_back_proc();
-                        } else {
-                            println!(
-                                "[SG_MSGBK] ignored load button for history {}: no resident snapshot",
-                                history_index
-                            );
-                        }
+                    Some(
+                        action @ (ui::MsgBackHitAction::ReplayKoe(_)
+                        | ui::MsgBackHitAction::Load(_)),
+                    ) => {
+                        self.msg_back_pressed = Some(action);
+                        let template =
+                            self.gameexe_i64_default(Self::msg_back_control_se_key(action), 0);
+                        self.play_button_template_se(template, ButtonSeEvent::Push);
                     }
                     Some(ui::MsgBackHitAction::Slider) => {
                         self.globals.syscom.msg_back_slider_dragging = true;
@@ -6531,7 +6626,10 @@ impl CommandContext {
                     }
                     None => {
                         if self.msg_back_window_contains(self.input.mouse_x, self.input.mouse_y) {
-                            self.globals.syscom.msg_back_content_dragging = true;
+                            self.handle_msg_back_mouse_move();
+                            self.globals.syscom.msg_back_press_pos =
+                                Some((self.input.mouse_x, self.input.mouse_y));
+                            self.globals.syscom.msg_back_content_dragging = false;
                             self.globals.syscom.msg_back_content_drag_start_mouse =
                                 self.input.mouse_y;
                             self.globals.syscom.msg_back_content_drag_start_scroll_pos =
@@ -6550,8 +6648,29 @@ impl CommandContext {
             return false;
         }
         if matches!(b, input::VmMouseButton::Left) {
+            let clicked = self.globals.syscom.msg_back_press_pos.take()
+                == Some((self.input.mouse_x, self.input.mouse_y))
+                && !self.globals.syscom.msg_back_content_dragging;
             self.globals.syscom.msg_back_slider_dragging = false;
             self.globals.syscom.msg_back_content_dragging = false;
+            if let Some(action) = self.msg_back_pressed.take() {
+                if self
+                    .ui
+                    .msg_back_hit_action(self.input.mouse_x, self.input.mouse_y)
+                    == Some(action)
+                {
+                    let template =
+                        self.gameexe_i64_default(Self::msg_back_control_se_key(action), 0);
+                    self.play_button_template_se(template, ButtonSeEvent::Decide);
+                    match action {
+                        ui::MsgBackHitAction::ReplayKoe(index) => self.replay_msg_back_koe(index),
+                        ui::MsgBackHitAction::Load(index) => self.msg_back_load_call(index),
+                        _ => {}
+                    }
+                }
+            } else if clicked {
+                self.msg_back_click_event();
+            }
         }
         true
     }
@@ -6571,6 +6690,12 @@ impl CommandContext {
                 );
             self.msg_back_update_pos_from_slider(&layout);
             return true;
+        }
+        if let Some(start) = self.globals.syscom.msg_back_press_pos
+            && start != (self.input.mouse_x, self.input.mouse_y)
+        {
+            self.globals.syscom.msg_back_content_dragging = true;
+            self.globals.syscom.msg_back_mouse_target_no = -1;
         }
         if self.globals.syscom.msg_back_content_dragging {
             let layout = self.build_msg_back_layout();
@@ -6885,7 +7010,7 @@ impl CommandContext {
                             Some(ui::MsgBackHitAction::ReplayKoe(index))
                                 if index == layout_entry.history_index
                         ),
-                        pushed,
+                        pushed && self.msg_back_pressed == hovered,
                     );
                     koe_buttons.push(ui::MsgBackEntryButtonProjection {
                         history_index: layout_entry.history_index,
@@ -6895,7 +7020,7 @@ impl CommandContext {
                         visual,
                     });
                 }
-                if is_in_rect && entry.save_id_check_flag && entry.save_available {
+                if is_in_rect && self.has_backlog_save(entry.save_id) {
                     let visual = self.msg_back_button_visual(
                         "MSGBK_ITEM.LOAD_BTN",
                         matches!(
@@ -6903,7 +7028,7 @@ impl CommandContext {
                             Some(ui::MsgBackHitAction::Load(index))
                                 if index == layout_entry.history_index
                         ),
-                        pushed,
+                        pushed && self.msg_back_pressed == hovered,
                     );
                     load_buttons.push(ui::MsgBackEntryButtonProjection {
                         history_index: layout_entry.history_index,
@@ -8923,7 +9048,34 @@ impl CommandContext {
 
     fn render_frame_with_effects_inner(&mut self, include_mouse_cursor: bool) -> RenderFrame {
         let (pre_wipe_list, debug_lines, mut object_keys) = self.build_render_list_pre_wipe();
-        let frame = if let Some(wipe_state) = self.globals.wipe.as_ref().cloned() {
+        let frame = if let Some((direction, wipe)) = &self.backlog_wipe {
+            let mut scene = pre_wipe_list;
+            scene.retain(render_sprite_visible_for_submit);
+            // Wipe compositing goes from NEXT to FRONT. An empty full-screen
+            // input is cleared to black by the renderer.
+            let (current, next) = match direction {
+                BacklogWipe::Out => (Vec::new(), scene),
+                BacklogWipe::In => (scene, Vec::new()),
+            };
+            let mut plan = WipeRenderPlan {
+                under: Vec::new(),
+                current,
+                next,
+                over: Vec::new(),
+                wipe_type: wipe.wipe_type,
+                option: Vec::new(),
+                progress: wipe.progress(),
+                mask_image_id: None,
+                random_seed: wipe.random_seed,
+            };
+            if include_mouse_cursor {
+                self.append_mouse_cursor_sprite(&mut plan.over);
+            }
+            RenderFrame {
+                sprites: Vec::new(),
+                wipe: Some(plan),
+            }
+        } else if let Some(wipe_state) = self.globals.wipe.as_ref().cloned() {
             let (wipe_begin_order, wipe_end_order) =
                 effective_wipe_render_order_bounds(self, &wipe_state);
             let base = self.layers.render_list_excluding(|layer_id, sprite_id| {
@@ -18001,6 +18153,80 @@ mod msg_back_voice_tests {
     }
 
     #[test]
+    fn backlog_row_clicks_differ_from_drags_and_obey_load_alert() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        let form = ctx.ids.form_global_msgbk;
+        let tid = [2026, 12, 2, 4, 5, 6, 7];
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MSGBK.MSG_CLICK_ACTION=2",
+        ));
+        let st = ctx.globals.msgbk_forms.entry(form).or_default();
+        st.add_msg("A line of text", "", 1, 2);
+        st.history[0].save_id = tid;
+        ctx.globals.syscom.msg_back_open = true;
+        let projection = ctx.build_msg_back_projection().unwrap();
+        let x = projection.window_x + 100;
+        let y = projection.window_y + projection.text_entries[0].y + 4;
+        ctx.ui.set_msg_back_projection(Some(projection));
+        ctx.on_mouse_move(x, y);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        ctx.backlog_saves.insert(tid, LocalSaveSnapshot::default());
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        ctx.on_mouse_move(x + 1, y);
+        ctx.on_mouse_move(x, y);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        ctx.globals
+            .syscom
+            .config_int
+            .insert(constants::SYSCOM_GET_SAVELOAD_ALERT_ONOFF, 0);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        let proc = ctx.globals.syscom.pending_proc.take().unwrap();
+        assert_eq!(proc.save_tid, Some(tid));
+        assert!(!proc.warning);
+        assert!(proc.se_play && proc.fade_out);
+    }
+
+    #[test]
+    fn backlog_keyboard_decide_replays_the_hovered_voice_without_closing() {
+        let mut ctx = backlog_with_button(PathBuf::from("."), &[(123, 1), (124, 1)]);
+        ctx.globals.syscom.msg_back_mouse_target_no = 0;
+        ctx.on_key_down(input::VmKey::Enter);
+        ctx.on_key_up(input::VmKey::Enter);
+        assert!(ctx.globals.syscom.msg_back_open);
+        assert_eq!(ctx.msg_back_state().unwrap().history[0].koe_play_no, 1);
+        ctx.on_key_down(input::VmKey::Letter('X'));
+        ctx.on_key_up(input::VmKey::Letter('X'));
+        assert_eq!(ctx.msg_back_state().unwrap().history[0].koe_play_no, 2);
+    }
+
+    #[test]
+    fn backlog_wipe_uses_loaded_duration_without_advancing_the_game_clock() {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#LOAD.WIPE=0,123",
+        ));
+        let before = ctx.globals.local_game_time;
+        for direction in [BacklogWipe::Out, BacklogWipe::In] {
+            assert!(!ctx.poll_backlog_wipe(direction));
+            ctx.tick_frame();
+            let (_, wipe) = ctx.backlog_wipe.as_mut().unwrap();
+            wipe.advance(0);
+            wipe.advance(122);
+            assert!(!wipe.is_done());
+            wipe.advance(1);
+            assert!(ctx.poll_backlog_wipe(direction));
+            assert_eq!(ctx.globals.local_game_time, before);
+        }
+        ctx.globals.syscom.original_config.no_wipe_anime_flag = true;
+        assert!(ctx.poll_backlog_wipe(BacklogWipe::In));
+    }
+
+    #[test]
     fn backlog_load_button_is_projected_only_for_resident_snapshots() {
         let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-flag"));
         let form = ctx.ids.form_global_msgbk;
@@ -18009,22 +18235,20 @@ mod msg_back_voice_tests {
         history.add_msg("Backlog load", "", 0, 0);
         history.history[0].save_id = tid;
         history.history[0].save_id_check_flag = true;
-        history.history[0].save_available = false;
         ctx.globals.msgbk_forms.insert(form, history);
         ctx.globals.syscom.msg_back_open = true;
 
-        // A save file or a restarted scene restores the ID/check flag but not
-        // the process-local snapshot, so no dead button is exposed.
+        // A new session can read history IDs without owning the snapshots.
         assert!(ctx.build_msg_back_projection().unwrap().load_buttons.is_empty());
 
-        ctx.globals.msgbk_forms.get_mut(&form).unwrap().history[0].save_available = true;
+        ctx.backlog_saves.insert(tid, LocalSaveSnapshot::default());
         let projection = ctx.build_msg_back_projection().unwrap();
         assert_eq!(projection.load_buttons.len(), 1);
         assert_eq!(projection.load_buttons[0].history_index, 0);
     }
 
     #[test]
-    fn backlog_load_button_queues_the_exact_s_tid_and_closes_the_backlog() {
+    fn backlog_load_button_keeps_history_open_until_confirmation() {
         let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-backlog-load-click"));
         let form = ctx.ids.form_global_msgbk;
         let tid = [2026, 12, 2, 13, 45, 6, 790];
@@ -18032,7 +18256,7 @@ mod msg_back_voice_tests {
         history.add_msg("Backlog load", "", 0, 0);
         history.history[0].save_id = tid;
         history.history[0].save_id_check_flag = true;
-        history.history[0].save_available = true;
+        ctx.backlog_saves.insert(tid, LocalSaveSnapshot::default());
         ctx.globals.msgbk_forms.insert(form, history);
         ctx.globals.syscom.msg_back_open = true;
 
@@ -18064,12 +18288,20 @@ mod msg_back_voice_tests {
         );
         ctx.on_mouse_move(128, 62);
         ctx.on_mouse_down(input::VmMouseButton::Left);
-        assert!(!ctx.globals.syscom.msg_back_open);
+        ctx.on_mouse_move(0, 0);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+
+        ctx.on_mouse_move(128, 62);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_open);
         let proc = ctx.globals.syscom.pending_proc.as_ref().unwrap();
         assert_eq!(proc.kind, globals::SyscomPendingProcKind::BacklogLoad);
         assert!(proc.warning);
         assert_eq!(proc.save_tid, Some(tid));
-        assert_eq!(ctx.globals.syscom.msg_back_load_tid, tid);
+        assert_eq!(ctx.globals.syscom.msg_back_load_tid, [0; 7]);
     }
 
     #[test]
@@ -18105,7 +18337,7 @@ mod msg_back_voice_tests {
         history.add_msg("Backlog load", "", 0, 0);
         history.history[0].save_id = tid;
         history.history[0].save_id_check_flag = true;
-        history.history[0].save_available = true;
+        ctx.backlog_saves.insert(tid, LocalSaveSnapshot::default());
         ctx.globals.msgbk_forms.insert(form, history);
         ctx.globals.syscom.msg_back_open = true;
 
@@ -18133,7 +18365,9 @@ mod msg_back_voice_tests {
 
         ctx.on_mouse_move(128, 62);
         ctx.on_mouse_down(input::VmMouseButton::Left);
-        assert!(!ctx.globals.syscom.msg_back_open);
+        assert!(ctx.globals.syscom.pending_proc.is_none());
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_open);
         let proc = ctx.globals.syscom.pending_proc.as_ref().unwrap();
         assert_eq!(
             proc.kind,
@@ -18141,7 +18375,6 @@ mod msg_back_voice_tests {
         );
         assert!(!proc.warning);
         assert_eq!(proc.save_tid, Some(tid));
-        assert_eq!(ctx.globals.syscom.msg_back_load_tid, tid);
     }
 
     #[test]

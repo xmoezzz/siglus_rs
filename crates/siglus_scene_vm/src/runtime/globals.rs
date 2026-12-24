@@ -679,6 +679,7 @@ pub struct SyscomRuntimeState {
     pub msg_back_slider_dragging: bool,
     pub msg_back_slider_drag_start_mouse: i32,
     pub msg_back_slider_drag_start_pos: i32,
+    pub msg_back_press_pos: Option<(i32, i32)>,
     pub msg_back_content_dragging: bool,
     pub msg_back_content_drag_start_mouse: i32,
     pub msg_back_content_drag_start_scroll_pos: i32,
@@ -719,8 +720,10 @@ pub struct SyscomRuntimeState {
     pub return_scene_once: Option<(String, i64)>,
     pub pending_proc: Option<SyscomPendingProc>,
     /// Original seven-WORD `S_tid` selected by a message-back load button.
-    /// The actual snapshot lives in `SceneVm::backlog_saves`.
+    /// The actual snapshot lives in `CommandContext::backlog_saves`.
     pub msg_back_load_tid: [u16; 7],
+    /// The original MSGBK proc stays below the game's LOAD_CALL dialog.
+    pub(crate) msg_back_resume_depth: Option<usize>,
     pub fallback_dialog: Option<SyscomFallbackDialogState>,
     pub fallback_origin: Option<SyscomFallbackDialogKind>,
 }
@@ -798,6 +801,7 @@ impl Default for SyscomRuntimeState {
             msg_back_slider_dragging: false,
             msg_back_slider_drag_start_mouse: 0,
             msg_back_slider_drag_start_pos: 0,
+            msg_back_press_pos: None,
             msg_back_content_dragging: false,
             msg_back_content_drag_start_mouse: 0,
             msg_back_content_drag_start_scroll_pos: 0,
@@ -872,6 +876,7 @@ impl Default for SyscomRuntimeState {
             return_scene_once: None,
             pending_proc: None,
             msg_back_load_tid: [0; 7],
+            msg_back_resume_depth: None,
             fallback_dialog: None,
             fallback_origin: None,
         }
@@ -7131,11 +7136,6 @@ pub struct MsgBackEntry {
     /// Original save ID stored in the backlog record (`S_tid`).
     pub save_id: [u16; 7],
     pub save_id_check_flag: bool,
-    /// Runtime-only mirror of `SceneVm::backlog_saves`: the snapshot for
-    /// `save_id` is still resident in memory. Original save files persist the
-    /// ID/check flag but not the snapshots themselves, so restored history
-    /// must not advertise a load button whose target has been cleared.
-    pub save_available: bool,
 }
 
 #[derive(Debug, Clone)]
