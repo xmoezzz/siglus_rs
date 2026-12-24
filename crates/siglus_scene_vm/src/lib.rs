@@ -48,6 +48,12 @@ pub mod vm;
 // parsers/decoders without wiring a second direct dependency.
 pub use siglus_assets as formats;
 
+#[cfg(test)]
+extern crate self as siglus_scene_vm;
+#[cfg(test)]
+#[path = "../tests/support/scene_fixture.rs"]
+mod scene_fixture;
+
 #[cfg(not(any(target_os = "horizon", target_os = "vita")))]
 pub mod render;
 #[cfg(target_os = "horizon")]

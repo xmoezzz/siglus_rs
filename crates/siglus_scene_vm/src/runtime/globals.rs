@@ -429,6 +429,9 @@ pub enum SyscomPendingProcKind {
     Load,
     QuickSave,
     QuickLoad,
+    /// Enter the game's configured `MSGBK.LOAD_CALL` user command so the
+    /// script can draw its own confirmation dialog.
+    BacklogLoadCall,
     BacklogLoad,
     MsgBack,
     OpenSyscomMenu,
@@ -447,6 +450,10 @@ pub struct SyscomPendingProc {
     pub fade_out: bool,
     pub leave_msgbk: bool,
     pub save_id: i64,
+    /// Exact seven-WORD `S_tid` used by `BacklogLoad`. Numeric save slots keep
+    /// using `save_id`; the timestamp-shaped backlog identifier cannot fit in
+    /// a 64-bit slot number without losing its original value.
+    pub save_tid: Option<[u16; 7]>,
 }
 
 /// Cross-platform replacement for the native Syscom dialogs used by the
@@ -672,6 +679,7 @@ pub struct SyscomRuntimeState {
     pub msg_back_slider_dragging: bool,
     pub msg_back_slider_drag_start_mouse: i32,
     pub msg_back_slider_drag_start_pos: i32,
+    pub msg_back_press_pos: Option<(i32, i32)>,
     pub msg_back_content_dragging: bool,
     pub msg_back_content_drag_start_mouse: i32,
     pub msg_back_content_drag_start_scroll_pos: i32,
@@ -711,7 +719,11 @@ pub struct SyscomRuntimeState {
     pub capture_size: Option<(u32, u32)>,
     pub return_scene_once: Option<(String, i64)>,
     pub pending_proc: Option<SyscomPendingProc>,
-    pub msg_back_load_tid: i64,
+    /// Original seven-WORD `S_tid` selected by a message-back load button.
+    /// The actual snapshot lives in `CommandContext::backlog_saves`.
+    pub msg_back_load_tid: [u16; 7],
+    /// The original MSGBK proc stays below the game's LOAD_CALL dialog.
+    pub(crate) msg_back_resume_depth: Option<usize>,
     pub fallback_dialog: Option<SyscomFallbackDialogState>,
     pub fallback_origin: Option<SyscomFallbackDialogKind>,
 }
@@ -789,6 +801,7 @@ impl Default for SyscomRuntimeState {
             msg_back_slider_dragging: false,
             msg_back_slider_drag_start_mouse: 0,
             msg_back_slider_drag_start_pos: 0,
+            msg_back_press_pos: None,
             msg_back_content_dragging: false,
             msg_back_content_drag_start_mouse: 0,
             msg_back_content_drag_start_scroll_pos: 0,
@@ -862,7 +875,8 @@ impl Default for SyscomRuntimeState {
             capture_size: None,
             return_scene_once: None,
             pending_proc: None,
-            msg_back_load_tid: 0,
+            msg_back_load_tid: [0; 7],
+            msg_back_resume_depth: None,
             fallback_dialog: None,
             fallback_origin: None,
         }
@@ -7119,7 +7133,8 @@ pub struct MsgBackEntry {
     pub debug_msg: String,
     pub scn_no: i64,
     pub line_no: i64,
-    pub save_id: i64,
+    /// Original save ID stored in the backlog record (`S_tid`).
+    pub save_id: [u16; 7],
     pub save_id_check_flag: bool,
 }
 

@@ -49,7 +49,9 @@ use siglus_scene_vm::runtime::globals::{
 use siglus_scene_vm::runtime::input::{VmKey, VmMouseButton};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use siglus_scene_vm::runtime::twitter;
-use siglus_scene_vm::runtime::{CommandContext, FrameCaptureBackendRef, ProcKind, native_ui};
+use siglus_scene_vm::runtime::{
+    BacklogWipe, CommandContext, FrameCaptureBackendRef, ProcKind, native_ui,
+};
 use siglus_scene_vm::scene_stream::SceneStream;
 use siglus_scene_vm::vm::{SceneVm, VmConfig};
 
@@ -116,6 +118,8 @@ enum ProcType {
     StartWarning,
     SyscomWarning,
     MsgBack,
+    BacklogLoad([u16; 7]),
+    BacklogWipe(BacklogWipe),
     ReturnToMenu,
     GameEndWipe,
     Disp,
@@ -2062,7 +2066,12 @@ impl App {
             if let Some(p) = proc.as_ref() {
                 vm.ctx.globals.syscom.menu_open = false;
                 vm.ctx.globals.syscom.menu_kind = None;
-                if p.kind != SyscomPendingProcKind::MsgBack {
+                if !matches!(
+                    p.kind,
+                    SyscomPendingProcKind::MsgBack
+                        | SyscomPendingProcKind::BacklogLoad
+                        | SyscomPendingProcKind::BacklogLoadCall
+                ) {
                     vm.ctx.globals.syscom.msg_back_open = false;
                 }
             }
@@ -2175,22 +2184,50 @@ impl App {
                     Ok(false)
                 }
             }
-            SyscomPendingProcKind::BacklogLoad => {
-                let Some(vm) = self.vm.as_mut() else {
+            SyscomPendingProcKind::BacklogLoadCall => {
+                let Some(tid) = proc.save_tid else {
+                    if let Some(vm) = self.vm.as_mut() {
+                        vm.ctx.unknown.record_note(
+                            "MSGBK.LOAD_CALL did not carry the original seven-WORD backlog target",
+                        );
+                    }
                     return Ok(false);
                 };
-                if vm.restore_last_sel_point() {
-                    self.flow.stack.clear();
-                    self.flow.push(ProcType::GameTimerStart, 0);
-                    self.flow.push(ProcType::Script, 0);
-                    Ok(true)
-                } else {
-                    vm.ctx.unknown.record_note(&format!(
-                        "SYSCOM.MSG_BACK_LOAD requested but backlog save {} is not materialized without SAVE/LOAD support",
-                        proc.save_id
-                    ));
-                    Ok(false)
+                let started = {
+                    let Some(vm) = self.vm.as_mut() else {
+                        return Ok(false);
+                    };
+                    vm.start_msg_back_load_call(tid)
+                };
+                match started {
+                    Ok(true) => Ok(true),
+                    Ok(false) => {
+                        if let Some(vm) = self.vm.as_mut() {
+                            vm.ctx.unknown.record_note(&format!(
+                                "MSGBK.LOAD_CALL did not resolve a callable user command for target {:?}",
+                                tid
+                            ));
+                        }
+                        Ok(false)
+                    }
+                    Err(error) => {
+                        if let Some(vm) = self.vm.as_mut() {
+                            vm.ctx.unknown.record_note(&format!(
+                                "MSGBK.LOAD_CALL target {:?} could not be entered: {error:#}",
+                                tid
+                            ));
+                        }
+                        Ok(false)
+                    }
                 }
+            }
+            SyscomPendingProcKind::BacklogLoad => {
+                if proc.warning {
+                    self.begin_syscom_warning(proc);
+                } else {
+                    self.queue_backlog_load(proc);
+                }
+                Ok(true)
             }
             SyscomPendingProcKind::MsgBack => {
                 let open = self
@@ -2419,6 +2456,9 @@ impl App {
                 "#WARNINGINFO.LOAD_WARNING_STR",
                 "WARNINGINFO.LOAD_WARNING_STR",
             ],
+            SyscomPendingProcKind::BacklogLoad => {
+                &["#LOADINFO.MSGBK_WARNING_STR", "LOADINFO.MSGBK_WARNING_STR"]
+            }
             _ => &[
                 "#WARNINGINFO.RETURNMENU_WARNING_STR",
                 "WARNINGINFO.RETURNMENU_WARNING_STR",
@@ -2434,6 +2474,7 @@ impl App {
             SyscomPendingProcKind::Load | SyscomPendingProcKind::QuickLoad => {
                 "セーブデータをロードしてもよろしいですか？"
             }
+            SyscomPendingProcKind::BacklogLoad => "ロードしてもよろしいですか？",
             _ => "タイトルに戻ってもよろしいですか？",
         };
         let cfg = vm.ctx.tables.gameexe.as_ref();
@@ -2477,6 +2518,18 @@ impl App {
             }
         }
         (0, 1000)
+    }
+
+    fn queue_backlog_load(&mut self, proc: SyscomPendingProc) {
+        let Some(vm) = self.vm.as_mut() else { return };
+        let Some(tid) = vm.ctx.accept_backlog_load(&proc) else {
+            return;
+        };
+        self.flow.push(ProcType::BacklogLoad(tid), 0);
+        if proc.fade_out {
+            self.flow.push(ProcType::BacklogWipe(BacklogWipe::Out), 0);
+            self.flow.push(ProcType::Disp, 0);
+        }
     }
 
     fn queue_end_game_proc(&mut self, proc: SyscomPendingProc) {
@@ -3034,6 +3087,7 @@ impl App {
                                         proc.save_id.max(0) as usize,
                                     );
                                 }
+                                SyscomPendingProcKind::BacklogLoad => self.queue_backlog_load(proc),
                                 _ => {}
                             }
                         }
@@ -3071,6 +3125,30 @@ impl App {
                 ProcType::Disp => {
                     self.flow.pop();
                     self.script_resume_after_redraw = true;
+                    break;
+                }
+                ProcType::BacklogWipe(direction) => {
+                    let Some(vm) = self.vm.as_mut() else { break };
+                    if vm.ctx.poll_backlog_wipe(direction) {
+                        self.flow.pop();
+                        continue;
+                    }
+                    self.script_resume_after_redraw = true;
+                    break;
+                }
+                ProcType::BacklogLoad(tid) => {
+                    self.flow.pop();
+                    let Some(vm) = self.vm.as_mut() else { break };
+                    if !vm.restore_backlog_snapshot(tid)? {
+                        continue;
+                    }
+                    let _ = vm.take_runtime_load_completed();
+                    self.finish_runtime_load();
+                    // tnm_backlog_load_proc runs one frame before fading in.
+                    self.flow.push(ProcType::BacklogWipe(BacklogWipe::In), 0);
+                    self.script_needs_pump = false;
+                    self.script_resume_after_redraw = true;
+                    self.suppress_render_once = true;
                     break;
                 }
                 ProcType::GameEndWipe => {
@@ -3686,7 +3764,15 @@ impl App {
         if self
             .flow
             .top()
-            .map(|p| matches!(p.ty, ProcType::TimeWait | ProcType::GameEndWipe))
+            .map(|p| {
+                matches!(
+                    p.ty,
+                    ProcType::TimeWait
+                        | ProcType::GameEndWipe
+                        | ProcType::BacklogWipe(_)
+                        | ProcType::BacklogLoad(_)
+                )
+            })
             .unwrap_or(false)
         {
             return true;
@@ -3950,6 +4036,7 @@ impl App {
             fade_out: false,
             leave_msgbk: false,
             save_id: 0,
+            save_tid: None,
         });
     }
 
@@ -4946,6 +5033,96 @@ fn run_headless_capture(args: Args) -> Result<()> {
         max_frames
     );
     Ok(())
+}
+
+#[cfg(all(test, feature = "virtual-clock"))]
+#[path = "../../tests/support/scene_fixture.rs"]
+mod scene_fixture;
+
+#[cfg(all(test, feature = "virtual-clock"))]
+#[test]
+fn backlog_prompt_cancel_and_accept_drive_the_wipes_without_more_input() {
+    use scene_fixture::{Code, scene_chunk, scene_pack};
+    use siglus_scene_vm::platform_time::advance_virtual_clock;
+    use siglus_scene_vm::runtime::forms::codes::ELM_GLOBAL_SAVEPOINT;
+
+    let mut app = App::new(Args::parse_from(["siglus_engine"]));
+    let code = Code::default()
+        .line(10)
+        .command(&[ELM_GLOBAL_SAVEPOINT], &[])
+        .line(20)
+        .eof();
+    let chunk = scene_chunk(&code, &[]);
+    let bytes = scene_pack(&[("story", chunk.clone())]);
+    let pack = ScenePck::load_lazy_from_bytes(bytes, &Default::default()).unwrap();
+    let stream = SceneStream::new(Box::leak(chunk.into_boxed_slice())).unwrap();
+    let mut vm = SceneVm::new(stream, CommandContext::new(std::path::PathBuf::from(".")));
+    vm.install_initial_scene_pck(pack, String::new());
+    vm.ctx.tables.gameexe = Some(GameexeConfig::from_text(
+        "#MESSAGE_BACK_SAVE.CNT=2\n#LOAD.WIPE=0,10\n#LOADINFO.MSGBK_WARNING_STR=\"Return here?\"",
+    ));
+    vm.restart_scene_name("story", 0).unwrap();
+    let form = vm.ctx.ids.form_global_msgbk;
+    vm.ctx
+        .globals
+        .msgbk_forms
+        .entry(form)
+        .or_default()
+        .add_msg("First", "", 0, 10);
+    vm.ctx.mark_backlog_message();
+    while vm.ctx.local_save_snapshot.is_none() {
+        assert!(vm.step().unwrap());
+    }
+    let tid = vm.ctx.globals.msgbk_forms[&form].history[0].save_id;
+    assert!(vm.ctx.has_backlog_save(tid));
+    vm.step().unwrap();
+    assert_eq!(vm.current_line_no(), 20);
+
+    vm.ctx.globals.syscom.msg_back_open = true;
+    app.vm = Some(vm);
+    app.flow.push(ProcType::Script, 0);
+    app.flow.push(ProcType::MsgBack, 0);
+    for answer in [1, 0] {
+        let vm = app.vm.as_mut().unwrap();
+        vm.ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {
+            kind: SyscomPendingProcKind::BacklogLoad,
+            save_tid: Some(tid),
+            warning: true,
+            se_play: false,
+            fade_out: true,
+            leave_msgbk: false,
+            save_id: 0,
+        });
+        app.pump_vm().unwrap();
+        let vm = app.vm.as_mut().unwrap();
+        let modal = vm.ctx.globals.system.messagebox_modal.take().unwrap();
+        assert_eq!(modal.text, "Return here?");
+        vm.ctx.globals.system.messagebox_modal_result = Some(answer);
+        app.pump_vm().unwrap();
+        assert_eq!(
+            app.vm.as_ref().unwrap().ctx.globals.syscom.msg_back_open,
+            answer == 1
+        );
+    }
+    for direction in [BacklogWipe::Out, BacklogWipe::In] {
+        assert_eq!(app.flow.top().unwrap().ty, ProcType::BacklogWipe(direction));
+        assert_eq!(
+            app.vm.as_ref().unwrap().current_line_no(),
+            if direction == BacklogWipe::Out {
+                20
+            } else {
+                10
+            }
+        );
+        // The first two wipe ticks discard elapsed time before advancing.
+        for _ in 0..3 {
+            app.pump_vm().unwrap();
+            advance_virtual_clock(std::time::Duration::from_millis(16));
+            app.vm.as_mut().unwrap().tick_frame().unwrap();
+        }
+        app.pump_vm().unwrap();
+    }
+    assert_eq!(app.vm.as_ref().unwrap().current_line_no(), 20);
 }
 
 #[cfg(test)]

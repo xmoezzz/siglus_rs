@@ -3059,6 +3059,7 @@ fn msgbk_add_text(ctx: &mut CommandContext, s: &str) {
         return;
     };
     st.add_msg(s, s, scn_no, line_no);
+    ctx.mark_backlog_message();
 }
 
 fn msgbk_add_name(ctx: &mut CommandContext, s: &str) {

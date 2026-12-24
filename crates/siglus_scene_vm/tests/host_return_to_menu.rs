@@ -106,6 +106,7 @@ fn run(window: Arc<dyn Window>) {
         fade_out: false,
         leave_msgbk: false,
         save_id: 0,
+        save_tid: None,
     });
     // The host must restart the menu scene and then run it to its end again.
     let mut restarted = false;
