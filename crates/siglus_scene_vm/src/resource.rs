@@ -29,7 +29,7 @@ use crate::wasm_vfs::SiglusVfs;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::ffi::{OsStr, OsString};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn path_to_wasm_vfs(path: &Path) -> String {
@@ -175,6 +175,16 @@ fn fold_windows_component(name: &OsStr) -> FoldedPathComponent {
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const DIRECTORY_MTIME_RECHECK_INTERVAL: Duration = Duration::from_millis(200);
+/// Number of consecutive unchanged-mtime misses on the same directory before
+/// deferring repeated `stat(parent)` calls for `DIRECTORY_MTIME_RECHECK_INTERVAL`.
+/// Keeps single/occasional lookups immediately responsive to external file
+/// creation while eliminating >100k redundant `stat()` syscalls during tight
+/// script loops (such as CG gallery `SYSTEM.CHECK_FILE_EXIST` scans).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+const DIRECTORY_MTIME_BURST_THRESHOLD: u32 = 16;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[derive(Debug, Clone)]
 enum FoldedDirectoryEntry {
     Unique(OsString),
@@ -185,7 +195,38 @@ enum FoldedDirectoryEntry {
 #[derive(Debug)]
 struct DirectoryCaseIndex {
     modified: Option<SystemTime>,
+    mtime_checked_at: Instant,
+    consecutive_unchanged_misses: u32,
     entries: HashMap<FoldedPathComponent, FoldedDirectoryEntry>,
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), unix))]
+fn lookup_folded_entry<'a>(
+    entries: &'a HashMap<FoldedPathComponent, FoldedDirectoryEntry>,
+    requested: &OsStr,
+) -> Option<&'a FoldedDirectoryEntry> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bytes = requested.as_bytes();
+    if bytes.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        entries.get(&buf[..bytes.len()])
+    } else {
+        let folded = fold_windows_component(requested);
+        entries.get(&folded)
+    }
+}
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(unix)))]
+fn lookup_folded_entry<'a>(
+    entries: &'a HashMap<FoldedPathComponent, FoldedDirectoryEntry>,
+    requested: &OsStr,
+) -> Option<&'a FoldedDirectoryEntry> {
+    let folded = fold_windows_component(requested);
+    entries.get(&folded)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -272,8 +313,65 @@ fn scan_directory_case_index(parent: &Path) -> Result<Option<DirectoryCaseIndex>
 
     Ok(Some(DirectoryCaseIndex {
         modified: directory_modified(parent),
+        mtime_checked_at: Instant::now(),
+        consecutive_unchanged_misses: 0,
         entries,
     }))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn resolve_if_directory_cached(
+    parent: &Path,
+    requested: &OsStr,
+    allow_exact_on_conflict: bool,
+) -> Result<Option<Option<PathBuf>>> {
+    enum FastResult {
+        NotIndexed,
+        FreshMiss,
+        Fallback,
+    }
+
+    let fast = {
+        let guard = NATIVE_PATH_RESOLVER_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard
+            .as_ref()
+            .and_then(|cache| cache.directories.get(parent))
+        {
+            None => FastResult::NotIndexed,
+            Some(index) => {
+                if lookup_folded_entry(&index.entries, requested).is_none()
+                    && index.consecutive_unchanged_misses >= DIRECTORY_MTIME_BURST_THRESHOLD
+                    && index.mtime_checked_at.elapsed() < DIRECTORY_MTIME_RECHECK_INTERVAL
+                {
+                    FastResult::FreshMiss
+                } else {
+                    FastResult::Fallback
+                }
+            }
+        }
+    };
+
+    match fast {
+        FastResult::NotIndexed => Ok(None),
+        FastResult::FreshMiss => Ok(Some(None)),
+        FastResult::Fallback => Ok(Some(resolve_cached_directory_entry(
+            parent,
+            requested,
+            allow_exact_on_conflict,
+        )?)),
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn is_directory_cached(parent: &Path) -> bool {
+    let guard = NATIVE_PATH_RESOLVER_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|cache| cache.directories.contains_key(parent))
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -282,27 +380,58 @@ fn cached_directory_entry(
     requested: &OsStr,
     force_refresh: bool,
 ) -> Result<Option<FoldedDirectoryEntry>> {
-    let parent_key = native_cache_key(parent);
-    let folded = fold_windows_component(requested);
+    enum LookupOutcome {
+        Hit(FoldedDirectoryEntry),
+        FreshMiss,
+        NeedsMtimeCheck(Option<SystemTime>),
+        NotIndexed,
+    }
 
-    let (has_index, cached_modified, cached_entry) = {
-        let mut guard = NATIVE_PATH_RESOLVER_CACHE
+    let outcome = if force_refresh {
+        LookupOutcome::NotIndexed
+    } else {
+        let guard = NATIVE_PATH_RESOLVER_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cache = guard.get_or_insert_with(NativePathResolverCache::default);
-        match cache.directories.get(&parent_key) {
-            Some(index) => (true, index.modified, index.entries.get(&folded).cloned()),
-            None => (false, None, None),
+        match guard
+            .as_ref()
+            .and_then(|cache| cache.directories.get(parent))
+        {
+            Some(index) => {
+                if let Some(entry) = lookup_folded_entry(&index.entries, requested) {
+                    LookupOutcome::Hit(entry.clone())
+                } else if index.consecutive_unchanged_misses >= DIRECTORY_MTIME_BURST_THRESHOLD
+                    && index.mtime_checked_at.elapsed() < DIRECTORY_MTIME_RECHECK_INTERVAL
+                {
+                    LookupOutcome::FreshMiss
+                } else {
+                    LookupOutcome::NeedsMtimeCheck(index.modified)
+                }
+            }
+            None => LookupOutcome::NotIndexed,
         }
     };
 
-    if !force_refresh {
-        if let Some(entry) = cached_entry {
-            return Ok(Some(entry));
+    match outcome {
+        LookupOutcome::Hit(entry) => return Ok(Some(entry)),
+        LookupOutcome::FreshMiss => return Ok(None),
+        LookupOutcome::NeedsMtimeCheck(cached_modified) => {
+            if directory_modified(parent) == cached_modified {
+                let mut guard = NATIVE_PATH_RESOLVER_CACHE
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(index) = guard
+                    .as_mut()
+                    .and_then(|cache| cache.directories.get_mut(parent))
+                {
+                    index.mtime_checked_at = Instant::now();
+                    index.consecutive_unchanged_misses =
+                        index.consecutive_unchanged_misses.saturating_add(1);
+                }
+                return Ok(None);
+            }
         }
-        if has_index && directory_modified(parent) == cached_modified {
-            return Ok(None);
-        }
+        LookupOutcome::NotIndexed => {}
     }
 
     let Some(index) = scan_directory_case_index(parent)? else {
@@ -310,21 +439,25 @@ fn cached_directory_entry(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cache = guard.get_or_insert_with(NativePathResolverCache::default);
-        cache.directories.remove(&parent_key);
+        cache.directories.remove(parent);
         return Ok(None);
     };
-    let result = index.entries.get(&folded).cloned();
+    let result = lookup_folded_entry(&index.entries, requested).cloned();
 
     let mut guard = NATIVE_PATH_RESOLVER_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache = guard.get_or_insert_with(NativePathResolverCache::default);
-    cache.directories.insert(parent_key, index);
+    cache.directories.insert(native_cache_key(parent), index);
     Ok(result)
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn resolve_cached_directory_entry(parent: &Path, requested: &OsStr) -> Result<Option<PathBuf>> {
+fn resolve_cached_directory_entry(
+    parent: &Path,
+    requested: &OsStr,
+    allow_exact_on_conflict: bool,
+) -> Result<Option<PathBuf>> {
     let mut refreshed = false;
     loop {
         let Some(entry) = cached_directory_entry(parent, requested, refreshed)? else {
@@ -344,6 +477,12 @@ fn resolve_cached_directory_entry(parent: &Path, requested: &OsStr) -> Result<Op
                 refreshed = true;
             }
             FoldedDirectoryEntry::Conflict(names) => {
+                if allow_exact_on_conflict && names.iter().any(|name| name == requested) {
+                    let exact = parent.join(requested);
+                    if exact.exists() {
+                        return Ok(Some(exact));
+                    }
+                }
                 bail!(
                     "case-insensitive path conflict for {} under {}: {}",
                     requested.to_string_lossy(),
@@ -439,8 +578,73 @@ pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Optio
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
+        let has_dot_components = path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir));
+
+        // Fast path: when the immediate parent directory is already indexed
+        // (e.g. `.../g00` during gallery/CG table scans that call
+        // `SYSTEM.CHECK_FILE_EXIST` tens of thousands of times), resolve
+        // directly from the cached directory index without stat'ing every
+        // ancestor from `/` (which is both slow and can trip iOS sandbox
+        // permission errors on `/var/mobile/Containers/...`).
+        if !has_dot_components
+            && let Some(Component::Normal(file_name)) = path.components().next_back()
+        {
+            let parent = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if let Some(resolved) = resolve_if_directory_cached(parent, file_name, true)? {
+                return Ok(resolved);
+            }
+        }
+
         if path.exists() {
             return Ok(Some(path.to_path_buf()));
+        }
+
+        if !has_dot_components {
+            // Walk up from `path` to find the deepest existing (or cached)
+            // ancestor, then resolve only the missing suffix downward. This
+            // avoids redundant stat calls on every system prefix directory
+            // and prevents probing unreadable sandbox ancestor directories on
+            // iOS/iPadOS.
+            let mut trailing: Vec<&OsStr> = Vec::new();
+            let mut ancestor = path;
+            while let Some(Component::Normal(name)) = ancestor.components().next_back() {
+                trailing.push(name);
+                ancestor = ancestor.parent().unwrap_or_else(|| Path::new(""));
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                if is_directory_cached(ancestor) || ancestor.exists() {
+                    break;
+                }
+            }
+
+            let mut cur = if ancestor.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                ancestor.to_path_buf()
+            };
+            for (idx, name) in trailing.into_iter().rev().enumerate() {
+                // For idx == 0 we already checked `cur.join(name)` did not
+                // exist before stepping up; for deeper components after a
+                // case-corrected parent, try an exact hit first.
+                if idx > 0 {
+                    let exact = cur.join(name);
+                    if exact.exists() {
+                        cur = exact;
+                        continue;
+                    }
+                }
+                let Some(actual) = resolve_cached_directory_entry(&cur, name, false)? else {
+                    return Ok(None);
+                };
+                cur = actual;
+            }
+            return Ok(cur.exists().then_some(cur));
         }
 
         let mut cur = PathBuf::new();
@@ -462,7 +666,7 @@ pub(crate) fn resolve_windows_case_insensitive_path(path: &Path) -> Result<Optio
                     } else {
                         cur.as_path()
                     };
-                    let Some(actual) = resolve_cached_directory_entry(parent, name)? else {
+                    let Some(actual) = resolve_cached_directory_entry(parent, name, false)? else {
                         return Ok(None);
                     };
                     cur = actual;
@@ -1755,4 +1959,110 @@ pub(crate) fn resolve_dat_file_path(
         }
     }
     Ok(None)
+}
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod path_resolver_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "siglus_resource_test_{}_{}_{}",
+                label,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            invalidate_game_path_cache(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn parent_cache_resolves_case_insensitive_hits_and_misses_and_invalidation() {
+        let tmp = TempDirGuard::new("parent_cache");
+        let g00 = tmp.0.join("g00");
+        std::fs::create_dir_all(&g00).unwrap();
+        let actual_file = g00.join("CG_SP01_0101.g00");
+        std::fs::write(&actual_file, b"test").unwrap();
+
+        // First miss populates the directory case index for `g00/`.
+        let missing = g00.join("cg_sp01_0000.g00");
+        assert_eq!(resolve_game_path(&missing).unwrap(), None);
+        assert!(is_directory_cached(&g00));
+
+        // Subsequent misses (including burst misses past the threshold) and
+        // case-mismatched hits resolve through the cached parent directory index.
+        for i in 0..32 {
+            assert_eq!(
+                resolve_game_path(&g00.join(format!("cg_sp01_{i:04}_cut_x.g00"))).unwrap(),
+                None
+            );
+        }
+        let lower = g00.join("cg_sp01_0101.g00");
+        let resolved = resolve_game_path(&lower).unwrap().expect("should resolve");
+        assert_eq!(resolved.file_name(), actual_file.file_name());
+
+        // Engine-owned write invalidates the cached directory immediately even
+        // during a burst.
+        let created = g00.join("CG_SP01_0000.g00");
+        std::fs::write(&created, b"new").unwrap();
+        invalidate_game_path_cache(&created);
+        let resolved_new = resolve_game_path(&missing)
+            .unwrap()
+            .expect("should observe newly created file after invalidation");
+        assert!(resolved_new.exists());
+        assert!(
+            resolved_new
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("CG_SP01_0000.g00")
+        );
+    }
+
+    #[test]
+    fn case_mismatched_parent_directory_resolves_bottom_up() {
+        let tmp = TempDirGuard::new("parent_case");
+        let g00 = tmp.0.join("g00");
+        std::fs::create_dir_all(&g00).unwrap();
+        let actual_file = g00.join("CG_AI01_0101.g00");
+        std::fs::write(&actual_file, b"ok").unwrap();
+
+        let query = tmp.0.join("G00").join("cg_ai01_0101.g00");
+        let resolved = resolve_game_path(&query)
+            .unwrap()
+            .expect("should resolve case-mismatched parent and file");
+        assert!(resolved.exists());
+        assert!(
+            resolved
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("CG_AI01_0101.g00")
+        );
+        // Also verify exact on-disk casing resolution through the directory index.
+        let direct = resolve_cached_directory_entry(&g00, OsStr::new("cg_ai01_0101.g00"), false)
+            .unwrap()
+            .expect("directory index should match case-insensitively");
+        assert_eq!(direct.file_name(), actual_file.file_name());
+        assert_eq!(
+            resolve_game_path(&tmp.0.join("G00").join("missing.g00")).unwrap(),
+            None
+        );
+    }
 }
