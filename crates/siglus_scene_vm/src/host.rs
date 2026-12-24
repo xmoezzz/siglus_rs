@@ -414,6 +414,31 @@ impl SiglusHost {
             .unwrap_or(false)
     }
 
+    fn proc_top_needs_poll(top: Option<ProcType>, modal_open: bool, msg_back_open: bool) -> bool {
+        match top {
+            Some(
+                ProcType::GameEndWipe
+                | ProcType::TimeWait
+                | ProcType::StartWarning
+                | ProcType::Disp
+                | ProcType::ReturnToMenu
+                | ProcType::EndGame
+                | ProcType::GameTimerStart,
+            ) => true,
+            Some(ProcType::SyscomWarning) => !modal_open,
+            Some(ProcType::MsgBack) => !msg_back_open,
+            Some(ProcType::Script) | None => false,
+        }
+    }
+
+    fn proc_needs_poll(&self) -> bool {
+        Self::proc_top_needs_poll(
+            self.flow.top().map(|frame| frame.ty),
+            self.vm.ctx.globals.system.messagebox_modal.is_some(),
+            self.vm.ctx.globals.syscom.msg_back_open,
+        )
+    }
+
     /// Step one frame and present when needed. Returns true if the engine requested exit.
     pub fn step(&mut self, dt_ms: u32) -> Result<bool> {
         let _ = dt_ms;
@@ -424,7 +449,10 @@ impl SiglusHost {
         if self.native_messagebox_pending() {
             return Ok(false);
         }
-        if self.script_needs_pump || self.vm.ctx.wait.needs_runtime_poll() {
+        if self.script_needs_pump
+            || self.vm.ctx.wait.needs_runtime_poll()
+            || self.proc_needs_poll()
+        {
             #[cfg(target_os = "vita")]
             let start = Instant::now();
             self.pump_vm()?;
@@ -1485,6 +1513,7 @@ impl SiglusHost {
                             if let Some(wait) = self.flow.top_mut() {
                                 wait.deadline_frame = Some(cur.saturating_add(60));
                             }
+                            self.script_resume_after_redraw = true;
                         }
                         _ => {
                             self.flow.pop();
@@ -1589,12 +1618,14 @@ impl SiglusHost {
                     }
                     if start {
                         self.start_game_end_wipe();
+                        self.script_resume_after_redraw = true;
                         break;
                     }
                     if self.vm.ctx.globals.wipe_done() {
                         self.flow.pop();
                         continue;
                     }
+                    self.script_resume_after_redraw = true;
                     break;
                 }
                 ProcType::ReturnToMenu => {
@@ -1623,6 +1654,7 @@ impl SiglusHost {
                         self.flow.pop();
                         continue;
                     }
+                    self.script_resume_after_redraw = true;
                     break;
                 }
             }
@@ -1885,4 +1917,59 @@ pub fn parse_bool_exit(result: Result<bool>, context: &str) -> i32 {
 
 pub fn default_frame_interval_ms(dt_ms: u32) -> u32 {
     if dt_ms == 0 { FRAME_INTERVAL_MS } else { dt_ms }
+}
+
+#[cfg(test)]
+mod proc_poll_tests {
+    use super::*;
+
+    #[test]
+    fn host_proc_stack_polls_game_end_wipe_and_time_wait_without_input() {
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::GameEndWipe),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::TimeWait),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::ReturnToMenu),
+            false,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::EndGame),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::SyscomWarning),
+            true,
+            false
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::SyscomWarning),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::MsgBack),
+            false,
+            true
+        ));
+        assert!(SiglusHost::proc_top_needs_poll(
+            Some(ProcType::MsgBack),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(
+            Some(ProcType::Script),
+            false,
+            false
+        ));
+        assert!(!SiglusHost::proc_top_needs_poll(None, false, false));
+    }
 }
