@@ -473,9 +473,10 @@ impl<'a> SceneVm<'a> {
                 choices,
                 disp_item_count,
                 cursor: 0,
+                pressed_index: None,
                 cancel_enable,
                 close_mwnd: false,
-                result: 0,
+                result: runtime::globals::TNM_GROUP_NOT_DECIDED,
             });
         }
         Ok(())

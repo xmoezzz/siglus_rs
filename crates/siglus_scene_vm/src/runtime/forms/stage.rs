@@ -323,44 +323,136 @@ fn parse_mwnd_selection_args(
     script_args: &[Value],
     rhs: Option<&Value>,
 ) -> Vec<MwndSelectionChoice> {
-    fn push_choice(out: &mut Vec<MwndSelectionChoice>, v: &Value) {
-        match v.unwrap_named() {
-            Value::Str(s) => out.push(MwndSelectionChoice {
-                text: s.clone(),
-                kind: 0,
-                color: 0,
-                ..MwndSelectionChoice::default()
-            }),
-            Value::List(items) if !items.is_empty() => {
-                let text = items
-                    .first()
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if text.is_empty() {
-                    return;
-                }
-                let kind = items.get(1).and_then(Value::as_i64).unwrap_or(0);
-                let color = items.get(2).and_then(Value::as_i64).unwrap_or(0);
-                out.push(MwndSelectionChoice {
-                    text,
-                    kind,
-                    color,
-                    ..MwndSelectionChoice::default()
+    let mut choices = Vec::new();
+    let mut field = 0;
+    for arg in script_args
+        .iter()
+        .chain(rhs.filter(|_| script_args.is_empty()))
+    {
+        match arg.unwrap_named() {
+            Value::Str(text) => {
+                choices.push(MwndSelectionChoice {
+                    text: text.clone(),
+                    ..Default::default()
                 });
+                field = 1;
+            }
+            Value::Int(v) => {
+                if let Some(item) = choices.last_mut() {
+                    match field {
+                        1 => item.kind = *v,
+                        2 => item.color = *v,
+                        _ => {}
+                    }
+                }
+                field += 1;
+            }
+            Value::List(items) => {
+                choices.extend(parse_mwnd_selection_args(items, None));
+                field = 0;
             }
             _ => {}
         }
     }
+    choices
+}
 
-    let mut out = Vec::new();
-    if let Some(v) = rhs {
-        push_choice(&mut out, v);
+pub(crate) fn clear_after_selection(ctx: &mut CommandContext, target: (u32, i64, usize)) {
+    let (form, stage, window) = target;
+    with_stage_state(ctx, form, |ctx, st| {
+        let Some(m) = st
+            .mwnd_lists
+            .get_mut(&stage)
+            .and_then(|list| list.get_mut(window))
+        else {
+            return;
+        };
+        if m.novel_mode == 1 {
+            apply_mwnd_novel_clear(ctx, m);
+        } else {
+            mark_mwnd_clear_ready(ctx, m);
+        }
+    });
+}
+
+fn choice_grid(m: &MwndState, count: usize) -> (i64, i64, i64) {
+    let (width, height) = mwnd_message_extent(m);
+    let size = mwnd_current_moji_size(m);
+    let sy = m.moji_space.unwrap_or((-1, 10)).1;
+    let step = (size + sy).max(1);
+    let rows = ((height - m.cursor_pos.1 + sy) / step).max(1);
+    let columns = ((count as i64 - 1) / rows + 1).max(1);
+    (rows, width / columns, step)
+}
+
+fn layout_mwnd_choices(ctx: &CommandContext, m: &MwndState, items: &mut [MwndSelectionChoice]) {
+    let (rows, column_width, step) = choice_grid(m, items.len());
+    let size = mwnd_current_moji_size(m);
+    let sx = m.moji_space.unwrap_or((-1, 10)).0;
+    let top = m.cursor_pos.1;
+    let profile = ctx.font_cache.layout_profile();
+    let mut slot = 0;
+    for item in items {
+        if item.kind == 0 {
+            continue;
+        }
+        let mut line = MwndState {
+            default_moji_color: if item.color >= 0 {
+                item.color
+            } else {
+                m.default_moji_color
+            },
+            default_shadow_color: m.default_shadow_color,
+            default_fuchi_color: m.default_fuchi_color,
+            ..Default::default()
+        };
+        let mut x = 0;
+        for token in mwnd_text_tokens(&item.text, profile) {
+            mwnd_append_glyph(
+                ctx,
+                &mut line,
+                token.moji_type,
+                token.code,
+                token.ch,
+                false,
+                x,
+                0,
+                size,
+            );
+            x += if token.moji_type != 0 {
+                size
+            } else if profile.uses_font_metrics(token.ch) {
+                ctx.font_cache.display_cell_width(token.ch, size)
+            } else {
+                match profile.columns(token.ch) {
+                    0 => 0,
+                    1 => size / 2,
+                    _ => size,
+                }
+            };
+        }
+        item.glyphs = line.glyphs;
+        item.size = ((x - sx).max(0), size);
+        item.pos = if m.mwnd_extend_type == 1 {
+            (0, top + slot * step)
+        } else {
+            (slot / rows * column_width, top + slot % rows * step)
+        };
+        slot += 1;
     }
-    for v in script_args {
-        push_choice(&mut out, v);
-    }
-    out
+}
+
+pub(crate) fn mwnd_selection_hit(m: &MwndState, x: i64, y: i64) -> Option<usize> {
+    let sel = m.selection.as_ref()?;
+    let (_, column_width, step) = choice_grid(m, sel.choices.len());
+    let w = if m.mwnd_extend_type == 1 {
+        sel.choices.iter().map(|c| c.size.0).max().unwrap_or(0)
+    } else {
+        column_width
+    };
+    sel.choices.iter().position(|c| {
+        c.kind == 1 && (0..w).contains(&(x - c.pos.0)) && (0..step).contains(&(y - c.pos.1))
+    })
 }
 
 /// Stage aliases address a concrete list without an explicit stage index.
@@ -1653,6 +1745,44 @@ fn cfg_usize_or_any(
         }
     }
     default_value.min(max_value)
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ObjectDisplay {
+    pub flag: Option<usize>,
+    pub space_hide: bool,
+}
+
+pub(crate) fn object_display_defaults(ctx: &CommandContext) -> Vec<ObjectDisplay> {
+    let Some(config) = ctx.tables.gameexe.as_ref() else {
+        return Vec::new();
+    };
+    let count = cfg_usize_or(ctx, "OBJECT.CNT", INIDEF_OBJECT_CNT, INIMAX_OBJECT_CNT);
+    let mut slots = vec![ObjectDisplay::default(); count];
+    for entry in &config.entries {
+        let [prefix, indices, key] = entry.key_parts.as_slice() else {
+            continue;
+        };
+        if prefix != "OBJECT" || !matches!(key.as_str(), "OBJECT_DISP_NO" | "SPACE_HIDE") {
+            continue;
+        }
+        let (first, last) = indices.split_once('-').unwrap_or((indices, indices));
+        let (Ok(first), Ok(last)) = (first.trim().parse::<usize>(), last.trim().parse::<usize>())
+        else {
+            continue;
+        };
+        let Some(value) = parse_i64_local(&entry.value) else {
+            continue;
+        };
+        for slot in slots.iter_mut().take(last.saturating_add(1)).skip(first) {
+            if key == "SPACE_HIDE" {
+                slot.space_hide = value != 0;
+            } else {
+                slot.flag = usize::try_from(value).ok().filter(|&n| n < count);
+            }
+        }
+    }
+    slots
 }
 
 fn stage_object_use_flags(ctx: &CommandContext, object_cnt: usize) -> Vec<bool> {
@@ -3051,6 +3181,9 @@ fn msgbk_scene_line(ctx: &CommandContext) -> (i64, i64) {
 }
 
 fn msgbk_add_text(ctx: &mut CommandContext, s: &str) {
+    if ctx.globals.script.msg_back_off {
+        return;
+    }
     if s.is_empty() {
         return;
     }
@@ -3063,6 +3196,9 @@ fn msgbk_add_text(ctx: &mut CommandContext, s: &str) {
 }
 
 fn msgbk_add_name(ctx: &mut CommandContext, s: &str) {
+    if ctx.globals.script.msg_back_off {
+        return;
+    }
     let (scn_no, line_no) = msgbk_scene_line(ctx);
     let Some(st) = msgbk_state_mut(ctx) else {
         return;
@@ -3071,6 +3207,9 @@ fn msgbk_add_name(ctx: &mut CommandContext, s: &str) {
 }
 
 fn msgbk_add_koe(ctx: &mut CommandContext, koe_no: i64, chara_no: i64) {
+    if ctx.globals.script.msg_back_off {
+        return;
+    }
     let (scn_no, line_no) = msgbk_scene_line(ctx);
     let Some(st) = msgbk_state_mut(ctx) else {
         return;
@@ -3676,6 +3815,9 @@ fn create_mwnd_template_button_object(
     obj.button.cut_no = button.cut_no;
     obj.button.action_no = button.action_no;
     obj.button.se_no = button.se_no;
+    if button.sys_type == crate::runtime::TNM_SYSCOM_TYPE_QUICK_LOAD {
+        super::syscom::prepare_quick_load_button(ctx, button.sys_type_opt);
+    }
     obj.button.sys_type = button.sys_type;
     obj.button.sys_type_opt = button.sys_type_opt;
     obj.button.mode = button.btn_mode;
@@ -5385,18 +5527,18 @@ fn sample_image_component(
     y: i64,
     channel: usize,
 ) -> i64 {
-    if x < 0 || y < 0 || channel >= 4 {
+    if channel >= 4 {
         return 0;
     }
     let Some(img) = ctx.images.get(image_id) else {
         return 0;
     };
-    let xi = x as u32;
-    let yi = y as u32;
-    if xi >= img.width || yi >= img.height {
+    let xi = x.saturating_add(i64::from(img.center_x));
+    let yi = y.saturating_add(i64::from(img.center_y));
+    if !(0..i64::from(img.width)).contains(&xi) || !(0..i64::from(img.height)).contains(&yi) {
         return 0;
     }
-    let idx = ((yi * img.width + xi) * 4) as usize + channel;
+    let idx = (yi as usize * img.width as usize + xi as usize) * 4 + channel;
     img.rgba.get(idx).copied().unwrap_or(0) as i64
 }
 
@@ -5419,6 +5561,19 @@ fn sample_sprite_component(
     sample_image_component(ctx, image_id, x, y, channel)
 }
 
+fn bound_object_album(
+    ctx: &CommandContext,
+    obj: &ObjectState,
+    stage: i64,
+    slot: usize,
+) -> Option<ImageHandle> {
+    if !matches!(obj.backend, ObjectBackend::Gfx) {
+        return None;
+    }
+    let (layer, sprite) = ctx.gfx.object_sprite_binding(stage, slot as i64)?;
+    ctx.layers.layer(layer)?.sprite(sprite)?.image_id.clone()
+}
+
 fn sample_object_pixel_component(
     ctx: &mut CommandContext,
     obj: &ObjectState,
@@ -5429,7 +5584,7 @@ fn sample_object_pixel_component(
     cut_no: i64,
     channel: usize,
 ) -> i64 {
-    if x < 0 || y < 0 || cut_no < 0 {
+    if cut_no < 0 {
         return 0;
     }
 
@@ -5457,10 +5612,15 @@ fn sample_object_pixel_component(
         _ => {}
     }
 
-    if !matches!(obj.object_type, 2 | 5 | 8 | 9 | 10 | 11) {
+    if !matches!(obj.object_type, 2 | 5) {
         return 0;
     }
 
+    if let Some(album) = bound_object_album(ctx, obj, stage_idx, obj_idx) {
+        return album
+            .album_cut(cut_no as usize)
+            .map_or(0, |id| sample_image_component(ctx, &id, x, y, channel));
+    }
     let file = obj.file_name.as_deref().map(str::to_string).or_else(|| {
         ctx.gfx
             .object_peek_file(stage_idx, obj.runtime_slot_or(obj_idx) as i64)
@@ -5469,14 +5629,10 @@ fn sample_object_pixel_component(
         return 0;
     };
 
-    let Ok((path, _pct)) = crate::resource::find_g00_image_with_append_dir(
-        ctx.images.project_dir(),
-        &ctx.globals.append_dir,
-        &file,
-    ) else {
+    let Ok(cut) = u32::try_from(cut_no) else {
         return 0;
     };
-    let Ok(id) = ctx.images.load_file(&path, cut_no as usize) else {
+    let Ok(id) = ctx.images.load_g00(&file, cut) else {
         return 0;
     };
     sample_image_component(ctx, &id, x, y, channel)
@@ -7379,7 +7535,9 @@ mod image_size_tests {
         }
     }
 
-    fn query(ctx: &mut CommandContext, name: &str, op: i32, pat: Option<i64>) -> i64 {
+    #[test]
+    fn event_getters_read_the_destination_while_rendering_interpolates() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
         let mut state = StageFormState::default();
         let mut stage = ObjectDispatchStage {
             backend_slot_base: 0,
@@ -7389,15 +7547,100 @@ mod image_size_tests {
             embedded_tree: false,
         };
         let mut obj = ObjectState::default();
-        obj.object_type = 1;
-        obj.file_name = Some(name.to_string());
+        for op in [
+            ctx.ids.obj_patno,
+            ctx.ids.obj_x,
+            ctx.ids.obj_y,
+            ctx.ids.obj_z,
+            ctx.ids.obj_center_x,
+            ctx.ids.obj_center_y,
+            ctx.ids.obj_center_z,
+            ctx.ids.obj_center_rep_x,
+            ctx.ids.obj_center_rep_y,
+            ctx.ids.obj_center_rep_z,
+            ctx.ids.obj_scale_x,
+            ctx.ids.obj_scale_y,
+            ctx.ids.obj_scale_z,
+            ctx.ids.obj_rotate_x,
+            ctx.ids.obj_rotate_y,
+            ctx.ids.obj_rotate_z,
+            ctx.ids.obj_clip_left,
+            ctx.ids.obj_clip_top,
+            ctx.ids.obj_clip_right,
+            ctx.ids.obj_clip_bottom,
+            ctx.ids.obj_src_clip_left,
+            ctx.ids.obj_src_clip_top,
+            ctx.ids.obj_src_clip_right,
+            ctx.ids.obj_src_clip_bottom,
+            ctx.ids.obj_tr,
+            ctx.ids.obj_mono,
+            ctx.ids.obj_reverse,
+            ctx.ids.obj_bright,
+            ctx.ids.obj_dark,
+            ctx.ids.obj_color_r,
+            ctx.ids.obj_color_g,
+            ctx.ids.obj_color_b,
+            ctx.ids.obj_color_rate,
+            ctx.ids.obj_color_add_r,
+            ctx.ids.obj_color_add_g,
+            ctx.ids.obj_color_add_b,
+        ] {
+            let target = ctx.ids.object_op_tables().prop_target(op);
+            let event = obj.runtime.prop_events.get_mut(target).unwrap();
+            event.set_value(0);
+            event.set_event(100, 400, 0, 0, 0);
+            event.tick(200);
+            assert_eq!(event.get_total_value(), 50);
+            assert!(dispatch_object_state_op(
+                &mut ctx,
+                &mut stage,
+                0,
+                0,
+                &mut obj,
+                op,
+                &[],
+                &[],
+                Some(10),
+                None,
+                Some(0),
+                &mut None
+            ));
+            assert_eq!(
+                ctx.stack.pop().and_then(|v| v.as_i64()),
+                Some(100),
+                "property {op}"
+            );
+        }
+    }
+
+    fn query(ctx: &mut CommandContext, name: &str, op: i32, pat: Option<i64>) -> i64 {
+        let mut obj = ObjectState::default();
+        obj.object_type = 2;
+        obj.file_name = Some(name.to_owned());
+        query_object(ctx, &mut obj, op, pat)
+    }
+
+    fn query_object(
+        ctx: &mut CommandContext,
+        obj: &mut ObjectState,
+        op: i32,
+        pat: Option<i64>,
+    ) -> i64 {
+        let mut state = StageFormState::default();
+        let mut stage = ObjectDispatchStage {
+            backend_slot_base: 0,
+            group_lists: &mut state.group_lists,
+            rect_layers: &mut state.rect_layers,
+            next_nested_object_slot: &mut state.next_nested_object_slot,
+            embedded_tree: false,
+        };
         let args = pat.map(Value::Int).into_iter().collect::<Vec<_>>();
         assert!(dispatch_object_state_op(
             ctx,
             &mut stage,
             0,
             0,
-            &mut obj,
+            obj,
             op,
             &[],
             &args,
@@ -7413,6 +7656,32 @@ mod image_size_tests {
     }
 
     #[test]
+    fn size_queries_distinguish_solid_rectangles_captures_and_emote() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let (x, y) = (ctx.ids.obj_get_size_x, ctx.ids.obj_get_size_y);
+        let mut obj = ObjectState::default();
+        obj.backend = ObjectBackend::Rect {
+            layer_id: 0,
+            sprite_id: 0,
+            width: 64,
+            height: 32,
+        };
+        obj.object_type = 1;
+        assert_eq!(query_object(&mut ctx, &mut obj, x, None), 0);
+        for ty in [8, 10, 11] {
+            obj.object_type = ty;
+            assert_eq!(query_object(&mut ctx, &mut obj, x, None), 64);
+            assert_eq!(query_object(&mut ctx, &mut obj, y, Some(0)), 32);
+            assert_eq!(query_object(&mut ctx, &mut obj, x, Some(1)), 0);
+        }
+        obj.object_type = 12;
+        obj.emote.width = 128;
+        obj.emote.height = 256;
+        assert_eq!(query_object(&mut ctx, &mut obj, x, Some(-1)), 128);
+        assert_eq!(query_object(&mut ctx, &mut obj, y, None), 256);
+    }
+
+    #[test]
     fn composed_object_size_uses_base_canvas_and_preserves_cut_geometry() {
         let fixture = Fixture::new();
         let name = fixture.0.to_str().unwrap();
@@ -7420,6 +7689,7 @@ mod image_size_tests {
         let x = ctx.ids.obj_get_size_x;
         let y = ctx.ids.obj_get_size_y;
         assert_eq!(query(&mut ctx, name, x, None), 800);
+        assert_eq!(query(&mut ctx, name, x, Some(-1)), 0);
         assert_eq!(query(&mut ctx, name, y, Some(1)), 1600);
         let descriptor = format!("{name}(0,0,1)|{name}(0,0,0)");
         assert_eq!(query(&mut ctx, &descriptor, x, None), 1000);
@@ -7431,6 +7701,11 @@ mod image_size_tests {
             (image.width, image.height, image.center_x, image.center_y),
             (3, 1, 1, 0)
         );
+        let count = ctx.ids.obj_get_pat_cnt;
+        assert_eq!(query(&mut ctx, &descriptor, count, None), 1);
+        assert_eq!(sample_image_component(&ctx, &id, -1, 0, 3), 255);
+        assert_eq!(sample_image_component(&ctx, &id, -2, 0, 3), 0);
+        assert_eq!(sample_image_component(&ctx, &id, i64::MAX, 0, 3), 0);
         assert_eq!(query(&mut ctx, &descriptor, y, Some(0)), 1600);
         assert_eq!(query(&mut ctx, &descriptor, y, Some(1)), 0);
         assert_eq!(query(&mut ctx, &format!("(5,7)|{name}(0,0,0)"), y, None), 7);
@@ -9414,7 +9689,15 @@ fn dispatch_object_state_op(
         } else {
             // C_elm_object::get_pat_no() reads m_op.obp.pat_no.  The Gfx
             // binding is a resource cache, not a second source of object state.
-            ctx.stack.push(Value::Int(obj.get_int_prop(&ctx.ids, op)));
+            let value = obj
+                .runtime
+                .prop_events
+                .get(ctx.ids.object_op_tables().prop_target(op))
+                .map_or_else(
+                    || obj.get_int_prop(&ctx.ids, op),
+                    |event| i64::from(event.get_value()),
+                );
+            ctx.stack.push(Value::Int(value));
         }
         return true;
     }
@@ -11704,7 +11987,15 @@ fn dispatch_object_state_op(
                 }
                 ctx.stack.push(Value::Int(0));
             } else {
-                ctx.stack.push(Value::Int(obj.get_int_prop(&ctx.ids, op)));
+                let value = obj
+                    .runtime
+                    .prop_events
+                    .get(ctx.ids.object_op_tables().prop_target(op))
+                    .map_or_else(
+                        || obj.get_int_prop(&ctx.ids, op),
+                        |event| i64::from(event.get_value()),
+                    );
+                ctx.stack.push(Value::Int(value));
             }
             return true;
         }
@@ -11712,28 +12003,18 @@ fn dispatch_object_state_op(
 
     // Query helpers.
     if ctx.ids.obj_get_pat_cnt != 0 && op == ctx.ids.obj_get_pat_cnt {
-        // GET_PAT_CNT returns the available pattern count.
-        let mut cnt = 0i64;
-        if let Some(name) = obj.file_name.as_deref()
-            && let Ok((path, pct)) = crate::resource::find_g00_image_with_append_dir(
-                ctx.images.project_dir(),
-                &ctx.globals.append_dir,
-                name,
-            )
-        {
-            match pct {
-                crate::resource::PctType::G00 => {
-                    // Through the image cache: particle scripts ask every
-                    // frame, and decoding the file each time dominated them.
-                    if let Ok(id) = ctx.images.load_file(&path, 0) {
-                        cnt = ctx.images.album_len(&id) as i64;
-                    }
-                }
-                _ => {
-                    cnt = 1;
-                }
-            }
+        // Only PCT and NUMBER expose their texture count to scripts.
+        if !matches!(obj.object_type, 2 | 5) {
+            ctx.stack.push(Value::Int(0));
+            return true;
         }
+        let cnt = bound_object_album(ctx, obj, stage_idx, obj_runtime_slot)
+            .or_else(|| {
+                obj.file_name
+                    .as_deref()
+                    .and_then(|name| ctx.images.load_g00(name, 0).ok())
+            })
+            .map_or(0, |id| ctx.images.album_len(&id) as i64);
         ctx.stack.push(Value::Int(cnt));
         return true;
     }
@@ -11744,78 +12025,53 @@ fn dispatch_object_state_op(
         || (ctx.ids.obj_get_size_y != 0 && op == ctx.ids.obj_get_size_y)
         || (ctx.ids.obj_get_size_z != 0 && op == ctx.ids.obj_get_size_z)
     {
-        // GET_SIZE_X/Y/Z(pat=0 or arg0)
-        let pat = if al_id == Some(1) {
-            script_args.first().and_then(as_i64).unwrap_or(0).max(0) as usize
+        // C_elm_object::get_size_* dispatches on the logical type. A solid
+        // rectangle shares its backend with captures but has no texture album.
+        let cut = if al_id == Some(1) {
+            script_args.first().and_then(as_i64).unwrap_or(0)
         } else {
-            0usize
+            0
         };
-
-        let mut sx: i64 = 0;
-        let mut sy: i64 = 0;
-        let mut sz: i64 = 0;
-
-        if obj.object_type == 9 {
-            // C++ C_elm_object::get_size_x/y reads the original size of the
-            // dynamic texture created synchronously by restruct_movie(). The
-            // movie album owns only texture slot 0.
-            if pat == 0 {
-                sx = i64::from(obj.movie.width);
-                sy = i64::from(obj.movie.height);
+        let (sx, sy, sz) = match obj.object_type {
+            2 | 5 => {
+                let image = if let Some(album) =
+                    bound_object_album(ctx, obj, stage_idx, obj_runtime_slot)
+                {
+                    usize::try_from(cut)
+                        .ok()
+                        .and_then(|pat| album.album_cut(pat))
+                } else {
+                    obj.file_name
+                        .as_deref()
+                        .and_then(|name| ctx.images.load_g00(name, u32::try_from(cut).ok()?).ok())
+                };
+                image
+                    .and_then(|id| ctx.images.original_size(&id))
+                    .map_or((0, 0, 0), |(w, h)| (i64::from(w), i64::from(h), 0))
             }
-        } else {
-            match obj.backend {
-                ObjectBackend::Rect { width, height, .. } => {
-                    sx = width as i64;
-                    sy = height as i64;
-                }
-                _ => {
-                    if obj.object_type == 6 {
-                        if let Some(name) = obj.file_name.as_deref() {
-                            match load_mesh_asset(
-                                &ctx.project_dir,
-                                ctx.images.current_append_dir(),
-                                name,
-                            ) {
-                                Ok(asset) => {
-                                    let size = asset.bounds_size();
-                                    sx = size[0] as i64;
-                                    sy = size[1] as i64;
-                                    sz = size[2] as i64;
-                                }
-                                Err(e) => {
-                                    log::error!("object.get_size mesh load failed '{name}': {e}");
-                                }
-                            }
+            6 => obj
+                .file_name
+                .as_deref()
+                .and_then(|name| {
+                    match load_mesh_asset(&ctx.project_dir, ctx.images.current_append_dir(), name) {
+                        Ok(asset) => Some(asset.bounds_size()),
+                        Err(e) => {
+                            log::error!("object.get_size mesh load failed '{name}': {e}");
+                            None
                         }
-                    } else if let Some(name) =
-                        obj.file_name.as_deref().filter(|name| name.contains('|'))
-                    {
-                        // A composite descriptor is not a filesystem path.
-                        // It creates one texture whose size is inherited from
-                        // the base canvas, just like the rendering path.
-                        if pat == 0
-                            && let Ok(id) = ctx.images.load_g00_composed(name)
-                            && let Some((width, height)) = ctx.images.original_size(&id)
-                        {
-                            sx = i64::from(width);
-                            sy = i64::from(height);
-                        }
-                    } else if let Some(name) = obj.file_name.as_deref()
-                        && let Ok((path, _pct)) = crate::resource::find_g00_image_with_append_dir(
-                            ctx.images.project_dir(),
-                            &ctx.globals.append_dir,
-                            name,
-                        )
-                        && let Ok(id) = ctx.images.load_file(&path, pat)
-                        && let Some((width, height)) = ctx.images.original_size(&id)
-                    {
-                        sx = width as i64;
-                        sy = height as i64;
                     }
+                })
+                .map_or((0, 0, 0), |[x, y, z]| (x as i64, y as i64, z as i64)),
+            8 | 10 | 11 if cut == 0 => match obj.backend {
+                ObjectBackend::Rect { width, height, .. } => {
+                    (i64::from(width), i64::from(height), 0)
                 }
-            }
-        }
+                _ => (0, 0, 0),
+            },
+            9 if cut == 0 => (i64::from(obj.movie.width), i64::from(obj.movie.height), 0),
+            12 => (obj.emote.width, obj.emote.height, 0),
+            _ => (0, 0, 0),
+        };
 
         if compact_size_alias_x || (ctx.ids.obj_get_size_x != 0 && op == ctx.ids.obj_get_size_x) {
             ctx.stack.push(Value::Int(sx));
@@ -11824,7 +12080,7 @@ fn dispatch_object_state_op(
             {
                 eprintln!(
                     "[SG_TITLE_HIT_TRACE] GET_SIZE_X file={} al_id={:?} pat={} -> {}",
-                    name, al_id, pat, sx
+                    name, al_id, cut, sx
                 );
             }
         } else if compact_size_alias_y
@@ -11836,7 +12092,7 @@ fn dispatch_object_state_op(
             {
                 eprintln!(
                     "[SG_TITLE_HIT_TRACE] GET_SIZE_Y file={} al_id={:?} pat={} -> {}",
-                    name, al_id, pat, sy
+                    name, al_id, cut, sy
                 );
             }
         } else {
@@ -13634,6 +13890,10 @@ fn dispatch_mwnd_list_op(
 
 fn global_mwnd_op_from_global_op(op: i32) -> Option<i32> {
     match op {
+        constants::GLOBAL_SEL => Some(constants::MWND_SEL),
+        constants::GLOBAL_SEL_CANCEL => Some(constants::MWND_SEL_CANCEL),
+        constants::GLOBAL_SELMSG => Some(constants::MWND_SELMSG),
+        constants::GLOBAL_SELMSG_CANCEL => Some(constants::MWND_SELMSG_CANCEL),
         constants::GLOBAL_OPEN => Some(constants::MWND_OPEN),
         constants::GLOBAL_OPEN_WAIT => Some(constants::MWND_OPEN_WAIT),
         constants::GLOBAL_OPEN_NOWAIT => Some(constants::MWND_OPEN_NOWAIT),
@@ -13681,9 +13941,20 @@ pub fn dispatch_current_mwnd_global_op(
     let Some(mwnd_op) = global_mwnd_op_from_global_op(global_op) else {
         return false;
     };
-    let form_id = current_stage_form_id(ctx);
-    let stage_idx = ctx.globals.current_mwnd_stage_idx;
-    let mwnd_idx = ctx.globals.current_mwnd_no.unwrap_or(0);
+    let (form_id, stage_idx, mwnd_idx) = if matches!(
+        global_op,
+        constants::GLOBAL_SEL | constants::GLOBAL_SEL_CANCEL
+    ) {
+        (
+            current_stage_form_id(ctx),
+            ctx.globals.current_sel_mwnd_stage_idx,
+            ctx.globals
+                .current_sel_mwnd_no
+                .unwrap_or(ctx.tables.mwnd_render.default_sel_mwnd_no.max(0) as usize),
+        )
+    } else {
+        current_mwnd_target(ctx)
+    };
     let (al_id, ret_form) = prop_access::current_vm_meta(ctx);
     let rhs_owned = if al_id == Some(1) {
         script_args.first().cloned()
@@ -13712,7 +13983,9 @@ fn current_mwnd_target(ctx: &CommandContext) -> (u32, i64, usize) {
     (
         form_id,
         ctx.globals.current_mwnd_stage_idx,
-        ctx.globals.current_mwnd_no.unwrap_or(0),
+        ctx.globals
+            .current_mwnd_no
+            .unwrap_or(ctx.tables.mwnd_render.default_mwnd_no.max(0) as usize),
     )
 }
 
@@ -14114,6 +14387,7 @@ fn mwnd_begin_next_message_page(m: &mut MwndState) {
 
 fn mwnd_clear_message_layout(m: &mut MwndState) {
     m.message_pages.clear();
+    m.auto_mode_end_moji_cnt = 0;
     m.target_msg_no = 0;
     m.msg_text.clear();
     m.glyphs.clear();
@@ -14644,6 +14918,13 @@ fn set_mwnd_key_icon_wait(ctx: &mut CommandContext, m: &mut MwndState, mode: i64
     } else {
         ctx.ui.begin_wait_message();
     }
+    let msg = &mut ctx.ui.mwnd.msg;
+    msg.wait_for_voice = m.koe_play_flag
+        && m.koe.is_some_and(|(no, _)| no >= 0)
+        && (!m.koe_no_auto_mode_flag || ctx.globals.syscom.original_config.koe_mode == 2);
+    let end = msg.wait_message_len;
+    msg.wait_message_len = end.saturating_sub(m.auto_mode_end_moji_cnt.max(0) as usize);
+    m.auto_mode_end_moji_cnt = end as i64;
 }
 
 fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
@@ -14664,7 +14945,10 @@ fn start_mwnd_auto_message(ctx: &mut CommandContext, m: &mut MwndState) {
             m.open,
             m,
         );
-        ctx.ui.begin_mwnd_open(m.open_anime_type, m.open_anime_time);
+        ctx.ui.begin_mwnd_open(
+            m.open_anime_type,
+            ctx.mwnd_animation_time(m.open_anime_time),
+        );
     } else {
         ctx.ui.show_message_bg(true);
     }
@@ -14712,6 +14996,8 @@ fn clear_mwnd_for_novel_one_msg(m: &mut MwndState) {
     m.chara_shadow_color = None;
     m.chara_fuchi_color = None;
     m.koe = None;
+    m.koe_play_flag = false;
+    m.koe_no_auto_mode_flag = false;
 }
 
 fn start_mwnd_msg_block_if_needed(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
@@ -15121,7 +15407,7 @@ fn dispatch_mwnd_item_op(
                 m,
             );
             m.text_dirty = false;
-            let anime_time = m.open_anime_time;
+            let anime_time = ctx.mwnd_animation_time(m.open_anime_time);
             ctx.ui.show_message_bg(true);
             ctx.ui.begin_mwnd_open(m.open_anime_type, anime_time);
             if matches!(k, MwndOpKind::OpenWait) && anime_time > 0 {
@@ -15168,7 +15454,7 @@ fn dispatch_mwnd_item_op(
             {
                 ctx.globals.focused_stage_mwnd = None;
             }
-            let anime_time = m.close_anime_time;
+            let anime_time = ctx.mwnd_animation_time(m.close_anime_time);
             ctx.ui.begin_mwnd_close(m.close_anime_type, anime_time);
             if matches!(k, MwndOpKind::CloseWait) && anime_time > 0 {
                 ctx.wait.wait_mwnd_animation(anime_time.max(0) as u64);
@@ -15302,6 +15588,10 @@ fn dispatch_mwnd_item_op(
             true
         }
         MwndOpKind::R => {
+            if ctx.globals.script.ignore_r_flag {
+                push_ok(ctx, ret_form);
+                return true;
+            }
             // Normal-mode R queues MESSAGE_WAIT -> MESSAGE_KEY_WAIT -> CLEAR.
             // Novel mode uses NOVEL_CLEAR unless the prospective newline would
             // overflow, in which case it behaves like PAGE.  The common game
@@ -15379,6 +15669,12 @@ fn dispatch_mwnd_item_op(
         }
         MwndOpKind::Sel | MwndOpKind::SelCancel | MwndOpKind::SelMsg | MwndOpKind::SelMsgCancel => {
             ctx.request_read_flag_no_for_mwnd(form_id, stage_idx, mwnd_idx);
+            if m.clear_ready {
+                clear_mwnd_message_block_now(ctx, stage_idx, m);
+            }
+            if !m.line_head && !m.glyphs.is_empty() {
+                mwnd_new_line_no_indent_state(m);
+            }
             let mut choices = parse_mwnd_selection_args(script_args, rhs);
             for choice in &mut choices {
                 choice.text = super::global::expand_name_flags(ctx, &choice.text);
@@ -15398,21 +15694,25 @@ fn dispatch_mwnd_item_op(
                 m.open,
                 m,
             );
-            ctx.ui.begin_mwnd_open(m.open_anime_type, m.open_anime_time);
+            ctx.ui.begin_mwnd_open(
+                m.open_anime_type,
+                ctx.mwnd_animation_time(m.open_anime_time),
+            );
 
+            layout_mwnd_choices(ctx, m, &mut choices);
             let disp_item_count = choices.len();
+            let cursor = choices.iter().position(|c| c.kind == 1).unwrap_or(0);
             m.selection = Some(MwndSelectionState {
                 choices,
                 disp_item_count,
-                cursor: 0,
+                cursor,
                 cancel_enable,
                 close_mwnd,
-                result: 0,
+                pressed_index: None,
+                result: crate::runtime::globals::TNM_GROUP_NOT_DECIDED,
             });
-            ctx.globals.focused_stage_mwnd =
-                Some((current_stage_form_id(ctx), stage_idx, mwnd_idx));
-            // The return value is pushed by the runtime input bridge on decide/cancel.
-            ctx.wait.wait_key();
+            ctx.globals.focused_stage_mwnd = Some((form_id, stage_idx, mwnd_idx));
+            ctx.wait.wait_mwnd_selection((form_id, stage_idx, mwnd_idx));
             true
         }
         MwndOpKind::Ruby => {
@@ -15455,6 +15755,8 @@ fn dispatch_mwnd_item_op(
             crate::runtime::forms::global::remember_global_koe(ctx, koe_no, chara_no, is_ex_koe);
             if !is_ex_koe {
                 m.koe = Some((koe_no, chara_no));
+                m.koe_no_auto_mode_flag =
+                    matches!(k, MwndOpKind::Koe) && named_i64(script_args, 0).unwrap_or(0) != 0;
             }
             let append_dir = ctx.globals.append_dir.clone();
             let jitan_rate = ctx.koe_jitan_rate(
@@ -15468,6 +15770,7 @@ fn dispatch_mwnd_item_op(
                 eprintln!("[SG_AUDIO] mwnd.koe failed koe_no={koe_no}: {err:#}");
             }
             if !is_ex_koe {
+                m.koe_play_flag = ctx.koe.is_playing_any();
                 msgbk_add_koe(ctx, koe_no, chara_no);
             }
             let ex_wait = is_ex_koe && named_i64(script_args, 2).unwrap_or(0) != 0;

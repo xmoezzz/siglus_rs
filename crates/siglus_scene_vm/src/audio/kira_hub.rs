@@ -4,8 +4,10 @@ use std::fmt;
 use super::switch_backend::SwitchBackend as PlatformBackend;
 use anyhow::{Context, Result, anyhow};
 use kira::Volume;
-#[cfg(not(any(target_os = "horizon", target_os = "vita")))]
+#[cfg(all(not(test), not(any(target_os = "horizon", target_os = "vita"))))]
 use kira::manager::backend::DefaultBackend as PlatformBackend;
+#[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
+use kira::manager::backend::mock::MockBackend as PlatformBackend;
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
@@ -45,6 +47,18 @@ pub struct AudioHub {
     mov_master: u8,
 }
 
+// The mock has no device callback. Drain queued stop commands before dropping
+// the manager so the decoder thread releases its stream, just as on a device.
+#[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
+impl Drop for AudioHub {
+    fn drop(&mut self) {
+        if let Some(manager) = self.manager.as_mut() {
+            manager.backend_mut().on_start_processing();
+            let _ = manager.backend_mut().process();
+        }
+    }
+}
+
 impl fmt::Debug for AudioHub {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AudioHub")
@@ -63,11 +77,15 @@ impl AudioHub {
     pub fn new() -> Self {
         // Replays on the virtual clock run silent: waits on a playing sound
         // would otherwise end by the device's real playback time.
-        let manager = if cfg!(feature = "virtual-clock") {
+        let manager = if cfg!(feature = "virtual-clock")
+            && !cfg!(all(
+                test,
+                not(any(target_os = "horizon", target_os = "vita"))
+            )) {
             Err(anyhow!("virtual clock: audio off"))
         } else {
             AudioManager::<PlatformBackend>::new(AudioManagerSettings::default())
-                .map_err(|e| anyhow!("{e}"))
+                .map_err(|e| anyhow!("{e:?}"))
         };
         match manager {
             Ok(mut manager) => {

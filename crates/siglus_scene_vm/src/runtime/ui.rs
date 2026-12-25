@@ -172,6 +172,8 @@ pub struct MwndMsgRuntime {
     pub glyph_offset: (i32, i32),
     pub waiting: bool,
     pub wait_started_at: Option<Instant>,
+    pub(super) wait_for_voice: bool,
+    pub(super) voice_ended_at: Option<Instant>,
     pub wait_message_len: usize,
     pub reveal_start: Option<Instant>,
     pub visible_chars: usize,
@@ -2355,14 +2357,13 @@ impl UiRuntime {
         }
     }
 
-    fn message_button_hit_for_instance(
+    pub(super) fn message_local_point(
         &self,
-        key: (u32, i64, usize),
         mouse_x: i32,
         mouse_y: i32,
         screen_w: u32,
         screen_h: u32,
-    ) -> Option<MwndMessageButtonHit> {
+    ) -> Option<(f32, f32)> {
         if !self.mwnd.anim.visible || !self.mwnd.anim.target_visible {
             return None;
         }
@@ -2383,6 +2384,18 @@ impl UiRuntime {
         y = y / anim.scale_y.max(0.001) + py - anim.dy as f32;
         let (mx, my, _, _) = self.msg_rect(screen_w, screen_h);
         let slide = self.current_slide_offset_px();
+        Some((x - (mx + slide) as f32, y - my as f32))
+    }
+
+    fn message_button_hit_for_instance(
+        &self,
+        key: (u32, i64, usize),
+        mouse_x: i32,
+        mouse_y: i32,
+        screen_w: u32,
+        screen_h: u32,
+    ) -> Option<MwndMessageButtonHit> {
+        let (x, y) = self.message_local_point(mouse_x, mouse_y, screen_w, screen_h)?;
         for glyph in self.mwnd.msg.glyphs.iter().rev() {
             let Some(button) = &glyph.message_button else {
                 continue;
@@ -2390,8 +2403,8 @@ impl UiRuntime {
             if !(glyph.appeared || glyph.reveal_index <= self.mwnd.msg.visible_chars) {
                 continue;
             }
-            let gx = mx + glyph.x + slide;
-            let gy = my + glyph.y;
+            let gx = glyph.x;
+            let gy = glyph.y;
             let size = glyph.size.max(1);
             if x >= gx as f32 && x < (gx + size) as f32 && y >= gy as f32 && y < (gy + size) as f32
             {
@@ -3095,6 +3108,8 @@ impl UiRuntime {
     pub fn begin_message_reveal_wait(&mut self) {
         self.mwnd.msg.waiting = true;
         self.mwnd.msg.wait_started_at = Some(Instant::now());
+        self.mwnd.msg.wait_for_voice = false;
+        self.mwnd.msg.voice_ended_at = None;
         self.mwnd.msg.wait_message_len = self.message_reveal_len();
         self.mwnd.msg.clear_on_wait_end = MessageWaitClearAction::None;
         self.mwnd.key_icon.appear = false;
@@ -3117,6 +3132,8 @@ impl UiRuntime {
     fn begin_wait_message_with_icon_mode(&mut self, icon_mode: i64) {
         self.mwnd.msg.waiting = true;
         self.mwnd.msg.wait_started_at = Some(Instant::now());
+        self.mwnd.msg.wait_for_voice = false;
+        self.mwnd.msg.voice_ended_at = None;
         self.mwnd.msg.wait_message_len = self.message_reveal_len();
         self.mwnd.key_icon.appear = true;
         if self.mwnd.key_icon.mode != icon_mode {
@@ -3235,6 +3252,17 @@ impl UiRuntime {
         self.mwnd.name.text.as_deref()
     }
 
+    pub(super) fn update_voice_wait(&mut self, playing: bool) {
+        let msg = &mut self.mwnd.msg;
+        if msg.waiting && msg.wait_for_voice {
+            if playing {
+                msg.voice_ended_at = None;
+            } else {
+                msg.voice_ended_at.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
     pub fn auto_advance_due(
         &self,
         script: &ScriptRuntimeState,
@@ -3247,6 +3275,15 @@ impl UiRuntime {
             return true;
         }
         let auto_mode = script.auto_mode_flag || syscom.auto_mode.onoff;
+        if self.mwnd.msg.wait_for_voice {
+            let Some(end) = self.mwnd.msg.voice_ended_at else {
+                return false;
+            };
+            let elapsed = end.elapsed().as_millis();
+            let minimum = syscom.auto_mode_min_wait();
+            return (syscom.original_config.koe_mode == 2 && elapsed > 500)
+                || (auto_mode && elapsed > minimum.max(0) as u128);
+        }
         if !auto_mode {
             return false;
         }
@@ -3254,10 +3291,13 @@ impl UiRuntime {
             return false;
         };
         let (moji_wait, min_wait) = auto_mode_timing(script, syscom);
-        let len = self.mwnd.msg.wait_message_len.max(1) as i64;
-        let by_len = moji_wait.saturating_mul(len);
-        let total = by_len.max(min_wait).max(0) as u64;
-        start.elapsed() >= Duration::from_millis(total)
+        let count = if script.auto_mode_moji_cnt > 0 {
+            script.auto_mode_moji_cnt
+        } else {
+            self.mwnd.msg.wait_message_len as i64
+        };
+        let total = moji_wait.saturating_mul(count).saturating_add(min_wait);
+        start.elapsed().as_millis() > total as u128
     }
 
     fn update_message_reveal(&mut self, script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) {
@@ -4876,23 +4916,16 @@ impl UiRuntime {
 }
 
 fn auto_mode_timing(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> (i64, i64) {
-    const GET_AUTO_MODE_MOJI_WAIT: i32 = 254;
-    const GET_AUTO_MODE_MIN_WAIT: i32 = 257;
-
     let moji_wait = if script.auto_mode_moji_wait >= 0 {
         script.auto_mode_moji_wait
     } else {
-        *syscom
-            .config_int
-            .get(&GET_AUTO_MODE_MOJI_WAIT)
-            .unwrap_or(&-1)
+        syscom.auto_mode_moji_wait()
     };
     let min_wait = if script.auto_mode_min_wait >= 0 {
         script.auto_mode_min_wait
     } else {
-        *syscom.config_int.get(&GET_AUTO_MODE_MIN_WAIT).unwrap_or(&0)
+        syscom.auto_mode_min_wait()
     };
-
     let moji_wait = if moji_wait >= 0 { moji_wait } else { 80 };
     let min_wait = if min_wait >= 0 { min_wait } else { 0 };
     (moji_wait, min_wait)

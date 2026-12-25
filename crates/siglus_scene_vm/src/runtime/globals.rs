@@ -707,8 +707,7 @@ pub struct SyscomRuntimeState {
     pub sel_save_ids: Vec<[u16; 7]>,
     pub end_save_exists: bool,
     pub last_menu_call: i32,
-    pub system_extra_int_value: i64,
-    pub system_extra_str_value: String,
+    pub last_selection_message: String,
     pub config_int: HashMap<i32, i64>,
     /// Host window requests; transient and separate from original config bytes.
     pub window_config_dirty: u8,
@@ -726,6 +725,22 @@ pub struct SyscomRuntimeState {
     pub(crate) msg_back_resume_depth: Option<usize>,
     pub fallback_dialog: Option<SyscomFallbackDialogState>,
     pub fallback_origin: Option<SyscomFallbackDialogKind>,
+}
+
+impl SyscomRuntimeState {
+    pub fn auto_mode_moji_wait(&self) -> i64 {
+        self.config_int
+            .get(&super::forms::codes::syscom_op::GET_AUTO_MODE_MOJI_WAIT)
+            .copied()
+            .unwrap_or(self.original_config.auto_mode_moji_wait)
+    }
+
+    pub fn auto_mode_min_wait(&self) -> i64 {
+        self.config_int
+            .get(&super::forms::codes::syscom_op::GET_AUTO_MODE_MIN_WAIT)
+            .copied()
+            .unwrap_or(self.original_config.auto_mode_min_wait)
+    }
 }
 
 impl Default for SyscomRuntimeState {
@@ -864,8 +879,7 @@ impl Default for SyscomRuntimeState {
             sel_save_ids: Vec::new(),
             end_save_exists: false,
             last_menu_call: 0,
-            system_extra_int_value: 0,
-            system_extra_str_value: String::new(),
+            last_selection_message: String::new(),
             config_int: HashMap::default(),
             window_config_dirty: 0,
             config_str: HashMap::default(),
@@ -6244,7 +6258,7 @@ pub struct MwndMessagePageState {
     pub msgbtn: Option<(i64, i64, i64, i64)>,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MwndSelectionChoice {
     pub text: String,
     pub kind: i64,
@@ -6256,6 +6270,19 @@ pub struct MwndSelectionChoice {
     pub glyphs: Vec<MwndGlyphState>,
 }
 
+impl Default for MwndSelectionChoice {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            kind: 1,
+            color: -1,
+            pos: (0, 0),
+            size: (0, 0),
+            glyphs: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MwndSelectionState {
     pub choices: Vec<MwndSelectionChoice>,
@@ -6264,7 +6291,9 @@ pub struct MwndSelectionState {
     pub cursor: usize,
     pub cancel_enable: bool,
     pub close_mwnd: bool,
-    /// Conservative runtime result: selected entry index (1-based), 0 for none, -1 for cancel.
+    /// Pointer capture is transient and is not part of the native save stream.
+    pub pressed_index: Option<usize>,
+    /// Original list index, TNM_GROUP_NOT_DECIDED or TNM_GROUP_CANCELED.
     pub result: i64,
 }
 
@@ -6421,6 +6450,7 @@ pub struct MwndState {
     pub auto_mode_end_moji_cnt: i64,
     pub target_msg_no: i64,
     pub koe_play_flag: bool,
+    pub koe_no_auto_mode_flag: bool,
     pub open_anime_start_time: i64,
     pub close_anime_start_time: i64,
 

@@ -2026,7 +2026,7 @@ fn dispatch_global_message_command(
         }
         constants::elm_value::GLOBAL_GET_LAST_SEL_MSG => {
             ctx.push(Value::Str(
-                ctx.globals.syscom.system_extra_str_value.clone(),
+                ctx.globals.syscom.last_selection_message.clone(),
             ));
             Ok(true)
         }
@@ -2120,6 +2120,11 @@ fn dispatch_global_message_command(
             Ok(true)
         }
         constants::elm_value::GLOBAL_R | constants::elm_value::GLOBAL_PAGE => {
+            if form_id as i32 == constants::elm_value::GLOBAL_R && ctx.globals.script.ignore_r_flag
+            {
+                push_global_message_ok(ctx);
+                return Ok(true);
+            }
             if (form_id as i32) == constants::elm_value::GLOBAL_PAGE {
                 ctx.ui.begin_wait_page_message();
             } else {

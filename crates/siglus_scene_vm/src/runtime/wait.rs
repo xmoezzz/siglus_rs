@@ -921,6 +921,7 @@ pub struct VmWait {
     /// configured sync_type. Ordinary key/message wait notifications must not
     /// pop this process.
     selbtn: bool,
+    pub(crate) mwnd_selection: Option<(u32, i64, usize)>,
     /// OBJBTNGROUP.SEL completes only when its button group decides or cancels.
     /// An unrelated click must not supply a default selection result.
     group_selection: Option<(u32, i64, usize)>,
@@ -982,10 +983,12 @@ impl VmWait {
     }
 
     pub fn needs_runtime_poll(&self) -> bool {
-        self.message_reveal
+        self.pending_value.is_some()
+            || self.message_reveal
             || self.message_key_wait
             || self.generic_key_wait
             || self.selbtn
+            || self.mwnd_selection.is_some()
             || self.until.is_some()
             || self.until_frame.is_some()
             || self.audio.is_some()
@@ -1391,6 +1394,7 @@ impl VmWait {
         }
 
         self.selbtn
+            || self.mwnd_selection.is_some()
             || self.group_selection.is_some()
             || self.waiting_for_key
             || self.message_reveal
@@ -1475,6 +1479,16 @@ impl VmWait {
         ));
     }
 
+    pub fn wait_mwnd_selection(&mut self, target: (u32, i64, usize)) {
+        self.mark_block_request();
+        self.mwnd_selection = Some(target);
+    }
+
+    pub(super) fn finish_mwnd_selection(&mut self, result: i64) {
+        self.mwnd_selection = None;
+        self.pending_value = Some(Value::Int(result));
+    }
+
     pub fn wait_selbtn(&mut self) {
         self.mark_block_request();
         self.selbtn = true;
@@ -1503,7 +1517,7 @@ impl VmWait {
     }
 
     pub(crate) fn button_selection_waiting(&self) -> bool {
-        self.selbtn || self.group_selection.is_some()
+        self.selbtn || self.mwnd_selection.is_some() || self.group_selection.is_some()
     }
 
     pub fn wait_input_key(&mut self, skip_disabled: bool) {
@@ -2036,6 +2050,7 @@ impl VmWait {
 
     pub fn clear(&mut self) {
         self.selbtn = false;
+        self.mwnd_selection = None;
         self.group_selection = None;
         self.until = None;
         self.mwnd_animation_wait = false;

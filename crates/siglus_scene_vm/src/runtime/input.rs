@@ -304,6 +304,10 @@ impl InputState {
         self.keys[vk as usize].flick_stock
     }
 
+    pub(super) fn take_flick(&mut self, vk: u8) -> bool {
+        std::mem::take(&mut self.keys[vk as usize].flick_stock)
+    }
+
     /// Returns flick angle (radians) for the last flick on this key.
     pub fn vk_flick_angle(&self, vk: u8) -> f32 {
         self.keys[vk as usize].flick_angle

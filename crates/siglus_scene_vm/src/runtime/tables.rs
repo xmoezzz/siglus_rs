@@ -413,6 +413,9 @@ impl Default for SelBtnTemplate {
 #[derive(Debug)]
 pub struct AssetTables {
     pub gameexe: Option<GameexeConfig>,
+    pub(super) quick_slot_count: usize,
+    pub(super) input_scenes: Vec<super::input_scenes::Binding>,
+    pub(crate) object_display: Vec<super::forms::stage::ObjectDisplay>,
     pub gameexe_report: Option<GameexeDecodeReport>,
 
     pub button_se_templates: Vec<ButtonSeTemplate>,
@@ -446,6 +449,9 @@ impl Default for AssetTables {
     fn default() -> Self {
         Self {
             gameexe: None,
+            object_display: Vec::new(),
+            quick_slot_count: 0,
+            input_scenes: Vec::new(),
             gameexe_report: None,
             button_se_templates: vec![ButtonSeTemplate::default(); INIDEF_BTN_SE_CNT],
             button_action_templates: vec![ButtonActionTemplate::default(); INIDEF_BTN_ACTION_CNT],

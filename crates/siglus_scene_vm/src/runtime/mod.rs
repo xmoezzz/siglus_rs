@@ -10,6 +10,10 @@ mod controller;
 pub mod forms;
 pub mod graphics;
 pub mod input;
+mod input_scenes;
+mod mwnd_selection;
+#[cfg(test)]
+mod native_behavior_tests;
 pub mod opcode;
 
 pub use opcode::OpCode;
@@ -582,6 +586,7 @@ pub struct CommandContext {
     /// carries the result to SceneVm's frame boundary where the exact resume
     /// point is recorded with that value temporarily present on the int stack.
     pending_sel_point_result: Option<i32>,
+    pub(crate) has_selection_snapshot: bool,
 
     /// A message was appended to MSGBK. The VM materializes its message-back
     /// snapshot at the next safe boundary, after the auto savepoint for the
@@ -1380,7 +1385,7 @@ impl CommandContext {
     }
 
     fn should_wheel_advance_message(&self) -> bool {
-        const GET_WHEEL_NEXT_MESSAGE_ONOFF: i32 = 305;
+        use forms::codes::syscom_op::GET_WHEEL_NEXT_MESSAGE_ONOFF;
         self.globals
             .syscom
             .config_int
@@ -1391,7 +1396,7 @@ impl CommandContext {
     }
 
     fn should_stop_koe_on_advance(&self) -> bool {
-        const GET_KOE_DONT_STOP_ONOFF: i32 = 308;
+        use forms::codes::syscom_op::GET_KOE_DONT_STOP_ONOFF;
         let syscom_dont_stop = self
             .globals
             .syscom
@@ -1401,11 +1406,25 @@ impl CommandContext {
             .unwrap_or(0)
             != 0;
         let script = &self.globals.script;
-        let mut dont_stop = syscom_dont_stop || script.koe_dont_stop_on_flag;
-        if script.koe_dont_stop_off_flag {
-            dont_stop = false;
+        !(script.koe_dont_stop_on_flag || (syscom_dont_stop && !script.koe_dont_stop_off_flag))
+    }
+
+    fn mwnd_animation_time(&self, duration: i64) -> i64 {
+        use forms::codes::syscom_op::GET_NO_MWND_ANIME_ONOFF;
+        let script = &self.globals.script;
+        let disabled = self
+            .globals
+            .syscom
+            .config_int
+            .get(&GET_NO_MWND_ANIME_ONOFF)
+            .copied()
+            .unwrap_or(0)
+            != 0;
+        if script.mwnd_anime_on_flag || (!script.mwnd_anime_off_flag && !disabled) {
+            duration
+        } else {
+            0
         }
-        !dont_stop
     }
 
     fn is_modifier_key(k: input::VmKey) -> bool {
@@ -1725,6 +1744,7 @@ impl CommandContext {
             local_save_snapshot: None,
             pending_auto_savepoint: false,
             pending_sel_point_result: None,
+            has_selection_snapshot: false,
             pending_backlog_message: false,
             backlog_wipe: None,
             backlog_saves: Default::default(),
@@ -1885,6 +1905,32 @@ impl CommandContext {
     }
 
     fn apply_gameexe_runtime_defaults(&mut self) {
+        forms::syscom::init_menu_flags(self);
+        self.tables.object_display = forms::stage::object_display_defaults(self);
+        self.tables.input_scenes = input_scenes::load(self.tables.gameexe.as_ref());
+        self.tables.quick_slot_count = forms::syscom::configured_save_count(self, true);
+        let defaults = &self.tables.mwnd_render;
+        for (index, element, number) in [
+            (
+                defaults.default_mwnd_no,
+                &mut self.globals.current_mwnd_element,
+                &mut self.globals.current_mwnd_no,
+            ),
+            (
+                defaults.default_sel_mwnd_no,
+                &mut self.globals.current_sel_mwnd_element,
+                &mut self.globals.current_sel_mwnd_no,
+            ),
+        ] {
+            if let Ok(index) = i32::try_from(index)
+                && index >= 0
+            {
+                *number = Some(index as usize);
+                if let Some(slot) = element.last_mut() {
+                    *slot = index;
+                }
+            }
+        }
         self.initialize_flag_lists();
         self.globals.script.cursor_no = self.mouse_cursor_default_no();
         // C++ keeps the local/excall overrides at -1 so they continue to follow
@@ -2539,9 +2585,8 @@ impl CommandContext {
         // does not reload global.sav or config.sav.  Preserve the loaded config
         // and total play time while rebuilding the local Syscom state.
         let total_play_time = self.globals.syscom.total_play_time;
-        let system_extra_int_value = self.globals.syscom.system_extra_int_value;
-        let system_extra_str_value =
-            std::mem::take(&mut self.globals.syscom.system_extra_str_value);
+        let last_selection_message =
+            std::mem::take(&mut self.globals.syscom.last_selection_message);
         let config_int = std::mem::take(&mut self.globals.syscom.config_int);
         let config_str = std::mem::take(&mut self.globals.syscom.config_str);
         let original_config = self.globals.syscom.original_config.clone();
@@ -2549,8 +2594,7 @@ impl CommandContext {
         let return_scene_once = self.globals.syscom.return_scene_once.take();
         self.globals.syscom = globals::SyscomRuntimeState::default();
         self.globals.syscom.total_play_time = total_play_time;
-        self.globals.syscom.system_extra_int_value = system_extra_int_value;
-        self.globals.syscom.system_extra_str_value = system_extra_str_value;
+        self.globals.syscom.last_selection_message = last_selection_message;
         self.globals.syscom.config_int = config_int;
         self.globals.syscom.config_str = config_str;
         self.globals.syscom.original_config = original_config;
@@ -2718,7 +2762,7 @@ impl CommandContext {
         let Some(form_id) = self.active_button_stage_form_id() else {
             return;
         };
-        let read_skip_runtime_enabled = self.runtime_read_skip_is_enable();
+        let conditions = self.menu_conditions();
         let mut hit_sounds = Vec::new();
         if sg_input_trace_enabled() {
             eprintln!("[SG_DEBUG][INPUT] hover mouse=({}, {})", mx, my);
@@ -2818,7 +2862,7 @@ impl CommandContext {
                             gfx,
                             ids,
                             &self.globals.syscom,
-                            read_skip_runtime_enabled,
+                            conditions,
                             stage_idx,
                             group_idx,
                             mx,
@@ -2930,7 +2974,7 @@ impl CommandContext {
                         gfx,
                         ids,
                         &self.globals.syscom,
-                        read_skip_runtime_enabled,
+                        conditions,
                         None,
                         *stage_idx,
                         mx,
@@ -3044,7 +3088,7 @@ impl CommandContext {
                                 gfx,
                                 ids,
                                 &self.globals.syscom,
-                                read_skip_runtime_enabled,
+                                conditions,
                                 Some(button_idx),
                                 *stage_idx,
                                 mx,
@@ -3069,7 +3113,7 @@ impl CommandContext {
                                 gfx,
                                 ids,
                                 &self.globals.syscom,
-                                read_skip_runtime_enabled,
+                                conditions,
                                 None,
                                 *stage_idx,
                                 mx,
@@ -3094,7 +3138,7 @@ impl CommandContext {
                                 gfx,
                                 ids,
                                 &self.globals.syscom,
-                                read_skip_runtime_enabled,
+                                conditions,
                                 None,
                                 *stage_idx,
                                 mx,
@@ -3271,7 +3315,7 @@ impl CommandContext {
         let Some(form_id) = self.active_button_stage_form_id() else {
             return false;
         };
-        let read_skip_runtime_enabled = self.runtime_read_skip_is_enable();
+        let conditions = self.menu_conditions();
         let mut template_sounds = Vec::new();
         let mut direct_sounds = Vec::new();
         let mut consumed_button = false;
@@ -3362,7 +3406,7 @@ impl CommandContext {
                                 obj_idx,
                                 obj,
                                 &self.globals.syscom,
-                                read_skip_runtime_enabled,
+                                conditions,
                                 None,
                             ) {
                                 template_sounds.push(se_no);
@@ -3456,7 +3500,7 @@ impl CommandContext {
                                 button_idx,
                                 obj,
                                 &syscom,
-                                read_skip_runtime_enabled,
+                                conditions,
                                 Some(button_idx),
                             ) {
                                 template_sounds.push(se_no);
@@ -3470,11 +3514,7 @@ impl CommandContext {
                                 consumed_button = true;
                             }
                             if let Some(se_no) = mark_standalone_button_pushed_from_hit_recursive(
-                                face_idx,
-                                obj,
-                                &syscom,
-                                read_skip_runtime_enabled,
-                                None,
+                                face_idx, obj, &syscom, conditions, None,
                             ) {
                                 template_sounds.push(se_no);
                             }
@@ -3487,11 +3527,7 @@ impl CommandContext {
                                 consumed_button = true;
                             }
                             if let Some(se_no) = mark_standalone_button_pushed_from_hit_recursive(
-                                object_idx,
-                                obj,
-                                &syscom,
-                                read_skip_runtime_enabled,
-                                None,
+                                object_idx, obj, &syscom, conditions, None,
                             ) {
                                 template_sounds.push(se_no);
                             }
@@ -3535,7 +3571,7 @@ impl CommandContext {
             }
             return captured_by_button_manager;
         };
-        let read_skip_runtime_enabled = self.runtime_read_skip_is_enable();
+        let conditions = self.menu_conditions();
         let syscom = self.globals.syscom.clone();
         let mut pending_button_actions = Vec::new();
         let mut sounds = Vec::new();
@@ -3585,7 +3621,7 @@ impl CommandContext {
                                     objs,
                                     action_slot,
                                     &syscom,
-                                    read_skip_runtime_enabled,
+                                    conditions,
                                 )
                             })
                             .unwrap_or(false);
@@ -3665,7 +3701,7 @@ impl CommandContext {
                         &mut pending_button_actions,
                         &mut sounds,
                         &syscom,
-                        read_skip_runtime_enabled,
+                        conditions,
                         None,
                     );
                 }
@@ -3723,7 +3759,7 @@ impl CommandContext {
                                     &syscom,
                                     obj,
                                     Some(button_idx),
-                                    read_skip_runtime_enabled,
+                                    conditions,
                                 )
                                 || syscom.mwnd_btn_touch_disable
                             {
@@ -3734,18 +3770,13 @@ impl CommandContext {
                                 &mut pending_button_actions,
                                 &mut sounds,
                                 &syscom,
-                                read_skip_runtime_enabled,
+                                conditions,
                                 Some(button_idx),
                             );
                         }
                         for obj in &mwnd.face_list {
                             if !object_button_renderable_by_syscom(&syscom, obj)
-                                || button_effective_disabled(
-                                    &syscom,
-                                    obj,
-                                    None,
-                                    read_skip_runtime_enabled,
-                                )
+                                || button_effective_disabled(&syscom, obj, None, conditions)
                                 || syscom.mwnd_btn_touch_disable
                             {
                                 continue;
@@ -3755,18 +3786,13 @@ impl CommandContext {
                                 &mut pending_button_actions,
                                 &mut sounds,
                                 &syscom,
-                                read_skip_runtime_enabled,
+                                conditions,
                                 None,
                             );
                         }
                         for obj in &mwnd.object_list {
                             if !object_button_renderable_by_syscom(&syscom, obj)
-                                || button_effective_disabled(
-                                    &syscom,
-                                    obj,
-                                    None,
-                                    read_skip_runtime_enabled,
-                                )
+                                || button_effective_disabled(&syscom, obj, None, conditions)
                                 || syscom.mwnd_btn_touch_disable
                             {
                                 continue;
@@ -3776,7 +3802,7 @@ impl CommandContext {
                                 &mut pending_button_actions,
                                 &mut sounds,
                                 &syscom,
-                                read_skip_runtime_enabled,
+                                conditions,
                                 None,
                             );
                         }
@@ -4220,7 +4246,7 @@ impl CommandContext {
             self.globals.selbtn.pressed_inside = false;
             self.sync_selbtn_item_selection();
         }
-        if self.handle_msg_back_mouse_move() {
+        if self.handle_msg_back_mouse_move() || self.hover_mwnd_choice() {
             return;
         }
         self.update_object_button_hover();
@@ -4362,6 +4388,9 @@ impl CommandContext {
             return;
         }
         if self.selbtn_input_enabled() && self.handle_selbtn_mouse_up(b) {
+            return;
+        }
+        if self.release_mwnd_choice(b) {
             return;
         }
         let left_down_up =
@@ -5025,9 +5054,9 @@ impl CommandContext {
         if trace {
             eprintln!("[SG_CTX_TICK] after apply_syscom_skip_flags");
         }
-        // Sync message length for auto-mode timing.
-        self.globals.script.auto_mode_moji_cnt =
-            self.ui.message_text().unwrap_or("").chars().count() as i64;
+        if self.ui.mwnd.msg.wait_for_voice {
+            self.ui.update_voice_wait(self.koe.is_playing_any());
+        }
         if self
             .ui
             .auto_advance_due(&self.globals.script, &self.globals.syscom)
@@ -5100,10 +5129,6 @@ impl CommandContext {
         self.update_object_button_hover();
         if trace {
             eprintln!("[SG_CTX_TICK] after update_object_button_hover");
-        }
-        self.apply_object_disp_override();
-        if trace {
-            eprintln!("[SG_CTX_TICK] after apply_object_disp_override");
         }
         self.update_skip_frame_rate_sample(real_delta_ms);
     }
@@ -5471,99 +5496,19 @@ impl CommandContext {
         }
     }
 
-    fn apply_object_disp_override(&mut self) {
-        const GET_OBJECT_DISP_ONOFF: i32 = 278;
-        let disp_on = self
-            .globals
-            .syscom
-            .config_int
-            .get(&GET_OBJECT_DISP_ONOFF)
-            .copied()
-            .unwrap_or(1)
-            != 0;
-        if disp_on {
-            return;
-        }
-
-        let ui_layer = self.ui.mwnd.layer;
-        for (stage_idx, list) in self
-            .globals
-            .stage_forms
-            .values()
-            .flat_map(|st| st.object_lists.iter())
-        {
-            for (obj_idx, obj) in list.iter().enumerate() {
-                match &obj.backend {
-                    globals::ObjectBackend::String { layer_id, .. } => {
-                        if Some(*layer_id) == ui_layer {
-                            continue;
-                        }
-                        for (_, sprite_id) in layer_backed_object_sprite_bindings(&obj.backend) {
-                            if let Some(spr) = self
-                                .layers
-                                .layer_mut(*layer_id)
-                                .and_then(|layer| layer.sprite_mut(sprite_id))
-                            {
-                                spr.visible = false;
-                            }
-                        }
-                    }
-                    globals::ObjectBackend::Rect {
-                        layer_id,
-                        sprite_id,
-                        ..
-                    }
-                    | globals::ObjectBackend::Movie {
-                        layer_id,
-                        sprite_id,
-                        ..
-                    } => {
-                        if Some(*layer_id) == ui_layer {
-                            continue;
-                        }
-                        if let Some(layer) = self.layers.layer_mut(*layer_id)
-                            && let Some(spr) = layer.sprite_mut(*sprite_id)
-                        {
-                            spr.visible = false;
-                        }
-                    }
-                    globals::ObjectBackend::Number {
-                        layer_id,
-                        sprite_ids,
-                    }
-                    | globals::ObjectBackend::Weather {
-                        layer_id,
-                        sprite_ids,
-                    } => {
-                        if Some(*layer_id) == ui_layer {
-                            continue;
-                        }
-                        if let Some(layer) = self.layers.layer_mut(*layer_id) {
-                            for sid in sprite_ids {
-                                if let Some(spr) = layer.sprite_mut(*sid) {
-                                    spr.visible = false;
-                                }
-                            }
-                        }
-                    }
-                    globals::ObjectBackend::Gfx => {
-                        if let Some((lid, sid)) =
-                            self.gfx.object_sprite_binding(*stage_idx, obj_idx as i64)
-                        {
-                            if Some(lid) == ui_layer {
-                                continue;
-                            }
-                            if let Some(layer) = self.layers.layer_mut(lid)
-                                && let Some(spr) = layer.sprite_mut(sid)
-                            {
-                                spr.visible = false;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+    fn object_slot_visible(&self, index: usize) -> bool {
+        let Some(slot) = self.tables.object_display.get(index) else {
+            return true;
+        };
+        let st = &self.globals.syscom;
+        let hidden =
+            st.hide_mwnd.onoff || st.msg_back_open || self.globals.script.mwnd_disp_off_flag;
+        !(hidden && slot.space_hide)
+            && slot
+                .flag
+                .and_then(|n| st.original_config.object_disp_flag.get(n))
+                .copied()
+                .unwrap_or(true)
     }
 
     fn handle_system_messagebox_key(&mut self, k: input::VmKey) -> bool {
@@ -5753,8 +5698,13 @@ impl CommandContext {
             .unwrap_or_default()
     }
 
+    fn can_open_msg_back(&self) -> bool {
+        !self.globals.script.msg_back_disable
+            && self.msg_back_state().is_some_and(|st| st.history_cnt > 0)
+    }
+
     fn msg_back_is_enable(&self) -> bool {
-        self.globals.syscom.msg_back.check_enabled() != 0 && !self.globals.script.msg_back_disable
+        self.globals.syscom.msg_back.check_enabled() != 0 && self.can_open_msg_back()
     }
 
     /// Resolve `#MSGBK.LOAD_CALL = "<scene>", "<command>"`. The original
@@ -6559,6 +6509,9 @@ impl CommandContext {
         if !self.globals.syscom.msg_back_open {
             return false;
         }
+        if self.globals.script.msg_back_disp_off {
+            return true;
+        }
         match k {
             input::VmKey::Enter | input::VmKey::Letter('X' | 'x') => {
                 if !self.is_vm_key_disabled(k) {
@@ -6592,6 +6545,9 @@ impl CommandContext {
     fn handle_msg_back_mouse_down(&mut self, b: input::VmMouseButton) -> bool {
         if !self.globals.syscom.msg_back_open {
             return false;
+        }
+        if self.globals.script.msg_back_disp_off {
+            return true;
         }
         match b {
             input::VmMouseButton::Right => {
@@ -6647,6 +6603,9 @@ impl CommandContext {
         if !self.globals.syscom.msg_back_open {
             return false;
         }
+        if self.globals.script.msg_back_disp_off {
+            return true;
+        }
         if matches!(b, input::VmMouseButton::Left) {
             let clicked = self.globals.syscom.msg_back_press_pos.take()
                 == Some((self.input.mouse_x, self.input.mouse_y))
@@ -6678,6 +6637,9 @@ impl CommandContext {
     fn handle_msg_back_mouse_move(&mut self) -> bool {
         if !self.globals.syscom.msg_back_open {
             return false;
+        }
+        if self.globals.script.msg_back_disp_off {
+            return true;
         }
         if self.globals.syscom.msg_back_slider_dragging {
             let layout = self.build_msg_back_layout();
@@ -6811,7 +6773,7 @@ impl CommandContext {
     }
 
     fn build_msg_back_projection(&mut self) -> Option<ui::MsgBackUiProjection> {
-        if !self.globals.syscom.msg_back_open {
+        if !self.globals.syscom.msg_back_open || self.globals.script.msg_back_disp_off {
             return None;
         }
         let layout = self.build_msg_back_layout();
@@ -7321,10 +7283,10 @@ impl CommandContext {
         self.globals.selbtn.processing_flag_2 = false;
         if result >= 0 {
             if let Some(choice) = self.globals.selbtn.choices.get(result as usize) {
-                self.globals.syscom.system_extra_str_value = choice.text.clone();
+                self.globals.syscom.last_selection_message = choice.text.clone();
             }
         } else {
-            self.globals.syscom.system_extra_str_value = "（キャンセル）".to_string();
+            self.globals.syscom.last_selection_message = "（キャンセル）".to_string();
         }
 
         // C_elm_btn_select::button_event commits its registered read flag
@@ -7891,200 +7853,6 @@ impl CommandContext {
         None
     }
 
-    fn handle_mwnd_selection_key(&mut self, k: input::VmKey) -> bool {
-        let Some((form_id, stage_idx, mwnd_idx)) = self.globals.focused_stage_mwnd else {
-            return false;
-        };
-        let trace_scene = self
-            .current_scene_name
-            .as_deref()
-            .unwrap_or("<none>")
-            .to_string();
-        let trace_scene_no = self
-            .current_scene_no
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let trace_line = self.current_line_no;
-        let mut clear_focus = false;
-        let mut handled = false;
-        let mut close_anim: Option<(i64, i64)> = None;
-        let mut result_to_push: Option<i64> = None;
-        if let Some(st) = self.globals.stage_forms.get_mut(&form_id) {
-            if let Some(list) = st.mwnd_lists.get_mut(&stage_idx) {
-                if let Some(m) = list.get_mut(mwnd_idx) {
-                    let close_time = m.close_anime_time;
-                    let close_type = m.close_anime_type;
-                    let mut close_after = false;
-                    let mut clear_selection = false;
-                    if let Some(sel) = m.selection.as_mut() {
-                        handled = match k {
-                            input::VmKey::ArrowUp => {
-                                if !sel.choices.is_empty() {
-                                    sel.cursor = if sel.cursor == 0 {
-                                        sel.choices.len() - 1
-                                    } else {
-                                        sel.cursor - 1
-                                    };
-                                }
-                                true
-                            }
-                            input::VmKey::ArrowDown => {
-                                if !sel.choices.is_empty() {
-                                    sel.cursor = (sel.cursor + 1) % sel.choices.len();
-                                }
-                                true
-                            }
-                            input::VmKey::Enter => {
-                                sel.result = (sel.cursor as i64) + 1;
-                                result_to_push = Some(sel.result);
-                                close_after = sel.close_mwnd;
-                                clear_selection = true;
-                                clear_focus = true;
-                                true
-                            }
-                            input::VmKey::Escape if sel.cancel_enable => {
-                                sel.result = -1;
-                                result_to_push = Some(sel.result);
-                                close_after = sel.close_mwnd;
-                                clear_selection = true;
-                                clear_focus = true;
-                                true
-                            }
-                            _ => false,
-                        };
-                    } else {
-                        clear_focus = true;
-                    }
-                    if clear_selection {
-                        m.selection = None;
-                    }
-                    if close_after {
-                        let old_open = m.open;
-                        m.open = false;
-                        m.window_appear = false;
-                        sg_mwnd_state_trace_runtime(
-                            &trace_scene,
-                            &trace_scene_no,
-                            trace_line,
-                            "MWND_SELECTION_KEY_CLOSE",
-                            stage_idx,
-                            mwnd_idx,
-                            old_open,
-                            m.open,
-                            m,
-                        );
-                        close_anim = Some((close_type, close_time));
-                    }
-                } else {
-                    clear_focus = true;
-                }
-            } else {
-                clear_focus = true;
-            }
-        } else {
-            clear_focus = true;
-        }
-        if clear_focus {
-            self.globals.focused_stage_mwnd = None;
-        }
-        if let Some(v) = result_to_push {
-            self.stack.push(Value::Int(v));
-        }
-        if let Some((ty, ms)) = close_anim {
-            self.ui.begin_mwnd_close(ty, ms);
-        }
-        handled
-    }
-
-    fn handle_mwnd_selection_click(&mut self, b: input::VmMouseButton) -> bool {
-        let Some((form_id, stage_idx, mwnd_idx)) = self.globals.focused_stage_mwnd else {
-            return false;
-        };
-        let trace_scene = self
-            .current_scene_name
-            .as_deref()
-            .unwrap_or("<none>")
-            .to_string();
-        let trace_scene_no = self
-            .current_scene_no
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "-".to_string());
-        let trace_line = self.current_line_no;
-        let mut clear_focus = false;
-        let mut handled = false;
-        let mut close_anim: Option<(i64, i64)> = None;
-        let mut result_to_push: Option<i64> = None;
-        if let Some(st) = self.globals.stage_forms.get_mut(&form_id) {
-            if let Some(list) = st.mwnd_lists.get_mut(&stage_idx) {
-                if let Some(m) = list.get_mut(mwnd_idx) {
-                    let close_time = m.close_anime_time;
-                    let close_type = m.close_anime_type;
-                    let mut close_after = false;
-                    let mut clear_selection = false;
-                    if let Some(sel) = m.selection.as_mut() {
-                        handled = match b {
-                            input::VmMouseButton::Left => {
-                                sel.result = (sel.cursor as i64) + 1;
-                                result_to_push = Some(sel.result);
-                                close_after = sel.close_mwnd;
-                                clear_selection = true;
-                                clear_focus = true;
-                                true
-                            }
-                            input::VmMouseButton::Right if sel.cancel_enable => {
-                                sel.result = -1;
-                                result_to_push = Some(sel.result);
-                                close_after = sel.close_mwnd;
-                                clear_selection = true;
-                                clear_focus = true;
-                                true
-                            }
-                            _ => false,
-                        };
-                    } else {
-                        clear_focus = true;
-                    }
-                    if clear_selection {
-                        m.selection = None;
-                    }
-                    if close_after {
-                        let old_open = m.open;
-                        m.open = false;
-                        m.window_appear = false;
-                        sg_mwnd_state_trace_runtime(
-                            &trace_scene,
-                            &trace_scene_no,
-                            trace_line,
-                            "MWND_SELECTION_MOUSE_CLOSE",
-                            stage_idx,
-                            mwnd_idx,
-                            old_open,
-                            m.open,
-                            m,
-                        );
-                        close_anim = Some((close_type, close_time));
-                    }
-                } else {
-                    clear_focus = true;
-                }
-            } else {
-                clear_focus = true;
-            }
-        } else {
-            clear_focus = true;
-        }
-        if clear_focus {
-            self.globals.focused_stage_mwnd = None;
-        }
-        if let Some(v) = result_to_push {
-            self.stack.push(Value::Int(v));
-        }
-        if let Some((ty, ms)) = close_anim {
-            self.ui.begin_mwnd_close(ty, ms);
-        }
-        handled
-    }
-
     fn sync_mwnd_window_ui(&mut self) {
         let focused = self.globals.focused_stage_mwnd;
         let wipe_active = self.globals.wipe.is_some();
@@ -8318,13 +8086,31 @@ impl CommandContext {
                             .iter()
                             .map(|page| page.msg_text.as_str())
                             .chain(std::iter::once(m.msg_text.as_str()))
+                            .chain(m.selection.iter().flat_map(|sel| {
+                                sel.choices
+                                    .iter()
+                                    .filter(|item| matches!(item.kind, 1 | 2))
+                                    .map(|item| item.text.as_str())
+                            }))
                             .collect::<String>(),
                         glyphs: m
                             .message_pages
                             .iter()
                             .flat_map(|page| page.glyphs.iter())
                             .chain(m.glyphs.iter())
-                            .map(|g| {
+                            .map(|g| (g, (0, 0), false, false))
+                            .chain(m.selection.iter().flat_map(|sel| {
+                                sel.choices
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, c)| matches!(c.kind, 1 | 2))
+                                    .flat_map(move |(i, c)| {
+                                        c.glyphs.iter().map(move |g| {
+                                            (g, c.pos, true, i != sel.cursor || c.kind != 1)
+                                        })
+                                    })
+                            }))
+                            .map(|(g, offset, choice, dim)| {
                                 let mut color_no = g.moji_color_no;
                                 let mut shadow_color_no = g.shadow_color_no;
                                 let mut fuchi_color_no = g.fuchi_color_no;
@@ -8370,10 +8156,25 @@ impl CommandContext {
                                     moji_type: g.moji_type,
                                     code: g.code,
                                     ch: g.ch,
-                                    x: g.x.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-                                    y: g.y.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+                                    x: g.x
+                                        .saturating_add(offset.0)
+                                        .clamp(i32::MIN as i64, i32::MAX as i64)
+                                        as i32,
+                                    y: g.y
+                                        .saturating_add(offset.1)
+                                        .clamp(i32::MIN as i64, i32::MAX as i64)
+                                        as i32,
                                     size: g.size.max(1).min(i32::MAX as i64) as i32,
-                                    color: resolve_color(color_no),
+                                    color: if dim {
+                                        let (r, g, b) = resolve_color(color_no);
+                                        (
+                                            r.saturating_sub(64),
+                                            g.saturating_sub(64),
+                                            b.saturating_sub(64),
+                                        )
+                                    } else {
+                                        resolve_color(color_no)
+                                    },
                                     shadow_color: resolve_color(shadow_color_no),
                                     fuchi_color: resolve_color(fuchi_color_no),
                                     shadow_mode: font_shadow_mode,
@@ -8382,7 +8183,7 @@ impl CommandContext {
                                     bold: font_bold && g.moji_type == 0,
                                     reveal_index: g.reveal_index,
                                     ruby: g.ruby,
-                                    appeared: g.appeared,
+                                    appeared: choice || g.appeared,
                                     emoji_file: emoji.map(|(file, _)| file.to_string()),
                                     emoji_font_size: emoji
                                         .map(|(_, size)| size as i32)
@@ -8400,9 +8201,9 @@ impl CommandContext {
                             .collect(),
                         open: m.open,
                         open_anime_type: m.open_anime_type,
-                        open_anime_time: m.open_anime_time,
+                        open_anime_time: self.mwnd_animation_time(m.open_anime_time),
                         close_anime_type: m.close_anime_type,
-                        close_anime_time: m.close_anime_time,
+                        close_anime_time: self.mwnd_animation_time(m.close_anime_time),
                         order: m.order,
                         layer: m.layer,
                     };
@@ -10196,29 +9997,78 @@ fn push_object_button_decided_action(
     }
 }
 
+// Pass the same runtime conditions through pointer, gamepad and rendering
+// paths, even when a stage is mutably borrowed for input processing.
+#[derive(Clone, Copy, Debug, Default)]
+struct MenuConditions {
+    read_skip: bool,
+    hide_mwnd: bool,
+    msg_back: bool,
+    save: bool,
+    return_to_sel: bool,
+    koe_play: bool,
+    quick_slots: usize,
+}
+
+impl CommandContext {
+    fn menu_conditions(&self) -> MenuConditions {
+        MenuConditions {
+            read_skip: self.runtime_read_skip_is_enable(),
+            hide_mwnd: !self.globals.script.hide_mwnd_disable,
+            msg_back: self.can_open_msg_back(),
+            save: self
+                .local_save_snapshot
+                .as_ref()
+                .is_some_and(|s| !s.local_stream.is_empty()),
+            return_to_sel: self.has_selection_snapshot,
+            koe_play: self.globals.script.cur_koe_no >= 0,
+            quick_slots: self.tables.quick_slot_count,
+        }
+    }
+}
+
 fn syscom_feature_enabled_for_button(
     syscom: &globals::SyscomRuntimeState,
     button: &globals::ObjectButtonState,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
 ) -> bool {
     match button.sys_type {
         TNM_SYSCOM_TYPE_NONE => true,
-        TNM_SYSCOM_TYPE_SAVE => syscom.save_feature.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_SAVE => conditions.save && syscom.save_feature.check_enabled() != 0,
         TNM_SYSCOM_TYPE_LOAD => syscom.load_feature.check_enabled() != 0,
         // elm_object_btn.cpp::C_elm_object::get_button_real_state() calls
         // tnm_syscom_read_skip_is_enable(), which includes the current
         // committed read flag / unread-skip gate in addition to enable/exist.
-        TNM_SYSCOM_TYPE_READ_SKIP => read_skip_runtime_enabled,
+        TNM_SYSCOM_TYPE_READ_SKIP => conditions.read_skip,
         TNM_SYSCOM_TYPE_AUTO_MODE => syscom.auto_mode.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_RETURN_SEL => syscom.return_to_sel.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_HIDE_MWND => syscom.hide_mwnd.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_MSG_BACK => syscom.msg_back.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_KOE_PLAY => true,
-        TNM_SYSCOM_TYPE_QUICK_SAVE => syscom.save_feature.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_QUICK_LOAD => syscom.load_feature.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_CONFIG => true,
-        TNM_SYSCOM_TYPE_LOCAL_EXTRA_SWITCH => syscom.local_extra_switch.check_enabled() != 0,
-        TNM_SYSCOM_TYPE_LOCAL_EXTRA_MODE => syscom.local_extra_mode.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_RETURN_SEL => {
+            conditions.return_to_sel && syscom.return_to_sel.check_enabled() != 0
+        }
+        TNM_SYSCOM_TYPE_HIDE_MWND => conditions.hide_mwnd && syscom.hide_mwnd.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_MSG_BACK => conditions.msg_back && syscom.msg_back.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_KOE_PLAY => conditions.koe_play,
+        TNM_SYSCOM_TYPE_QUICK_SAVE => {
+            conditions.save
+                && syscom.save_feature.check_enabled() != 0
+                && (button.sys_type_opt as usize) < conditions.quick_slots
+        }
+        TNM_SYSCOM_TYPE_QUICK_LOAD => {
+            syscom.load_feature.check_enabled() != 0
+                && (button.sys_type_opt as usize) < conditions.quick_slots
+                && syscom
+                    .quick_save_slots
+                    .get(button.sys_type_opt as usize)
+                    .is_some_and(|slot| slot.exist)
+        }
+        TNM_SYSCOM_TYPE_CONFIG => syscom.config_feature.check_enabled() != 0,
+        TNM_SYSCOM_TYPE_LOCAL_EXTRA_SWITCH => syscom
+            .local_extra_switches
+            .get(button.sys_type_opt as usize)
+            .is_some_and(|slot| slot.check_enabled() != 0),
+        TNM_SYSCOM_TYPE_LOCAL_EXTRA_MODE => syscom
+            .local_extra_modes
+            .get(button.sys_type_opt as usize)
+            .is_some_and(|slot| slot.check_enabled() != 0),
         TNM_SYSCOM_TYPE_GLOBAL_EXTRA_SWITCH | TNM_SYSCOM_TYPE_GLOBAL_EXTRA_MODE => true,
         _ => true,
     }
@@ -10231,8 +10081,26 @@ fn syscom_mode_for_button(
     match button.sys_type {
         TNM_SYSCOM_TYPE_READ_SKIP => i64::from(syscom.read_skip.onoff),
         TNM_SYSCOM_TYPE_AUTO_MODE => i64::from(syscom.auto_mode.onoff),
-        TNM_SYSCOM_TYPE_LOCAL_EXTRA_SWITCH => i64::from(syscom.local_extra_switch.onoff),
-        TNM_SYSCOM_TYPE_LOCAL_EXTRA_MODE => syscom.local_extra_mode.value,
+        TNM_SYSCOM_TYPE_LOCAL_EXTRA_SWITCH => syscom
+            .local_extra_switches
+            .get(button.sys_type_opt as usize)
+            .map_or(0, |slot| i64::from(slot.onoff)),
+        TNM_SYSCOM_TYPE_LOCAL_EXTRA_MODE => syscom
+            .local_extra_modes
+            .get(button.sys_type_opt as usize)
+            .map_or(0, |slot| slot.value),
+        TNM_SYSCOM_TYPE_GLOBAL_EXTRA_SWITCH => syscom
+            .original_config
+            .global_extra_switch_flag
+            .get(button.sys_type_opt as usize)
+            .copied()
+            .map_or(0, i64::from),
+        TNM_SYSCOM_TYPE_GLOBAL_EXTRA_MODE => syscom
+            .original_config
+            .global_extra_mode_flag
+            .get(button.sys_type_opt as usize)
+            .copied()
+            .unwrap_or_default(),
         _ => 0,
     }
 }
@@ -10267,16 +10135,16 @@ fn button_effective_disabled(
     syscom: &globals::SyscomRuntimeState,
     obj: &globals::ObjectState,
     mwnd_button_idx: Option<usize>,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
 ) -> bool {
-    button_disabled_reason(syscom, obj, mwnd_button_idx, read_skip_runtime_enabled).is_some()
+    button_disabled_reason(syscom, obj, mwnd_button_idx, conditions).is_some()
 }
 
 fn button_disabled_reason(
     syscom: &globals::SyscomRuntimeState,
     obj: &globals::ObjectState,
     mwnd_button_idx: Option<usize>,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
 ) -> Option<&'static str> {
     if obj.button.is_disabled() {
         return Some("object_state_disable");
@@ -10284,7 +10152,7 @@ fn button_disabled_reason(
     if mwnd_button_forced_disabled(syscom, mwnd_button_idx) {
         return Some("syscom_mwnd_button_disable");
     }
-    if !syscom_feature_enabled_for_button(syscom, &obj.button, read_skip_runtime_enabled) {
+    if !syscom_feature_enabled_for_button(syscom, &obj.button, conditions) {
         return Some("syscom_feature_disable");
     }
     None
@@ -10314,11 +10182,9 @@ fn button_real_state_for_visual(
     stage_idx: i64,
     obj: &globals::ObjectState,
     mwnd_button_idx: Option<usize>,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
 ) -> i64 {
-    if let Some(reason) =
-        button_disabled_reason(syscom, obj, mwnd_button_idx, read_skip_runtime_enabled)
-    {
+    if let Some(reason) = button_disabled_reason(syscom, obj, mwnd_button_idx, conditions) {
         if sg_debug_enabled() {
             eprintln!(
                 "[SG_DEBUG][BUTTON_TRACE][VISUAL] real_state=disable reason={} stage={} file={:?} mwnd_button_idx={:?} button_no={} group_no={} group_idx={:?} action_no={} raw_state={} enabled={} hit={} pushed={} sys_type={} sys_opt={} mode={} touch_disable={}",
@@ -10413,15 +10279,10 @@ fn button_event_enabled_by_runtime_slot_recursive(
     obj: &globals::ObjectState,
     runtime_slot: usize,
     syscom: &globals::SyscomRuntimeState,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
 ) -> Option<bool> {
     if object_runtime_slot(obj_idx, obj) == runtime_slot {
-        return Some(button_event_enabled(
-            syscom,
-            obj,
-            None,
-            read_skip_runtime_enabled,
-        ));
+        return Some(button_event_enabled(syscom, obj, None, conditions));
     }
     for (child_idx, child) in obj.runtime.child_objects.iter().enumerate() {
         if let Some(enabled) = button_event_enabled_by_runtime_slot_recursive(
@@ -10429,7 +10290,7 @@ fn button_event_enabled_by_runtime_slot_recursive(
             child,
             runtime_slot,
             syscom,
-            read_skip_runtime_enabled,
+            conditions,
         ) {
             return Some(enabled);
         }
@@ -10441,7 +10302,7 @@ fn button_event_enabled_in_list_by_runtime_slot(
     objs: &[globals::ObjectState],
     runtime_slot: usize,
     syscom: &globals::SyscomRuntimeState,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
 ) -> bool {
     objs.iter()
         .enumerate()
@@ -10451,7 +10312,7 @@ fn button_event_enabled_in_list_by_runtime_slot(
                 obj,
                 runtime_slot,
                 syscom,
-                read_skip_runtime_enabled,
+                conditions,
             )
         })
         .unwrap_or(false)
@@ -10598,16 +10459,14 @@ fn mark_standalone_button_pushed_from_hit_recursive(
     _obj_idx: usize,
     obj: &mut globals::ObjectState,
     syscom: &globals::SyscomRuntimeState,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
     mwnd_button_idx: Option<usize>,
 ) -> Option<i64> {
     if has_standalone_button_registration(obj) && obj.button.hit {
         let was_pushed = obj.button.pushed;
         obj.button.last_pushed = obj.button.pushed;
         obj.button.pushed = true;
-        if !was_pushed
-            && button_event_enabled(syscom, obj, mwnd_button_idx, read_skip_runtime_enabled)
-        {
+        if !was_pushed && button_event_enabled(syscom, obj, mwnd_button_idx, conditions) {
             return Some(obj.button.se_no);
         }
     }
@@ -10616,7 +10475,7 @@ fn mark_standalone_button_pushed_from_hit_recursive(
             child_idx,
             child,
             syscom,
-            read_skip_runtime_enabled,
+            conditions,
             mwnd_button_idx,
         ) {
             return Some(se_no);
@@ -10824,14 +10683,14 @@ fn button_event_enabled(
     syscom: &globals::SyscomRuntimeState,
     obj: &globals::ObjectState,
     mwnd_button_idx: Option<usize>,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
 ) -> bool {
     // C_elm_object::button_event() suppresses hover/push/decide notifications,
     // SE, and decided actions when the button state is SELECT or DISABLE while
     // keeping visual state (SELECT vs DISABLE) and hit capture intact.
     !syscom.mwnd_btn_touch_disable
         && !obj.button.is_selected()
-        && !button_effective_disabled(syscom, obj, mwnd_button_idx, read_skip_runtime_enabled)
+        && !button_effective_disabled(syscom, obj, mwnd_button_idx, conditions)
 }
 
 fn merge_button_hit(
@@ -11020,13 +10879,13 @@ fn collect_standalone_button_decided_actions_recursive(
     out: &mut Vec<globals::PendingButtonAction>,
     sounds: &mut Vec<i64>,
     syscom: &globals::SyscomRuntimeState,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
     mwnd_button_idx: Option<usize>,
 ) {
     if has_standalone_button_registration(obj)
         && obj.button.pushed
         && (obj.button.hit || obj.button.push_keep)
-        && button_event_enabled(syscom, obj, mwnd_button_idx, read_skip_runtime_enabled)
+        && button_event_enabled(syscom, obj, mwnd_button_idx, conditions)
     {
         push_object_button_decided_action(obj, out);
         sounds.push(obj.button.se_no);
@@ -11037,7 +10896,7 @@ fn collect_standalone_button_decided_actions_recursive(
             out,
             sounds,
             syscom,
-            read_skip_runtime_enabled,
+            conditions,
             mwnd_button_idx,
         );
     }
@@ -11319,7 +11178,7 @@ fn object_button_hit_sort_key_from_render(
     gfx: &graphics::GfxRuntime,
     ids: &constants::RuntimeConstants,
     syscom: &globals::SyscomRuntimeState,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
     stage_idx: i64,
     obj_idx: usize,
     obj: &globals::ObjectState,
@@ -11341,7 +11200,7 @@ fn object_button_hit_sort_key_from_render(
                 mx,
                 my,
                 object_button_renderable_by_syscom(syscom, obj),
-                button_disabled_reason(syscom, obj, None, read_skip_runtime_enabled),
+                button_disabled_reason(syscom, obj, None, conditions),
                 syscom.mwnd_btn_touch_disable,
                 obj.button.button_no,
                 obj.button.group_no,
@@ -11513,7 +11372,7 @@ fn hit_test_standalone_action_button_recursive(
     gfx: &graphics::GfxRuntime,
     ids: &constants::RuntimeConstants,
     syscom: &globals::SyscomRuntimeState,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
     mwnd_button_idx: Option<usize>,
     stage_idx: i64,
     mx: i32,
@@ -11528,7 +11387,7 @@ fn hit_test_standalone_action_button_recursive(
         gfx: &graphics::GfxRuntime,
         ids: &constants::RuntimeConstants,
         syscom: &globals::SyscomRuntimeState,
-        read_skip_runtime_enabled: bool,
+        conditions: MenuConditions,
         mwnd_button_idx: Option<usize>,
         stage_idx: i64,
         mx: i32,
@@ -11545,12 +11404,7 @@ fn hit_test_standalone_action_button_recursive(
                 runtime_slot,
                 se_no: obj.button.se_no,
                 was_hit: obj.button.last_hit,
-                event_enabled: button_event_enabled(
-                    syscom,
-                    obj,
-                    mwnd_button_idx,
-                    read_skip_runtime_enabled,
-                ),
+                event_enabled: button_event_enabled(syscom, obj, mwnd_button_idx, conditions),
             })
         } else {
             None
@@ -11567,7 +11421,7 @@ fn hit_test_standalone_action_button_recursive(
                 gfx,
                 ids,
                 syscom,
-                read_skip_runtime_enabled,
+                conditions,
                 stage_idx,
                 obj_idx,
                 obj,
@@ -11612,7 +11466,7 @@ fn hit_test_standalone_action_button_recursive(
                 gfx,
                 ids,
                 syscom,
-                read_skip_runtime_enabled,
+                conditions,
                 mwnd_button_idx,
                 stage_idx,
                 mx,
@@ -11637,7 +11491,7 @@ fn hit_test_standalone_action_button_recursive(
         gfx,
         ids,
         syscom,
-        read_skip_runtime_enabled,
+        conditions,
         mwnd_button_idx,
         stage_idx,
         mx,
@@ -11655,7 +11509,7 @@ fn hit_test_object_button_recursive(
     gfx: &graphics::GfxRuntime,
     ids: &constants::RuntimeConstants,
     syscom: &globals::SyscomRuntimeState,
-    read_skip_runtime_enabled: bool,
+    conditions: MenuConditions,
     stage_idx: i64,
     group_idx: usize,
     mx: i32,
@@ -11670,7 +11524,7 @@ fn hit_test_object_button_recursive(
         gfx: &graphics::GfxRuntime,
         ids: &constants::RuntimeConstants,
         syscom: &globals::SyscomRuntimeState,
-        read_skip_runtime_enabled: bool,
+        conditions: MenuConditions,
         stage_idx: i64,
         group_idx: usize,
         mx: i32,
@@ -11691,7 +11545,7 @@ fn hit_test_object_button_recursive(
                 runtime_slot,
                 se_no: obj.button.se_no,
                 was_hit: obj.button.last_hit,
-                event_enabled: button_event_enabled(syscom, obj, None, read_skip_runtime_enabled),
+                event_enabled: button_event_enabled(syscom, obj, None, conditions),
             })
         } else {
             None
@@ -11708,7 +11562,7 @@ fn hit_test_object_button_recursive(
                 gfx,
                 ids,
                 syscom,
-                read_skip_runtime_enabled,
+                conditions,
                 stage_idx,
                 obj_idx,
                 obj,
@@ -11736,7 +11590,7 @@ fn hit_test_object_button_recursive(
                 gfx,
                 ids,
                 syscom,
-                read_skip_runtime_enabled,
+                conditions,
                 stage_idx,
                 group_idx,
                 mx,
@@ -11762,7 +11616,7 @@ fn hit_test_object_button_recursive(
         gfx,
         ids,
         syscom,
-        read_skip_runtime_enabled,
+        conditions,
         stage_idx,
         group_idx,
         mx,
@@ -14299,7 +14153,7 @@ fn append_object_tree_nodes(
             obj.button.action_no,
             obj.button.hit,
             obj.button.pushed,
-            button_disabled_reason(&ctx.globals.syscom, obj, None, ctx.runtime_read_skip_is_enable()),
+            button_disabled_reason(&ctx.globals.syscom, obj, None, ctx.menu_conditions()),
             parent_state.is_some()
         ));
     }
@@ -15962,7 +15816,11 @@ fn build_siglus_object_render_list(
                     {
                         continue;
                     }
-                    let info = effective_object_info(ctx, stage_idx, obj_idx, obj);
+                    let mut info = effective_object_info(ctx, stage_idx, obj_idx, obj);
+                    // Only ordinary top-level stage lists use #OBJECT defaults.
+                    if st.backend_slot_base == 0 {
+                        info.disp &= ctx.object_slot_visible(obj_idx);
+                    }
                     let top_order = stage_parent_order.saturating_add(info.order);
                     let top_layer = info.layer;
                     render_nodes.extend(collect_object_render_nodes(
@@ -16251,7 +16109,7 @@ fn collect_button_visuals_recursive(
                 stage_idx,
                 obj,
                 mwnd_button_idx,
-                ctx.runtime_read_skip_is_enable(),
+                ctx.menu_conditions(),
             );
             if sg_debug_enabled() {
                 let runtime_slot = object_runtime_slot(obj_idx, obj);
@@ -16271,7 +16129,7 @@ fn collect_button_visuals_recursive(
                         &ctx.globals.syscom,
                         obj,
                         mwnd_button_idx,
-                        ctx.runtime_read_skip_is_enable()
+                        ctx.menu_conditions()
                     ),
                     obj.button.button_no,
                     obj.button.group_no,
@@ -16534,7 +16392,7 @@ mod rectangle_button_tests {
                 1,
                 first_btn,
                 None,
-                ctx.runtime_read_skip_is_enable(),
+                ctx.menu_conditions(),
             ),
             TNM_BTN_STATE_SELECT
         );
@@ -17645,8 +17503,19 @@ mod skip_state_parity_tests {
             ..Default::default()
         };
 
-        assert!(!syscom_feature_enabled_for_button(&syscom, &button, false));
-        assert!(syscom_feature_enabled_for_button(&syscom, &button, true));
+        assert!(!syscom_feature_enabled_for_button(
+            &syscom,
+            &button,
+            Default::default()
+        ));
+        assert!(syscom_feature_enabled_for_button(
+            &syscom,
+            &button,
+            super::MenuConditions {
+                read_skip: true,
+                ..Default::default()
+            }
+        ));
     }
 
     #[test]
@@ -18991,6 +18860,7 @@ mod selbtn_continuous_frame_tests {
         ctx.on_mouse_wheel(120);
         assert_eq!(ctx.input.wheel_notches(), -1);
         assert!(!ctx.globals.syscom.msg_back_open);
+        assert!(forms::stage::cd_text_current_mwnd(&mut ctx, "Line", 1));
         ctx.wait.wait_message_reveal_then_key();
         ctx.wait.finish_message_reveal();
         ctx.excall_state.ex_call_flag = true;
