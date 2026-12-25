@@ -366,7 +366,7 @@ impl DesktopTwitterWindow {
         let authorized = self.authorized;
         let account_label = self.account_label.clone();
         let egui_ctx = self.egui_ctx.clone();
-        let output = egui_ctx.run_ui(raw_input, |ctx| {
+        let mut output = egui_ctx.run_ui(raw_input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.heading("Twitter");
                 ui.add_space(4.0);
@@ -523,19 +523,32 @@ impl DesktopTwitterWindow {
                 );
             }
         }
+        let result = self.present(&paint_jobs, &screen_desc);
+        for &id in &output.textures_delta.free {
+            self.egui_renderer.free_texture(&id);
+        }
+        output.textures_delta.clear();
+        result.map(|()| action)
+    }
+
+    fn present(
+        &mut self,
+        paint_jobs: &[egui::ClippedPrimitive],
+        screen_desc: &ScreenDescriptor,
+    ) -> Result<()> {
         let frame = match self.renderer.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.renderer
                     .resize(self.renderer.config.width, self.renderer.config.height);
-                return Ok(action);
+                return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 anyhow::bail!("Twitter surface validation failed")
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(action);
+                return Ok(());
             }
         };
         let view = frame
@@ -551,8 +564,8 @@ impl DesktopTwitterWindow {
             &self.renderer.device,
             &self.renderer.queue,
             &mut encoder,
-            &paint_jobs,
-            &screen_desc,
+            paint_jobs,
+            screen_desc,
         );
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -577,14 +590,11 @@ impl DesktopTwitterWindow {
                 occlusion_query_set: None,
             });
             self.egui_renderer
-                .render(&mut pass.forget_lifetime(), &paint_jobs, &screen_desc);
+                .render(&mut pass.forget_lifetime(), paint_jobs, screen_desc);
         }
         self.renderer.queue.submit(Some(encoder.finish()));
         self.renderer.queue.present(frame);
-        for &id in &output.textures_delta.free {
-            self.egui_renderer.free_texture(&id);
-        }
-        Ok(action)
+        Ok(())
     }
 }
 
