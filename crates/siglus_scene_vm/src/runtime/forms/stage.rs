@@ -7807,6 +7807,51 @@ fn split_object_frame_action_chain(
     (frame_action_chain, object_chain)
 }
 
+#[test]
+fn script_reads_stored_position_while_rendering_interpolates() {
+    let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-object-position-read"));
+    let mut state = StageFormState::default();
+    let mut stage = ObjectDispatchStage {
+        backend_slot_base: 0,
+        group_lists: &mut state.group_lists,
+        rect_layers: &mut state.rect_layers,
+        next_nested_object_slot: &mut state.next_nested_object_slot,
+        embedded_tree: false,
+    };
+    let mut obj = ObjectState::default();
+    for (op, event_op) in [
+        (ctx.ids.obj_x, ctx.ids.obj_x_eve),
+        (ctx.ids.obj_y, ctx.ids.obj_y_eve),
+        (ctx.ids.obj_z, ctx.ids.obj_z_eve),
+    ] {
+        obj.set_int_prop(&ctx.ids, op, 0);
+        obj.int_event_by_op_mut(&ctx.ids, event_op)
+            .unwrap()
+            .set_event(640, 400, 0, 0, 0);
+        for (dt, expected) in [(0, 0), (200, 320), (200, 640)] {
+            let event = obj.int_event_by_op_mut(&ctx.ids, event_op).unwrap();
+            event.update_time(dt, dt);
+            event.frame();
+            assert!(dispatch_object_state_op(
+                &mut ctx,
+                &mut stage,
+                1,
+                0,
+                &mut obj,
+                op,
+                &[],
+                &[],
+                Some(10),
+                None,
+                Some(0),
+                &mut None,
+            ));
+            assert!(matches!(ctx.stack.pop(), Some(Value::Int(640))));
+            assert_eq!(obj.get_int_prop(&ctx.ids, op), expected);
+        }
+    }
+}
+
 #[cfg(test)]
 mod frame_action_chain_tests {
     use super::split_object_frame_action_chain;
@@ -9197,6 +9242,8 @@ fn dispatch_object_state_op(
         return true;
     }
 
+    // C_elm_object::get_pos_x/y/z expose the stored position to scripts.
+    // Rendering still samples the interpolated position during a move.
     if op == ctx.ids.obj_x {
         let set_v = rhs.and_then(as_i64).or_else(|| {
             if al_id == Some(1) && script_args.len() == 1 {
@@ -9240,12 +9287,7 @@ fn dispatch_object_state_op(
             }
             ctx.stack.push(Value::Int(0));
         } else {
-            let v = match obj.backend {
-                ObjectBackend::Rect { .. } => obj.get_int_prop(&ctx.ids, op),
-                ObjectBackend::Gfx => obj.get_int_prop(&ctx.ids, op),
-                _ => obj.get_int_prop(&ctx.ids, op),
-            };
-            ctx.stack.push(Value::Int(v));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.x.get_value())));
         }
         return true;
     }
@@ -9293,12 +9335,7 @@ fn dispatch_object_state_op(
             }
             ctx.stack.push(Value::Int(0));
         } else {
-            let v = match obj.backend {
-                ObjectBackend::Rect { .. } => obj.get_int_prop(&ctx.ids, op),
-                ObjectBackend::Gfx => obj.get_int_prop(&ctx.ids, op),
-                _ => obj.get_int_prop(&ctx.ids, op),
-            };
-            ctx.stack.push(Value::Int(v));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.y.get_value())));
         }
         return true;
     }
@@ -9320,7 +9357,7 @@ fn dispatch_object_state_op(
             obj.set_int_prop(&ctx.ids, op, v);
             ctx.stack.push(Value::Int(0));
         } else {
-            ctx.stack.push(Value::Int(obj.get_int_prop(&ctx.ids, op)));
+            ctx.stack.push(Value::Int(i64::from(obj.runtime.prop_events.z.get_value())));
         }
         return true;
     }
