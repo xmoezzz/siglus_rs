@@ -1,3 +1,6 @@
+mod pack;
+pub use pack::lzss_pack;
+
 use anyhow::{Result, anyhow, bail};
 
 /// Parse the Siglus LZSS header.

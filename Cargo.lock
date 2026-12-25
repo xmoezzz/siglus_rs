@@ -4639,27 +4639,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shion-render"
-version = "0.1.0"
-dependencies = [
- "shion-xfile",
-]
-
-[[package]]
-name = "shion-xfile"
-version = "0.1.0"
-dependencies = [
- "flate2",
-]
-
-[[package]]
-name = "shion-xscene"
-version = "0.1.0"
-dependencies = [
- "shion-xfile",
-]
-
-[[package]]
 name = "shlex"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4680,50 +4659,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "siglus_cfx_decompiler"
-version = "0.1.0"
-
-[[package]]
-name = "siglus_compiler_common"
-version = "0.1.0"
-dependencies = [
- "anyhow",
-]
-
-[[package]]
-name = "siglus_g00_extract"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "image",
- "siglus_scene_vm",
-]
-
-[[package]]
-name = "siglus_gameexe_compiler"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "encoding_rs",
- "siglus_compiler_common",
-]
-
-[[package]]
-name = "siglus_gameexe_ini"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "siglus_assets",
-]
-
-[[package]]
 name = "siglus_key_recovery"
 version = "0.1.0"
 dependencies = [
  "siglus_assets",
- "siglus_compiler_common",
 ]
 
 [[package]]
@@ -4734,19 +4673,6 @@ dependencies = [
  "lewton",
  "ogg 0.9.2",
  "theora-rs",
-]
-
-[[package]]
-name = "siglus_scene_linker"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "encoding_rs",
- "md5",
- "serde",
- "serde_json",
- "siglus_compiler_common",
 ]
 
 [[package]]
@@ -4765,6 +4691,7 @@ dependencies = [
  "eluna_rs",
  "encoding_rs",
  "env_logger 0.11.9",
+ "flate2",
  "game-network",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -4779,7 +4706,6 @@ dependencies = [
  "raw-window-handle 0.6.2",
  "rustc-hash 2.1.1",
  "serde_json",
- "shion-xfile",
  "siglus_assets",
  "siglus_key_recovery",
  "siglus_omv_decoder",
@@ -4800,34 +4726,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "siglus_script_compiler"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "encoding_rs",
- "siglus_compiler_common",
-]
-
-[[package]]
-name = "siglus_ss_decompiler"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "siglus_assets",
-]
-
-[[package]]
-name = "siglus_x_viewer"
+name = "siglus_tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytemuck",
  "clap",
+ "encoding_rs",
  "env_logger 0.11.9",
- "log",
+ "image",
+ "md5",
  "pollster",
- "shion-render",
+ "serde",
+ "serde_json",
+ "siglus_assets",
+ "siglus_omv_decoder",
+ "siglus_scene_vm",
  "wgpu",
  "winit 0.31.0-beta.3",
 ]

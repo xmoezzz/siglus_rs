@@ -1,3 +1,4 @@
+use super::xfile;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor as IoCursor, Read, Write};
@@ -2675,15 +2676,15 @@ struct ImportedXScene {
 }
 
 fn import_x_scene_bytes_shion(bytes: &[u8], path: &Path) -> Result<ImportedXScene> {
-    let file = shion_xfile::parse_x(bytes)
+    let file = xfile::parse_x(bytes)
         .with_context(|| format!("parse DirectX .x file with Shion parser: {:?}", path))?;
-    let scene = shion_xfile::Scene::from_xfile(&file)
+    let scene = xfile::Scene::from_xfile(&file)
         .with_context(|| format!("lift DirectX .x semantic scene: {:?}", path))?;
     import_x_scene_from_shion_scene(&scene, path)
 }
 
 fn import_x_scene_from_shion_scene(
-    scene: &shion_xfile::Scene,
+    scene: &xfile::Scene,
     path: &Path,
 ) -> Result<ImportedXScene> {
     let loose_materials = shion_loose_material_lookup(scene);
@@ -2709,8 +2710,8 @@ fn import_x_scene_from_shion_scene(
 }
 
 fn shion_loose_material_lookup(
-    scene: &shion_xfile::Scene,
-) -> HashMap<String, shion_xfile::Material> {
+    scene: &xfile::Scene,
+) -> HashMap<String, xfile::Material> {
     let mut out = HashMap::new();
     for material in &scene.loose_materials {
         if let Some(name) = &material.name {
@@ -2721,9 +2722,9 @@ fn shion_loose_material_lookup(
 }
 
 fn import_shion_frame(
-    frame: &shion_xfile::Frame,
+    frame: &xfile::Frame,
     path: &Path,
-    loose_materials: &HashMap<String, shion_xfile::Material>,
+    loose_materials: &HashMap<String, xfile::Material>,
     scene: &mut ImportedXScene,
     parent_frame: usize,
 ) -> Result<usize> {
@@ -2755,10 +2756,10 @@ fn import_shion_frame(
 }
 
 fn shion_mesh_primitives(
-    mesh: &shion_xfile::Mesh,
+    mesh: &xfile::Mesh,
     path: &Path,
     frame_index: usize,
-    loose_materials: &HashMap<String, shion_xfile::Material>,
+    loose_materials: &HashMap<String, xfile::Material>,
 ) -> Result<Vec<ImportedXPrimitive>> {
     let material_slots = shion_material_slots(mesh, path, loose_materials);
     let face_material_indices = mesh
@@ -2854,9 +2855,9 @@ fn shion_mesh_primitives(
 }
 
 fn shion_material_slots(
-    mesh: &shion_xfile::Mesh,
+    mesh: &xfile::Mesh,
     path: &Path,
-    loose_materials: &HashMap<String, shion_xfile::Material>,
+    loose_materials: &HashMap<String, xfile::Material>,
 ) -> Vec<ParsedXMaterial> {
     let mut slots = Vec::new();
     if let Some(list) = &mesh.material_list {
@@ -2900,7 +2901,7 @@ fn shion_material_slots(
     slots
 }
 
-fn shion_material_to_parsed(material: &shion_xfile::Material, path: &Path) -> ParsedXMaterial {
+fn shion_material_to_parsed(material: &xfile::Material, path: &Path) -> ParsedXMaterial {
     let mut out = default_mesh_material();
     out.diffuse = material.face_color;
     out.ambient = material.face_color;
@@ -2950,7 +2951,7 @@ fn shion_material_to_parsed(material: &shion_xfile::Material, path: &Path) -> Pa
 fn shion_apply_effect_instance(
     material: &mut MeshMaterial,
     path: &Path,
-    effect: &shion_xfile::EffectInstance,
+    effect: &xfile::EffectInstance,
 ) {
     if !effect.effect_filename.trim().is_empty() {
         apply_effect_filename(material, &effect.effect_filename);
@@ -2981,7 +2982,7 @@ fn shion_apply_effect_instance(
     }
 }
 
-fn shion_vertex_color_lookup(mesh: &shion_xfile::Mesh) -> HashMap<usize, [f32; 4]> {
+fn shion_vertex_color_lookup(mesh: &xfile::Mesh) -> HashMap<usize, [f32; 4]> {
     let mut out = HashMap::new();
     if let Some(colors) = &mesh.vertex_colors {
         for color in colors {
@@ -2992,7 +2993,7 @@ fn shion_vertex_color_lookup(mesh: &shion_xfile::Mesh) -> HashMap<usize, [f32; 4
 }
 
 fn shion_face_corner_normal(
-    mesh: &shion_xfile::Mesh,
+    mesh: &xfile::Mesh,
     face_index: usize,
     corner_index: usize,
 ) -> Option<[f32; 3]> {
@@ -3001,7 +3002,7 @@ fn shion_face_corner_normal(
     normals.normals.get(normal_index).copied()
 }
 
-fn shion_vertex_normal(mesh: &shion_xfile::Mesh, vertex_index: usize) -> Option<[f32; 3]> {
+fn shion_vertex_normal(mesh: &xfile::Mesh, vertex_index: usize) -> Option<[f32; 3]> {
     let normals = mesh.normals.as_ref()?;
     normals.normals.get(vertex_index).copied()
 }
@@ -3009,7 +3010,7 @@ fn shion_vertex_normal(mesh: &shion_xfile::Mesh, vertex_index: usize) -> Option<
 type VertexBoneInfluences = HashMap<usize, Vec<(usize, f32)>>;
 
 fn shion_skin_bindings(
-    mesh: &shion_xfile::Mesh,
+    mesh: &xfile::Mesh,
 ) -> (VertexBoneInfluences, Vec<ImportedXBoneBinding>) {
     let mut influences = VertexBoneInfluences::new();
     let mut bones = Vec::new();
@@ -3029,7 +3030,7 @@ fn shion_skin_bindings(
     (influences, bones)
 }
 
-fn shion_animation_clips(scene: &shion_xfile::Scene) -> Vec<AnimationClip> {
+fn shion_animation_clips(scene: &xfile::Scene) -> Vec<AnimationClip> {
     let mut clips = Vec::new();
     for (set_index, set) in scene.animation_sets.iter().enumerate() {
         let mut clip = AnimationClip {

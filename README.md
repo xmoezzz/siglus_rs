@@ -185,6 +185,31 @@ tagged releases must configure their own persistent signing key and secrets.
 * API documentation is available at [docs](https://xmoezzz.github.io/siglus_rs/)
 * [PS Vita port](platform/vita/README.md) — experimental SiglusEngine player (`siglus-psvita.vpk` on the releases page); installing it and a game is described there. [Roadmap](platform/vita/ROADMAP.md).
 
+## Embedding the VM
+
+The default `siglus_scene_vm` build includes the player runtime. The former
+`shion-xfile` and `shion-xscene` code now lives under
+[`src/xfile`](crates/siglus_scene_vm/src/xfile). Hosts that vendor the VM
+can copy that directory unchanged. Its internal imports are relative.
+
+For standalone model tools, use the same package with `default-features = false`.
+This builds only the DirectX model modules and their compression dependency.
+Use `siglus_scene_vm::xfile::parse_x` for the file structure and
+`siglus_scene_vm::xfile::scene_from_bytes` for the semantic scene.
+Enable the `g00` feature for the engine's G00 frame decoder without the player.
+
+## Siglus tools
+
+The [siglus_tools package](crates/siglus_tools/README.md) contains the compilers,
+decompilers, asset utilities, model viewer and runtime diagnostics. Each command
+keeps its binary name. The player has no dependency on the tools.
+
+```sh
+cargo build --release -p siglus_tools --bins
+cargo run -p siglus_tools --no-default-features --bin siglus_script_compiler -- --help
+cargo run -p siglus_tools --no-default-features --features viewer --bin siglus_x_viewer -- model.x
+```
+
 ## Run
 
 ```bash

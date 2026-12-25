@@ -1,0 +1,56 @@
+[package]
+name = "siglus_tools"
+version = "0.1.0"
+description = "SiglusEngine compilers, decompilers, asset tools and runtime diagnostics"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+default = ["viewer", "runtime-tools"]
+viewer = ["dep:bytemuck", "dep:env_logger", "dep:pollster", "dep:wgpu", "dep:winit"]
+runtime-tools = ["siglus_scene_vm/runtime", "dep:env_logger", "dep:siglus_omv_decoder"]
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+encoding_rs = "0.8"
+image.workspace = true
+md5 = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+siglus_assets = { path = "../siglus_assets" }
+siglus_scene_vm = { path = "../siglus_scene_vm", default-features = false, features = ["g00"] }
+siglus_omv_decoder = { path = "../siglus_omv_decoder", optional = true }
+bytemuck = { workspace = true, optional = true }
+env_logger = { workspace = true, optional = true }
+pollster = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+winit = { workspace = true, optional = true }
+
+[[bin]]
+name = "siglus_x_viewer"
+required-features = ["viewer"]
+
+[[bin]]
+name = "mesh_asset_tool"
+required-features = ["runtime-tools"]
+
+[[bin]]
+name = "omv_decode"
+required-features = ["runtime-tools"]
+
+[[bin]]
+name = "omv_probe"
+required-features = ["runtime-tools"]
+
+[[bin]]
+name = "scene_trace"
+required-features = ["runtime-tools"]
+
+[[bin]]
+name = "title_probe"
+required-features = ["runtime-tools"]
+
+[lints]
+workspace = true

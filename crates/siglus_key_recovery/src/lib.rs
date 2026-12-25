@@ -2045,7 +2045,7 @@ mod lz_output_bound_tests {
 #[cfg(test)]
 mod configured_key_tests {
     use super::*;
-    use siglus_compiler_common::lzss_pack;
+    use siglus_assets::lzss::lzss_pack;
 
     const TEST_KEY: [u8; 16] = [
         0x36, 0x0F, 0xC9, 0x37, 0x2E, 0xBA, 0x09, 0xDC, 0xE4, 0x0D, 0xF2, 0x00, 0x23, 0xA3, 0x6E,
