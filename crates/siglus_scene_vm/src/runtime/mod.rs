@@ -5016,9 +5016,7 @@ impl CommandContext {
                 .and_then(|list| list.get_mut(mwnd_idx))
             {
                 for page in &mut mwnd.message_pages {
-                    for glyph in &mut page.glyphs {
-                        glyph.appeared = glyph.ruby || glyph.reveal_index <= visible;
-                    }
+                    forms::stage::refresh_mwnd_glyph_appearance(&mut page.glyphs, visible);
                     let page_body = page.glyphs.iter().filter(|glyph| !glyph.ruby).count();
                     let page_first = page
                         .glyphs
@@ -5032,9 +5030,7 @@ impl CommandContext {
                         .min(page_body)
                         .min(i32::MAX as usize) as i64;
                 }
-                for glyph in &mut mwnd.glyphs {
-                    glyph.appeared = glyph.ruby || glyph.reveal_index <= visible;
-                }
+                forms::stage::refresh_mwnd_glyph_appearance(&mut mwnd.glyphs, visible);
                 let active_first = mwnd
                     .glyphs
                     .iter()
