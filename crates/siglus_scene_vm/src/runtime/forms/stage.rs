@@ -3735,6 +3735,16 @@ fn create_mwnd_template_button_object(
     obj: &mut ObjectState,
 ) {
     if button.file_name.is_empty() {
+        // Switching WAKU (e.g. normal WAKU.000 -> tablet-mode WAKU.003) may
+        // omit button slots that were populated by the previous frame. Clear
+        // any existing button object so old controls do not linger at (0, 0).
+        if let Some(slot) = obj.nested_runtime_slot {
+            object_clear_backend(ctx, obj, stage_idx, slot);
+        }
+        obj.init_type_like();
+        obj.init_param_like();
+        obj.used = false;
+        obj.button.clear();
         return;
     }
     let slot_key = format!("mwnd_waku_button_{mwnd_idx}_{btn_idx}");
@@ -3753,6 +3763,8 @@ fn create_mwnd_template_button_object(
 
     let (resource_file, tonecurve_no) = split_create_pct_file_name_like_cpp(&button.file_name);
     if resource_file.is_empty() {
+        obj.used = false;
+        obj.button.clear();
         return;
     }
     if let Some(tonecurve_no) = tonecurve_no {
@@ -3885,10 +3897,27 @@ fn apply_mwnd_waku_from_gameexe(
         .and_then(|idx| ctx.tables.waku_templates.get(idx))
         .cloned()
     else {
-        if let Some(list) = st.mwnd_lists.get_mut(&stage_idx)
+        let mut stale_buttons = if let Some(list) = st.mwnd_lists.get_mut(&stage_idx)
             && let Some(m) = list.get_mut(mwnd_idx)
         {
             clear_mwnd_waku_template_fields(m);
+            std::mem::take(&mut m.button_list)
+        } else {
+            Vec::new()
+        };
+        for obj in &mut stale_buttons {
+            if let Some(slot) = obj.nested_runtime_slot {
+                object_clear_backend(ctx, obj, stage_idx, slot);
+            }
+            obj.init_type_like();
+            obj.init_param_like();
+            obj.used = false;
+            obj.button.clear();
+        }
+        if let Some(list) = st.mwnd_lists.get_mut(&stage_idx)
+            && let Some(m) = list.get_mut(mwnd_idx)
+        {
+            m.button_list = stale_buttons;
         }
         return;
     };
@@ -3925,6 +3954,15 @@ fn apply_mwnd_waku_from_gameexe(
             button,
             &mut button_list[btn_idx],
         );
+    }
+    for obj in button_list.iter_mut().skip(waku.buttons.len()) {
+        if let Some(slot) = obj.nested_runtime_slot {
+            object_clear_backend(ctx, obj, stage_idx, slot);
+        }
+        obj.init_type_like();
+        obj.init_param_like();
+        obj.used = false;
+        obj.button.clear();
     }
 
     if let Some(list) = st.mwnd_lists.get_mut(&stage_idx)
@@ -16622,6 +16660,65 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
                 ctx.stack.push(Value::Element(element_chain));
             }
             Ok(true)
+        }
+    }
+}
+
+#[cfg(test)]
+mod mwnd_waku_button_switch_tests {
+    use super::*;
+    use crate::runtime::tables::{WakuButtonTemplate, WakuTemplate};
+
+    #[test]
+    fn set_waku_clears_buttons_omitted_by_new_template() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let mut waku_normal = WakuTemplate::default();
+        waku_normal.buttons = vec![WakuButtonTemplate::default(); 18];
+        waku_normal.buttons[0].file_name = "_mw_save_btn".to_string();
+        waku_normal.buttons[0].pos = (625, 64);
+        waku_normal.buttons[13].file_name = "_mw_lock_type1_btn".to_string();
+        waku_normal.buttons[13].pos = (1424, 63);
+        waku_normal.buttons[14].file_name = "_mw_close_btn".to_string();
+        waku_normal.buttons[14].pos = (1767, 209);
+
+        // Tablet-mode WAKU omits buttons 0..13 and 17, keeping only 14..16.
+        let mut waku_tablet = WakuTemplate::default();
+        waku_tablet.buttons = vec![WakuButtonTemplate::default(); 18];
+        waku_tablet.buttons[14].file_name = "_mw_tablet_close_btn".to_string();
+        waku_tablet.buttons[14].pos = (1820, 130);
+
+        ctx.tables.waku_templates = vec![
+            waku_normal,
+            WakuTemplate::default(),
+            WakuTemplate::default(),
+            waku_tablet,
+        ];
+
+        let mut st = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut st, 1, 0);
+
+        apply_mwnd_waku_from_gameexe(&mut ctx, &mut st, 1, 0, Some(0));
+        {
+            let m = &st.mwnd_lists[&1][0];
+            assert!(m.button_list[0].used);
+            assert!(m.button_list[0].button.enabled);
+            assert!(m.button_list[13].used);
+            assert!(m.button_list[14].used);
+        }
+
+        // Switching to WAKU 3 must clear buttons 0 and 13 instead of leaving
+        // stale controls from WAKU 0 stacked at (0, 0).
+        apply_mwnd_waku_from_gameexe(&mut ctx, &mut st, 1, 0, Some(3));
+        {
+            let m = &st.mwnd_lists[&1][0];
+            assert!(!m.button_list[0].used);
+            assert!(!m.button_list[0].button.enabled);
+            assert_eq!(m.button_list[0].object_type, 0);
+            assert!(!m.button_list[13].used);
+            assert!(!m.button_list[13].button.enabled);
+            assert!(m.button_list[14].used);
+            assert!(m.button_list[14].button.enabled);
+            assert_eq!(m.waku_button_layout[14], (0, 1820, 130));
         }
     }
 }

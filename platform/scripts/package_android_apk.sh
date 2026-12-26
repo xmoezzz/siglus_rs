@@ -83,11 +83,18 @@ popd >/dev/null
 
 # Cargo outputs lib${SIGLUS_RUST_LIB_NAME}.so for the game_launcher package.
 # The Android Java side intentionally loads the stable ABI name libsiglus.so.
+# Move the target library into place and remove any extra unused cdylib outputs
+# (such as libsiglus_scene_vm.so or libwmv_decoder.so, which are already linked
+# statically into libsiglus.so) so Gradle does not bundle duplicate .so files.
 for abi in ${ABIS}; do
-  src="${JNI_LIBS_DIR}/${abi}/lib${SIGLUS_RUST_LIB_NAME}.so"
-  dst="${JNI_LIBS_DIR}/${abi}/lib${SIGLUS_SO_NAME}.so"
-  if [[ -f "${src}" ]]; then
-    cp -f "${src}" "${dst}"
+  abi_dir="${JNI_LIBS_DIR}/${abi}"
+  src="${abi_dir}/lib${SIGLUS_RUST_LIB_NAME}.so"
+  dst="${abi_dir}/lib${SIGLUS_SO_NAME}.so"
+  if [[ -f "${src}" && "${src}" != "${dst}" ]]; then
+    mv -f "${src}" "${dst}"
+  fi
+  if [[ -d "${abi_dir}" ]]; then
+    find "${abi_dir}" -maxdepth 1 -type f -name '*.so' ! -name "lib${SIGLUS_SO_NAME}.so" -delete
   fi
 done
 
