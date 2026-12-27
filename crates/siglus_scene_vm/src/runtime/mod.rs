@@ -429,9 +429,9 @@ pub struct CommandContext {
     pub se: SeEngine,
 
     pub movie: MovieManager,
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
     pub(crate) achievement_icon: achievement::Icon,
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
     pub desktop_window: Option<&'static dyn winit::window::Window>,
 
     /// Runtime numeric constants (form/element/op codes).
@@ -1644,6 +1644,10 @@ impl CommandContext {
         }
     }
     pub fn new(project_dir: PathBuf) -> Self {
+        Self::with_audio(project_dir, AudioHub::new())
+    }
+
+    pub(crate) fn with_audio(project_dir: PathBuf, audio: AudioHub) -> Self {
         let mut unknown = unknown::UnknownOpRecorder::default();
         let tables = tables::AssetTables::load(&project_dir, &mut unknown);
         // All native entry points (including the desktop executable) must
@@ -1658,7 +1662,6 @@ impl CommandContext {
 
         let ids = constants::RuntimeConstants::default();
 
-        let audio = AudioHub::new();
         let mut images = ImageManager::new(project_dir.clone());
         let solid_white = images.solid_rgba((255, 255, 255, 255));
         let tonecurve = tonecurve::ToneCurveRuntime::new(&project_dir);
@@ -1672,9 +1675,9 @@ impl CommandContext {
             pcm: PcmEngine::new(project_dir.clone()),
             se: SeEngine::new(project_dir.clone()),
             movie: MovieManager::new(project_dir.clone()),
-            #[cfg(target_os = "windows")]
+            #[cfg(all(feature = "desktop", target_os = "windows"))]
             achievement_icon: Default::default(),
-            #[cfg(target_os = "windows")]
+            #[cfg(all(feature = "desktop", target_os = "windows"))]
             desktop_window: None,
             project_dir,
             emote_key,
@@ -2477,7 +2480,7 @@ impl CommandContext {
         // Drop the old streaming BGM engine before replacing its AudioHub so
         // decoder stop commands are delivered to the old mixer.
         self.bgm = BgmEngine::new(self.project_dir.clone());
-        self.audio = AudioHub::new();
+        self.audio.reset();
         self.koe = KoeEngine::new(self.project_dir.clone());
         self.pcm = PcmEngine::new(self.project_dir.clone());
         self.se = SeEngine::new(self.project_dir.clone());
@@ -5016,9 +5019,7 @@ impl CommandContext {
                 .and_then(|list| list.get_mut(mwnd_idx))
             {
                 for page in &mut mwnd.message_pages {
-                    for glyph in &mut page.glyphs {
-                        glyph.appeared = glyph.ruby || glyph.reveal_index <= visible;
-                    }
+                    forms::stage::refresh_mwnd_glyph_appearance(&mut page.glyphs, visible);
                     let page_body = page.glyphs.iter().filter(|glyph| !glyph.ruby).count();
                     let page_first = page
                         .glyphs
@@ -5032,9 +5033,7 @@ impl CommandContext {
                         .min(page_body)
                         .min(i32::MAX as usize) as i64;
                 }
-                for glyph in &mut mwnd.glyphs {
-                    glyph.appeared = glyph.ruby || glyph.reveal_index <= visible;
-                }
+                forms::stage::refresh_mwnd_glyph_appearance(&mut mwnd.glyphs, visible);
                 let active_first = mwnd
                     .glyphs
                     .iter()

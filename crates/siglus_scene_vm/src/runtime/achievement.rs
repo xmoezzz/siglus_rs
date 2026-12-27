@@ -31,7 +31,7 @@ pub(super) fn announce(ctx: &mut CommandContext, id: &str) {
     }
     #[cfg(test)]
     EVENTS.with(|events| events.borrow_mut().push((title.clone(), body.clone())));
-    if cfg!(any(test, feature = "virtual-clock")) {
+    if ctx.audio.uses_host_output() || cfg!(any(test, feature = "virtual-clock")) {
         return;
     }
     #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
@@ -43,7 +43,7 @@ pub(super) fn announce(ctx: &mut CommandContext, id: &str) {
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     desktop_helper(&title, &body);
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "desktop", target_os = "windows"))]
     if let Some(window) = ctx.desktop_window {
         ctx.achievement_icon.show(window, &title, &body);
     }
@@ -138,10 +138,10 @@ fn linux_achievement_arguments_are_data() {
     );
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop", target_os = "windows"))]
 pub(super) use win::Icon;
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "desktop", target_os = "windows"))]
 mod win {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::Win32::{

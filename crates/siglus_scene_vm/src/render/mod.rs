@@ -11,6 +11,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
+#[cfg(feature = "desktop")]
 use winit::window::Window;
 
 use crate::assets::load_image_any;
@@ -116,7 +117,8 @@ impl VertexSprite2d {
 
 #[derive(Debug)]
 pub struct Renderer {
-    pub surface: wgpu::Surface<'static>,
+    pub surface: Option<wgpu::Surface<'static>>,
+    host_target: Option<wgpu::TextureView>,
     /// Kept so that a replacement surface is created from the same instance (and
     /// therefore the same backend) as `device`. Android re-creates the
     /// ANativeWindow on every activity stop, and a surface built from a fresh
@@ -447,6 +449,7 @@ impl Renderer {
         self.adapter.get_info().name
     }
 
+#[cfg(feature = "desktop")]
     pub async fn new<W>(window: W) -> Result<Self>
     where
         W: std::ops::Deref<Target = dyn Window>
@@ -478,6 +481,7 @@ impl Renderer {
     /// next `vkAcquireNextImageKHR` on the *main* surface jump through a null
     /// function pointer. The instance is cheap to clone and keeps the Vulkan
     /// instance alive as long as any window still uses it.
+#[cfg(feature = "desktop")]
     pub async fn new_with_instance<W>(instance: wgpu::Instance, window: W) -> Result<Self>
     where
         W: std::ops::Deref<Target = dyn Window>
@@ -573,7 +577,8 @@ impl Renderer {
             );
         }
         self.config.present_mode = replacement_present_mode;
-        self.surface = surface;
+        self.surface = Some(surface);
+        self.host_target = None;
         let scale_factor = self.scale_factor;
         self.resize_with_scale(width.max(1), height.max(1), scale_factor);
         Ok(())
@@ -633,8 +638,6 @@ impl Renderer {
         };
         let width = width.max(1);
         let height = height.max(1);
-        let logical_width = ((width as f32) / scale_factor).max(1.0);
-        let logical_height = ((height as f32) / scale_factor).max(1.0);
         let alpha_mode = surface_caps
             .alpha_modes
             .iter()
@@ -657,6 +660,56 @@ impl Renderer {
         };
         surface.configure(&device, &config);
 
+        Self::build(instance, adapter, device, queue, Some(surface), None, config, scale_factor)
+    }
+
+    /// Render to a host-owned, single-sample color target on the host queue.
+    /// The host submits overlays after stepping and owns presentation.
+    pub fn for_host(
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let config = wgpu::SurfaceConfiguration {
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width,
+            height,
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        Self::build(instance.clone(), adapter.clone(), device.clone(), queue.clone(),
+            None, Some(target.clone()), config, 1.0)
+    }
+
+    pub fn set_host_target(&mut self, view: &wgpu::TextureView, width: u32, height: u32) -> Result<()> {
+        anyhow::ensure!(self.surface.is_none(), "renderer owns a window surface");
+        self.host_target = Some(view.clone());
+        self.resize(width, height);
+        Ok(())
+    }
+
+    fn build(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        surface: Option<wgpu::Surface<'static>>,
+        host_target: Option<wgpu::TextureView>,
+        config: wgpu::SurfaceConfiguration,
+        scale_factor: f32,
+    ) -> Result<Self> {
+        let logical_width = ((config.width as f32) / scale_factor).max(1.0);
+        let logical_height = ((config.height as f32) / scale_factor).max(1.0);
+        let wait_display_vsync = true;
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("siglus-sprite-bgl"),
             entries: &[
@@ -975,6 +1028,7 @@ impl Renderer {
             instance,
             adapter,
             surface,
+            host_target,
             device,
             queue,
             config,
@@ -1116,7 +1170,8 @@ impl Renderer {
         }
         self.wait_display_vsync = wait_display_vsync;
 
-        let caps = self.surface.get_capabilities(&self.adapter);
+        let Some(surface) = self.surface.as_ref() else { return };
+        let caps = surface.get_capabilities(&self.adapter);
         let present_mode =
             present_mode_for_wait_display_vsync(wait_display_vsync, &caps.present_modes);
         if !wait_display_vsync && present_mode != wgpu::PresentMode::Immediate {
@@ -1136,7 +1191,7 @@ impl Renderer {
             return;
         }
         self.config.present_mode = present_mode;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface { surface.configure(&self.device, &self.config); }
     }
 
     pub fn scale_factor(&self) -> f32 {
@@ -1189,7 +1244,7 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         // Keep explicit reconfiguration for surface-loss recovery at the same size.
-        self.surface.configure(&self.device, &self.config);
+        if let Some(surface) = &self.surface { surface.configure(&self.device, &self.config); }
         if surface_changed {
             self.surface_depth = create_depth_texture(&self.device, width, height);
         }
@@ -1242,7 +1297,11 @@ impl Renderer {
     }
 
     pub fn render_frame(&mut self, images: &ImageManager, frame_plan: &RenderFrame) -> Result<()> {
-        let frame = match self.surface.get_current_texture() {
+        if let Some(view) = self.host_target.clone() {
+            return self.draw_to_view(images, frame_plan, view);
+        }
+        let surface = self.surface.as_ref().context("renderer needs an output target")?;
+        let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
@@ -1251,7 +1310,7 @@ impl Renderer {
                 // frame. Recover in place: failing here would surface as an error
                 // from `SiglusHost::step`, which the Android frame loop treats as
                 // "exit" and would freeze the picture.
-                self.surface.configure(&self.device, &self.config);
+                if let Some(surface) = &self.surface { surface.configure(&self.device, &self.config); }
                 return Ok(());
             }
             wgpu::CurrentSurfaceTexture::Validation => {
@@ -1264,6 +1323,12 @@ impl Renderer {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        self.draw_to_view(images, frame_plan, view)?;
+        self.queue.present(frame);
+        Ok(())
+    }
+
+    fn draw_to_view(&mut self, images: &ImageManager, frame_plan: &RenderFrame, view: wgpu::TextureView) -> Result<()> {
         self.debug_frame_serial = self.debug_frame_serial.wrapping_add(1);
         {
             let mut live_emote_ids = HashSet::new();
@@ -1317,7 +1382,6 @@ impl Renderer {
             self.render_ordinary_frame_to_surface(images, &frame_plan.sprites, &view)?;
         }
 
-        self.queue.present(frame);
         Ok(())
     }
 

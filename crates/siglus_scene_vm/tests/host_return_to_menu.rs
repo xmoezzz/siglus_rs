@@ -1,3 +1,4 @@
+#![cfg(feature = "desktop")]
 //! Return to the menu after the script has ended, using generated public scenes only.
 #![cfg(any(target_os = "windows", target_os = "linux"))]
 

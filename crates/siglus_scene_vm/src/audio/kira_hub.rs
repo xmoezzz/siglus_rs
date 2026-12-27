@@ -1,13 +1,44 @@
 use std::fmt;
 
 #[cfg(any(target_os = "horizon", target_os = "vita"))]
-use super::switch_backend::SwitchBackend as PlatformBackend;
+use super::switch_backend::SwitchBackend as DeviceBackend;
 use anyhow::{Context, Result, anyhow};
 use kira::Volume;
+use kira::manager::backend::{Backend, Renderer, mock::{MockBackend, MockBackendSettings}};
+
+enum PlatformBackend {
+    Device(DeviceBackend),
+    Pcm(MockBackend),
+}
+
+impl Backend for PlatformBackend {
+    type Settings = bool;
+    type Error = String;
+
+    fn setup(host: bool) -> Result<(Self, u32), String> {
+        if host {
+            MockBackend::setup(MockBackendSettings { sample_rate: 48_000 })
+                .map(|(b, rate)| (Self::Pcm(b), rate))
+                .map_err(|e| format!("{e:?}"))
+        } else {
+            DeviceBackend::setup(Default::default())
+                .map(|(b, rate)| (Self::Device(b), rate))
+                .map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    fn start(&mut self, renderer: Renderer) -> Result<(), String> {
+        match self {
+            Self::Device(b) => b.start(renderer).map_err(|e| format!("{e:?}")),
+            Self::Pcm(b) => b.start(renderer).map_err(|e| format!("{e:?}")),
+        }
+    }
+}
+
 #[cfg(all(not(test), not(any(target_os = "horizon", target_os = "vita"))))]
-use kira::manager::backend::DefaultBackend as PlatformBackend;
+use kira::manager::backend::DefaultBackend as DeviceBackend;
 #[cfg(all(test, not(any(target_os = "horizon", target_os = "vita"))))]
-use kira::manager::backend::mock::MockBackend as PlatformBackend;
+use kira::manager::backend::mock::MockBackend as DeviceBackend;
 use kira::manager::{AudioManager, AudioManagerSettings};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,6 +60,7 @@ pub enum TrackKind {
 /// Kira 0.9 uses `AudioManager::play` plus `StaticSoundData::output_destination(&track)`.
 /// We keep one sub-track per Siglus category (BGM/SE/PCM).
 pub struct AudioHub {
+    host_output: bool,
     manager: Option<AudioManager<PlatformBackend>>,
     bgm: Option<TrackHandle>,
     se: Option<TrackHandle>,
@@ -53,8 +85,11 @@ pub struct AudioHub {
 impl Drop for AudioHub {
     fn drop(&mut self) {
         if let Some(manager) = self.manager.as_mut() {
-            manager.backend_mut().on_start_processing();
-            let _ = manager.backend_mut().process();
+            let backend = match manager.backend_mut() {
+                PlatformBackend::Device(b) | PlatformBackend::Pcm(b) => b,
+            };
+            backend.on_start_processing();
+            let _ = backend.process();
         }
     }
 }
@@ -75,16 +110,38 @@ impl Default for AudioHub {
 
 impl AudioHub {
     pub fn new() -> Self {
+        Self::with_output(cfg!(all(feature = "embedded", not(feature = "device-audio"))))
+    }
+
+    pub(crate) fn reset(&mut self) {
+        *self = Self::with_output(self.host_output);
+    }
+
+    /// Pull one stereo pair per output frame without touching a device.
+    pub fn render_host_pcm(&mut self, output: &mut [[f32; 2]]) -> Result<()> {
+        let manager = self.manager.as_mut().context("audio mixer unavailable")?;
+        let PlatformBackend::Pcm(mixer) = manager.backend_mut() else {
+            anyhow::bail!("audio is routed to a platform device");
+        };
+        mixer.on_start_processing();
+        for pair in output {
+            let frame = mixer.process();
+            *pair = [frame.left, frame.right];
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_output(host_output: bool) -> Self {
         // Replays on the virtual clock run silent: waits on a playing sound
         // would otherwise end by the device's real playback time.
-        let manager = if cfg!(feature = "virtual-clock")
+        let manager = if !host_output && cfg!(feature = "virtual-clock")
             && !cfg!(all(
                 test,
                 not(any(target_os = "horizon", target_os = "vita"))
             )) {
             Err(anyhow!("virtual clock: audio off"))
         } else {
-            AudioManager::<PlatformBackend>::new(AudioManagerSettings::default())
+            AudioManager::<PlatformBackend>::new(AudioManagerSettings { backend_settings: host_output, ..Default::default() })
                 .map_err(|e| anyhow!("{e:?}"))
         };
         match manager {
@@ -95,6 +152,7 @@ impl AudioHub {
                 let koe = manager.add_sub_track(TrackBuilder::default()).ok();
                 let mov = manager.add_sub_track(TrackBuilder::default()).ok();
                 Self {
+                    host_output,
                     manager: Some(manager),
                     bgm,
                     se,
@@ -116,6 +174,7 @@ impl AudioHub {
             Err(e) => {
                 eprintln!("kira init failed, audio disabled: {:#}", e);
                 Self {
+                    host_output,
                     manager: None,
                     bgm: None,
                     se: None,
@@ -135,6 +194,10 @@ impl AudioHub {
                 }
             }
         }
+    }
+
+    pub(crate) fn uses_host_output(&self) -> bool {
+        self.host_output
     }
 
     pub fn is_enabled(&self) -> bool {

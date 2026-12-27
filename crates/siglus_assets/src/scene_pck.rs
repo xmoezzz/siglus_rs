@@ -1,7 +1,7 @@
 use std::collections::HashMap;
-#[cfg(any(feature="nfs", feature="smb"))]
+#[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
 use game_network::fs;
-#[cfg(not(any(feature="nfs", feature="smb")))]
+#[cfg(not(any(feature="nfs", feature="smb", feature = "host-storage")))]
 use std::fs;
 use std::io::{Read, Write};
 use std::ops::Range;

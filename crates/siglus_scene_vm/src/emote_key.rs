@@ -6,9 +6,9 @@
 //! and never start a DWORD bruteforce from `OBJECT.CREATE_EMOTE` in the live frame
 //! loop.
 
-#[cfg(any(feature="nfs",feature="smb"))]
+#[cfg(any(feature="nfs",feature="smb", feature = "host-storage"))]
 use game_network::fs::{self,File};
-#[cfg(not(any(feature="nfs",feature="smb")))]
+#[cfg(not(any(feature="nfs",feature="smb", feature = "host-storage")))]
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -463,7 +463,7 @@ mod tests {
         ));
         fs::create_dir_all(&project).unwrap();
         let Some(cache) = fallback_cache_path(&project) else {
-            fs::remove_dir(&project).unwrap();
+            std::fs::remove_dir(&project).unwrap();
             return;
         };
         fs::create_dir_all(cache.parent().unwrap()).unwrap();

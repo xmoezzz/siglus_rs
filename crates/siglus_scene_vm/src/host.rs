@@ -207,8 +207,10 @@ pub struct SiglusHost {
     suppress_render_once: bool,
     syscom_suspended_waits: Vec<(usize, VmWait, String)>,
     pending_exit: bool,
+    #[cfg(feature = "embedded")]
+    elapsed_ms: Option<u64>,
     last_step: Option<Instant>,
-    #[cfg(any(feature="nfs", feature="smb"))]
+    #[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
     network_mount:Option<game_network::fs::Mount>,
 }
 
@@ -253,12 +255,12 @@ fn load_scene_pck_decode_options(project_dir: &Path) -> Result<ScenePckDecodeOpt
 impl SiglusHost {
     /// The caller owns bootstrap scheduling and local user data. Network
     /// archive/audio/movie reads remain random-access and read-only.
-    #[cfg(any(feature="nfs", feature="smb"))]
+    #[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
     pub fn new_network(config:SiglusHostConfig,renderer:Renderer,url:&str,user_root:&Path)->Result<Self> {
         Self::new_with_resources(config,renderer, game_network::Directory::connect(url)?,user_root)
     }
-    /// Use a host's existing read-only capability, without reconnecting.
-    #[cfg(any(feature="nfs",feature="smb"))]
+    /// Mount a host resource provider with a private local save directory.
+    #[cfg(any(feature="nfs",feature="smb", feature = "host-storage"))]
     pub fn new_with_resources(mut config:SiglusHostConfig,renderer:Renderer, source:game_network::Directory,user_root:&std::path::Path)->anyhow::Result<Self> {
         let mount=game_network::fs::Mount::from_directory(source,user_root)?;
         config.project_dir=mount.path().to_owned();
@@ -274,7 +276,7 @@ impl SiglusHost {
     /// Synchronous constructor for native hosts which own their event loop and
     /// do not use a desktop async executor (Horizon/libnx in particular).
     pub fn new_with_renderer_sync(config: SiglusHostConfig, renderer: Renderer) -> Result<Self> {
-        #[cfg(any(feature="nfs",feature="smb"))]
+        #[cfg(any(feature="nfs",feature="smb", feature = "host-storage"))]
         if game_network::fs::is_remote(config.project_dir.as_path()) {
             game_network::fs::user_root(config.project_dir.as_path())?.ok_or_else(||anyhow::anyhow!("network runtime requires an explicit local user root"))?;
         }
@@ -291,13 +293,19 @@ impl SiglusHost {
         let chihaya_display_adapter_name = renderer.adapter_name();
         let renderer = Rc::new(RefCell::new(renderer));
         switch_startup_marker!(b"siglus_switch: host vm-init begin\n\0");
-        let mut vm = Self::init_vm(&config, &boot, initial_size)?;
+        #[cfg(not(any(target_os = "vita", target_os = "horizon")))]
+        let host_pcm = renderer.borrow().surface.is_none();
+        #[cfg(any(target_os = "vita", target_os = "horizon"))]
+        let host_pcm = false;
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(host_pcm.then_some(0));
+        let mut vm = Self::init_vm(&config, &boot, initial_size, host_pcm)?;
         switch_startup_marker!(b"siglus_switch: host vm-init complete\n\0");
         vm.ctx.globals.system.chihaya_display_adapter_name = chihaya_display_adapter_name;
         let capture_backend: FrameCaptureBackendRef = renderer.clone();
         vm.ctx.set_frame_capture_backend(Some(capture_backend));
         Ok(Self {
-            #[cfg(any(feature="nfs", feature="smb"))]
+            #[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
             network_mount:None,
             config,
             boot,
@@ -310,6 +318,8 @@ impl SiglusHost {
             suppress_render_once: false,
             syscom_suspended_waits: Vec::new(),
             pending_exit: false,
+            #[cfg(feature = "embedded")]
+            elapsed_ms: host_pcm.then_some(0),
             last_step: None,
         })
     }
@@ -329,6 +339,8 @@ impl SiglusHost {
     }
 
     pub fn submit_native_messagebox_result(&mut self, request_id: u64, value: i64) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         self.vm
             .ctx
             .submit_native_messagebox_result(request_id, value);
@@ -445,6 +457,13 @@ impl SiglusHost {
 
     /// Step one frame and present when needed. Returns true if the engine requested exit.
     pub fn step(&mut self, dt_ms: u32) -> Result<bool> {
+        #[cfg(feature = "embedded")]
+        if let Some(elapsed) = self.elapsed_ms.as_mut() {
+            *elapsed += u64::from(dt_ms);
+        }
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
+        #[cfg(not(feature = "embedded"))]
         let _ = dt_ms;
         self.last_step = Some(Instant::now());
         if self.pending_exit {
@@ -474,6 +493,8 @@ impl SiglusHost {
     }
 
     pub fn mouse_move(&mut self, x: f64, y: f64) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -484,6 +505,8 @@ impl SiglusHost {
     }
 
     pub fn mouse_down(&mut self, button: VmMouseButton) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -492,6 +515,8 @@ impl SiglusHost {
     }
 
     pub fn mouse_up(&mut self, button: VmMouseButton) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -500,6 +525,8 @@ impl SiglusHost {
     }
 
     pub fn mouse_wheel(&mut self, delta_y: i32) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -508,6 +535,8 @@ impl SiglusHost {
     }
 
     pub fn touch(&mut self, phase: i32, x: f64, y: f64) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         self.mouse_move(x, y);
         match phase {
             0 => self.mouse_down(VmMouseButton::Left),
@@ -518,6 +547,8 @@ impl SiglusHost {
     }
 
     pub fn key_down(&mut self, key: VmKey) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -526,6 +557,8 @@ impl SiglusHost {
     }
 
     pub fn controller_button(&mut self, raw: usize, down: bool, pointer: bool) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() && down {
             return;
         }
@@ -555,12 +588,16 @@ impl SiglusHost {
     }
 
     pub fn key_down_code(&mut self, code: i32) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if let Some(key) = vm_key_from_platform_code(code) {
             self.key_down(key);
         }
     }
 
     pub fn key_up(&mut self, key: VmKey) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -572,6 +609,8 @@ impl SiglusHost {
     /// activity. Platform backends may additionally send a compatibility key,
     /// but should call this last so JOYPAD remains the active input family.
     pub fn joypad_button(&mut self, button: usize, down: bool) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -580,6 +619,8 @@ impl SiglusHost {
     }
 
     pub fn key_up_code(&mut self, code: i32) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if let Some(key) = vm_key_from_platform_code(code) {
             self.key_up(key);
         }
@@ -591,6 +632,8 @@ impl SiglusHost {
     /// back to the wait-key notification unless an editbox wants raw keyboard
     /// input, and editboxes that accept direct text also receive the typed text.
     pub fn key_event(&mut self, code: i32, text: Option<&str>, is_repeat: bool) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -626,6 +669,8 @@ impl SiglusHost {
     }
 
     pub fn notify_wait_key(&mut self) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -634,6 +679,8 @@ impl SiglusHost {
     }
 
     pub fn text_input(&mut self, text: &str) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -642,6 +689,8 @@ impl SiglusHost {
     }
 
     pub fn ime_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
@@ -650,11 +699,26 @@ impl SiglusHost {
     }
 
     pub fn ime_disabled(&mut self) {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
         if self.native_messagebox_pending() {
             return;
         }
         self.vm.ctx.on_ime_disabled();
         self.script_needs_pump = true;
+    }
+
+    /// Fill stereo output at 48 kHz on the VM owner thread.
+    pub fn render_host_pcm(&mut self, output: &mut [[f32; 2]]) -> Result<()> {
+        self.vm.ctx.audio.render_host_pcm(output)
+    }
+
+    pub fn install_host_font(&mut self, bytes: Vec<u8>, index: u32) -> Result<()> {
+        self.vm.ctx.font_cache.install_host_font(bytes, index)
+    }
+
+    pub fn install_host_ui(&mut self, backend: std::sync::Arc<dyn native_ui::NativeUiBackend>) {
+        self.vm.ctx.set_native_ui_backend(Some(backend));
     }
 
     pub fn renderer_mut(&mut self) -> RefMut<'_, Renderer> {
@@ -663,6 +727,14 @@ impl SiglusHost {
 
     /// Persist the original END_SAVE snapshot and global save before host teardown
     /// (for example when leaving the game via Android's double-back exit).
+    pub fn try_save_before_exit(&mut self) -> Result<()> {
+        #[cfg(feature = "embedded")]
+        let _clock = crate::platform_time::enter_host(self.elapsed_ms);
+        let end = self.vm.save_before_exit();
+        let global = crate::runtime::forms::syscom::try_write_global_save(&self.vm.ctx);
+        end.and(global)
+    }
+
     pub fn save_before_exit(&mut self) {
         if let Err(error) = self.vm.save_before_exit() {
             log::error!("host save_before_exit failed: {error:#}");
@@ -757,6 +829,7 @@ impl SiglusHost {
         config: &SiglusHostConfig,
         boot: &BootConfig,
         initial_size: (u32, u32),
+        host_pcm: bool,
     ) -> Result<SceneVm<'static>> {
         let project_dir = config.project_dir.clone();
         switch_startup_marker!(b"siglus_switch: vm scene-pck-path begin\n\0");
@@ -802,7 +875,12 @@ impl SiglusHost {
         };
         stream.jump_to_z_label(start_z.max(0) as usize)?;
         switch_startup_marker!(b"siglus_switch: vm command-context begin\n\0");
-        let mut ctx = CommandContext::new(project_dir);
+        let audio = if host_pcm {
+            crate::audio::AudioHub::with_output(true)
+        } else {
+            crate::audio::AudioHub::new()
+        };
+        let mut ctx = CommandContext::with_audio(project_dir, audio);
         switch_startup_marker!(b"siglus_switch: vm command-context complete\n\0");
         let active_append = ctx.globals.append_dir.clone();
         switch_startup_marker!(b"siglus_switch: vm scene-metadata begin\n\0");
