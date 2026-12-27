@@ -3567,6 +3567,11 @@ impl UiRuntime {
         images: &mut crate::image_manager::ImageManager,
         project_dir: &Path,
     ) {
+        // C_elm_mwnd_key_icon starts animation on the first visible frame.
+        if !self.mwnd.key_icon.appear {
+            self.mwnd.key_icon.anime_start = None;
+            return;
+        }
         let (file, pat_cnt, speed) = if self.mwnd.key_icon.mode == 1 {
             (
                 self.mwnd.key_icon.page_file.clone(),

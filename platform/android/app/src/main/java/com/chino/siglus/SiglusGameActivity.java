@@ -7,6 +7,8 @@ import android.app.NotificationManager;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.util.Pair;
 import androidx.activity.result.ActivityResultLauncher;
@@ -142,6 +144,27 @@ public final class SiglusGameActivity extends AppCompatActivity
 
     /** 0x1B is what the host maps to VmKey::Escape, the engine's own cancel/back key. */
     private static final int KEY_ESCAPE = 0x1B;
+    /** Delay single-finger left-down slightly so a two-finger tap doesn't trigger left-click first. */
+    private static final long LEFT_PRESS_DELAY_MS = 50L;
+    private static final float WHEEL_STEP_PX = 48f;
+    private static final int WHEEL_DELTA_NOTCH = 120;
+
+    private final Handler touchHandler = new Handler(Looper.getMainLooper());
+    private boolean leftPressPending = false;
+    private boolean leftPressed = false;
+    private boolean multiTouch = false;
+    private boolean wheelUsed = false;
+    private double pendingTouchX = 0.0;
+    private double pendingTouchY = 0.0;
+    private float wheelAnchorY = 0f;
+    private float wheelAccum = 0f;
+    private final Runnable sendLeftPress = () -> {
+        leftPressPending = false;
+        if (handle != 0 && !multiTouch) {
+            leftPressed = true;
+            NativeSiglus.touch(handle, 0, pendingTouchX, pendingTouchY);
+        }
+    };
     /** Two back presses within this window actually leave the game. */
     private static final long BACK_EXIT_WINDOW_MS = 2000L;
     private long lastBackMs = 0L;
@@ -218,6 +241,8 @@ public final class SiglusGameActivity extends AppCompatActivity
 
     @Override
     protected void onPause() {
+        touchHandler.removeCallbacks(sendLeftPress);
+        leftPressPending = false;
         stopFrameLoop();
         super.onPause();
     }
@@ -380,29 +405,105 @@ public final class SiglusGameActivity extends AppCompatActivity
             return false;
         }
 
-        int action = e.getActionMasked();
-        int phase;
-        switch (action) {
-            case MotionEvent.ACTION_DOWN:
-                phase = 0;
-                break;
-            case MotionEvent.ACTION_MOVE:
-                phase = 1;
-                break;
-            case MotionEvent.ACTION_UP:
-                phase = 2;
-                break;
-            case MotionEvent.ACTION_CANCEL:
-                phase = 3;
-                break;
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                multiTouch = false;
+                wheelUsed = false;
+                leftPressed = false;
+                pendingTouchX = e.getX();
+                pendingTouchY = e.getY();
+                leftPressPending = true;
+                touchHandler.removeCallbacks(sendLeftPress);
+                touchHandler.postDelayed(sendLeftPress, LEFT_PRESS_DELAY_MS);
+                return true;
+            }
+            case MotionEvent.ACTION_POINTER_DOWN: {
+                if (!multiTouch) {
+                    multiTouch = true;
+                    touchHandler.removeCallbacks(sendLeftPress);
+                    leftPressPending = false;
+                    if (leftPressed) {
+                        leftPressed = false;
+                        NativeSiglus.touch(handle, 3, pendingTouchX, pendingTouchY);
+                    }
+                    wheelAnchorY = averageY(e);
+                    wheelAccum = 0f;
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (multiTouch) {
+                    float y = averageY(e);
+                    wheelAccum += y - wheelAnchorY;
+                    wheelAnchorY = y;
+                    while (Math.abs(wheelAccum) >= WHEEL_STEP_PX) {
+                        boolean up = wheelAccum > 0f;
+                        NativeSiglus.mouseWheel(handle, up ? WHEEL_DELTA_NOTCH : -WHEEL_DELTA_NOTCH);
+                        wheelAccum += up ? -WHEEL_STEP_PX : WHEEL_STEP_PX;
+                        wheelUsed = true;
+                    }
+                } else {
+                    pendingTouchX = e.getX();
+                    pendingTouchY = e.getY();
+                    if (leftPressed) {
+                        NativeSiglus.touch(handle, 1, pendingTouchX, pendingTouchY);
+                    }
+                }
+                return true;
+            }
+            case MotionEvent.ACTION_POINTER_UP: {
+                // Keep multiTouch active until the final finger lifts so a two-finger
+                // tap fires right-click cleanly without emitting a trailing left-click.
+                return true;
+            }
+            case MotionEvent.ACTION_UP: {
+                double x = e.getX();
+                double y = e.getY();
+                if (multiTouch) {
+                    if (leftPressed) {
+                        leftPressed = false;
+                        NativeSiglus.touch(handle, 3, x, y);
+                    }
+                    if (!wheelUsed) {
+                        NativeSiglus.mouseButton(handle, NativeSiglus.BUTTON_RIGHT, true, x, y);
+                        NativeSiglus.mouseButton(handle, NativeSiglus.BUTTON_RIGHT, false, x, y);
+                    }
+                } else {
+                    if (leftPressPending) {
+                        touchHandler.removeCallbacks(sendLeftPress);
+                        leftPressPending = false;
+                        NativeSiglus.touch(handle, 0, x, y);
+                    }
+                    leftPressed = false;
+                    NativeSiglus.touch(handle, 2, x, y);
+                }
+                multiTouch = false;
+                wheelUsed = false;
+                return true;
+            }
+            case MotionEvent.ACTION_CANCEL: {
+                touchHandler.removeCallbacks(sendLeftPress);
+                leftPressPending = false;
+                if (leftPressed) {
+                    leftPressed = false;
+                    NativeSiglus.touch(handle, 3, e.getX(), e.getY());
+                }
+                multiTouch = false;
+                wheelUsed = false;
+                return true;
+            }
             default:
                 return false;
         }
+    }
 
-        double x = e.getX();
-        double y = e.getY();
-        NativeSiglus.touch(handle, phase, x, y);
-        return true;
+    private static float averageY(MotionEvent e) {
+        int count = e.getPointerCount();
+        float sum = 0f;
+        for (int i = 0; i < count; i++) {
+            sum += e.getY(i);
+        }
+        return sum / Math.max(1, count);
     }
 
 

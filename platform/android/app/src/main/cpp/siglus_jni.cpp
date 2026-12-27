@@ -33,6 +33,8 @@ using step_fn_t = int32_t (*)(void* handle, uint32_t dt_ms);
 using resize_fn_t = void (*)(void* handle, uint32_t w_px, uint32_t h_px);
 using set_surface_fn_t = int32_t (*)(void* handle, void* native_window_ptr, uint32_t w_px, uint32_t h_px);
 using touch_fn_t = void (*)(void* handle, int32_t phase, double x_px, double y_px);
+using mouse_button_fn_t = void (*)(void* handle, int32_t button, int32_t down, double x_px, double y_px);
+using mouse_wheel_fn_t = void (*)(void* handle, int32_t delta_y);
 using key_fn_t = void (*)(void* handle, int32_t key_code);
 using save_before_exit_fn_t = void (*)(void* handle);
 using destroy_fn_t = void (*)(void* handle);
@@ -48,6 +50,8 @@ struct Api {
     resize_fn_t resize = nullptr;
     set_surface_fn_t set_surface = nullptr;
     touch_fn_t touch = nullptr;
+    mouse_button_fn_t mouse_button = nullptr;
+    mouse_wheel_fn_t mouse_wheel = nullptr;
     key_fn_t key_down = nullptr;
     key_fn_t key_up = nullptr;
     save_before_exit_fn_t save_before_exit = nullptr;
@@ -99,6 +103,8 @@ static void load_api_or_log() {
         g_api.resize = reinterpret_cast<resize_fn_t>(load_symbol("siglus_android_resize"));
         g_api.set_surface = reinterpret_cast<set_surface_fn_t>(load_symbol("siglus_android_set_surface"));
         g_api.touch = reinterpret_cast<touch_fn_t>(load_symbol("siglus_android_touch"));
+        g_api.mouse_button = reinterpret_cast<mouse_button_fn_t>(load_symbol("siglus_android_mouse_button"));
+        g_api.mouse_wheel = reinterpret_cast<mouse_wheel_fn_t>(load_symbol("siglus_android_mouse_wheel"));
         g_api.key_down = reinterpret_cast<key_fn_t>(load_symbol("siglus_android_key_down"));
         g_api.key_up = reinterpret_cast<key_fn_t>(load_symbol("siglus_android_key_up"));
         g_api.save_before_exit = reinterpret_cast<save_before_exit_fn_t>(load_symbol("siglus_android_save_before_exit"));
@@ -482,6 +488,28 @@ Java_com_chino_siglus_NativeSiglus_touch(JNIEnv*, jclass, jlong handle, jint pha
     }
     g_api.touch(reinterpret_cast<void*>(handle), static_cast<int32_t>(phase),
                 static_cast<double>(x_px), static_cast<double>(y_px));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_mouseButton(JNIEnv*, jclass, jlong handle, jint button, jboolean down, jdouble x_px, jdouble y_px) {
+    load_api_or_log();
+    if (!g_api.mouse_button || handle == 0) {
+        return;
+    }
+    g_api.mouse_button(reinterpret_cast<void*>(handle),
+                       static_cast<int32_t>(button),
+                       down ? 1 : 0,
+                       static_cast<double>(x_px),
+                       static_cast<double>(y_px));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_chino_siglus_NativeSiglus_mouseWheel(JNIEnv*, jclass, jlong handle, jint delta_y) {
+    load_api_or_log();
+    if (!g_api.mouse_wheel || handle == 0) {
+        return;
+    }
+    g_api.mouse_wheel(reinterpret_cast<void*>(handle), static_cast<int32_t>(delta_y));
 }
 
 extern "C" JNIEXPORT void JNICALL

@@ -328,6 +328,14 @@ pub unsafe extern "C" fn siglus_android_set_surface(
     1
 }
 
+fn viewport_px_to_vm(host: &mut SiglusHost, x_px: f64, y_px: f64) -> ((u32, u32, u32, u32), (u32, u32), f64, f64) {
+    let (vx, vy, vw, vh) = host.renderer_mut().surface_viewport();
+    let (lw, lh) = host.logical_size();
+    let vm_x = ((x_px - vx as f64) / vw.max(1) as f64 * lw as f64).clamp(0.0, lw as f64);
+    let vm_y = ((y_px - vy as f64) / vh.max(1) as f64 * lh as f64).clamp(0.0, lh as f64);
+    ((vx, vy, vw, vh), (lw, lh), vm_x, vm_y)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_android_touch(
     handle: *mut c_void,
@@ -341,10 +349,7 @@ pub unsafe extern "C" fn siglus_android_touch(
     let host = unsafe { &mut *(handle as *mut SiglusHost) };
     // Map physical SurfaceView pixels into the game's logical screen through
     // the aspect-fit viewport (VM input uses logical game-window coordinates).
-    let (vx, vy, vw, vh) = host.renderer_mut().surface_viewport();
-    let (lw, lh) = host.logical_size();
-    let vm_x = ((x_px - vx as f64) / vw.max(1) as f64 * lw as f64).clamp(0.0, lw as f64);
-    let vm_y = ((y_px - vy as f64) / vh.max(1) as f64 * lh as f64).clamp(0.0, lh as f64);
+    let ((vx, vy, vw, vh), (lw, lh), vm_x, vm_y) = viewport_px_to_vm(host, x_px, y_px);
     if sg_input_trace() {
         log::warn!(
             "[SG_INPUT_DEBUG] touch phase={} px=({:.1},{:.1}) viewport=({},{} {}x{}) logical={}x{} vm=({:.1},{:.1})",
@@ -362,6 +367,42 @@ pub unsafe extern "C" fn siglus_android_touch(
         );
     }
     host.touch(phase, vm_x, vm_y);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_mouse_button(
+    handle: *mut c_void,
+    button: i32,
+    down: i32,
+    x_px: f64,
+    y_px: f64,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let btn = match button {
+        0 => crate::runtime::input::VmMouseButton::Left,
+        1 => crate::runtime::input::VmMouseButton::Right,
+        2 => crate::runtime::input::VmMouseButton::Middle,
+        _ => return,
+    };
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    let (_, _, vm_x, vm_y) = viewport_px_to_vm(host, x_px, y_px);
+    host.mouse_move(vm_x, vm_y);
+    if down != 0 {
+        host.mouse_down(btn);
+    } else {
+        host.mouse_up(btn);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn siglus_android_mouse_wheel(handle: *mut c_void, delta_y: i32) {
+    if handle.is_null() {
+        return;
+    }
+    let host = unsafe { &mut *(handle as *mut SiglusHost) };
+    host.mouse_wheel(delta_y);
 }
 
 #[unsafe(no_mangle)]
