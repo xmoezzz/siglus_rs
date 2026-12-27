@@ -77,6 +77,7 @@ static CALLBACK: std::sync::OnceLock<Callback> = std::sync::OnceLock::new();
 /// Install the launcher's process-lifetime callback. Both UTF-16 slices are
 /// borrowed only for the call. The launcher copies them before queuing UI work.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub extern "C" fn siglus_set_achievement_callback(callback: Callback) {
     let _ = CALLBACK.set(callback);

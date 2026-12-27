@@ -29,6 +29,7 @@ kira = { version = "0.9", optional = true }
 
 [features]
 default = ["audio"]
+ffi = []
 
 # WMA audio decoding. Enabled by default for desktop builds.
 # Excluded from UEFI video-only builds.

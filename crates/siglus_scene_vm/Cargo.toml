@@ -13,6 +13,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 host-storage = ["dep:game-network", "siglus_assets/host-storage"]
 # The standalone .x viewer only needs the model parser and scene conversion.
 default = ["runtime"]
+ffi = ["engine"]
 g00 = ["dep:anyhow", "dep:image", "dep:siglus_assets"]
 runtime = ["engine", "desktop", "device-audio"]
 embedded = ["engine", "host-storage"]

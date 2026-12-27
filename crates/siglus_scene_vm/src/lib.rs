@@ -103,7 +103,7 @@ pub mod render;
 pub mod input;
 
 #[cfg(target_os = "android")]
-#[cfg(feature = "engine")]
+#[cfg(feature = "ffi")]
 pub mod android_host;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 #[cfg(feature = "desktop")]
@@ -123,16 +123,16 @@ mod desktop_viewport;
 #[cfg(feature = "engine")]
 pub mod host;
 #[cfg(target_os = "ios")]
-#[cfg(feature = "engine")]
+#[cfg(feature = "ffi")]
 pub mod ios_host;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", feature = "ffi"))]
 pub mod pump_host;
 #[cfg(target_os = "horizon")]
 #[cfg(feature = "engine")]
 pub mod switch_host;
 
-#[cfg(feature = "engine")]
+#[cfg(feature = "ffi")]
 pub mod display_ffi;
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

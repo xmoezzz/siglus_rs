@@ -55,6 +55,7 @@ pub unsafe fn render_stereo_i16(dst: *mut i16, frames: usize) {
 }
 
 /// Stable ABI used by the existing Switch shell.
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_switch_audio_render_i16(dst: *mut i16, frames: usize) {
     unsafe { render_stereo_i16(dst, frames) }

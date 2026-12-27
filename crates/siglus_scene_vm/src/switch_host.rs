@@ -57,6 +57,7 @@ fn report_switch_error(context: &str, err: &anyhow::Error) {
 
 /// Entropy hook required by rand 0.9/eluna on Horizon. It is defined once in
 /// this application root and delegates to libnx's kernel-seeded random source.
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(
     dest: *mut u8,
@@ -219,6 +220,7 @@ impl SwitchHost {
 /// C ABI used by the libnx/deko3d application shell.  The shell owns Horizon
 /// lifecycle and controller polling; this object owns the existing engine host
 /// and therefore the original VM/resource/script flow.
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_switch_engine_create(
     project_dir: *const c_char,
@@ -241,6 +243,7 @@ pub unsafe extern "C" fn siglus_switch_engine_create(
     }
 }
 
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_switch_engine_step(host: *mut SwitchHost, dt_ms: u32) -> bool {
     let Some(host) = (unsafe { host.as_mut() }) else {
@@ -255,6 +258,7 @@ pub unsafe extern "C" fn siglus_switch_engine_step(host: *mut SwitchHost, dt_ms:
     }
 }
 
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_switch_engine_gamepad(
     host: *mut SwitchHost,
@@ -266,6 +270,7 @@ pub unsafe extern "C" fn siglus_switch_engine_gamepad(
     }
 }
 
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_switch_engine_move_pointer(
     host: *mut SwitchHost,
@@ -281,6 +286,7 @@ pub unsafe extern "C" fn siglus_switch_engine_move_pointer(
 /// Touch phases match the host's existing platform-neutral convention:
 /// 0=begin, 1=move, 2=end. libnx performs sampling; the shared host performs
 /// the mouse/script translation so touch scripts behave the same as desktop.
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_switch_engine_touch(
     host: *mut SwitchHost,
@@ -293,6 +299,7 @@ pub unsafe extern "C" fn siglus_switch_engine_touch(
     }
 }
 
+#[cfg(feature = "ffi")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn siglus_switch_engine_destroy(host: *mut SwitchHost) {
     if !host.is_null() {

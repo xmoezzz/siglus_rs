@@ -53,7 +53,7 @@ SHADERS := $(foreach n,$(SHADER_NAMES),$(ROMFS)/shaders/$(n)_vsh.dksh $(ROMFS)/s
 all: $(TARGET).nro $(TARGET).nso
 
 rust: $(LIBC_DIR)/.patched
-	cd ../../.. && RUSTFLAGS='--cfg getrandom_backend="custom"' rustup run nightly-2026-01-20 cargo build $(RUST_PATCHES) -p siglus_scene_vm --no-default-features --features engine --lib --release --target platform/switch/rust/aarch64-switch.json -Zbuild-std=std,panic_abort
+	cd ../../.. && RUSTFLAGS='--cfg getrandom_backend="custom"' rustup run nightly-2026-01-20 cargo build $(RUST_PATCHES) -p siglus_scene_vm --no-default-features --features ffi --lib --release --target platform/switch/rust/aarch64-switch.json -Zbuild-std=std,panic_abort
 
 $(BUILD) $(ROMFS)/shaders:
 	mkdir -p $@
