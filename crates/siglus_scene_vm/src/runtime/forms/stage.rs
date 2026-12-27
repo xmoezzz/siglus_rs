@@ -14449,6 +14449,19 @@ fn mwnd_clear_indent_state(m: &mut MwndState) {
     m.indent = false;
 }
 
+/// Refresh the per-glyph `appeared` flags from the current reveal count.
+///
+/// Mirrors `C_elm_mwnd_msg::disp_one_moji()`: the next body glyph becomes
+/// visible, and any ruby glyph attached to it becomes visible at the same
+/// time.  A ruby glyph shares the reveal index of the body glyph it annotates,
+/// so it must not bypass that order — forcing ruby on would paint all furigana
+/// before the text it belongs to has been typed.
+pub(crate) fn refresh_mwnd_glyph_appearance(glyphs: &mut [MwndGlyphState], visible: usize) {
+    for glyph in glyphs {
+        glyph.appeared = glyph.reveal_index <= visible;
+    }
+}
+
 fn mwnd_append_glyph(
     ctx: &CommandContext,
     m: &mut MwndState,
@@ -16623,5 +16636,54 @@ pub fn dispatch(ctx: &mut CommandContext, args: &[Value]) -> Result<bool> {
             }
             Ok(true)
         }
+    }
+}
+
+#[cfg(test)]
+mod mwnd_reveal_tests {
+    use super::*;
+
+    fn glyph(reveal_index: usize, ruby: bool) -> MwndGlyphState {
+        MwndGlyphState {
+            reveal_index,
+            ruby,
+            ..MwndGlyphState::default()
+        }
+    }
+
+    #[test]
+    fn ruby_appears_with_the_body_glyph_it_annotates() {
+        // C_elm_mwnd_msg::disp_one_moji() reveals the next body glyph and then
+        // the ruby glyphs attached to it, so furigana must not pre-reveal.
+        let mut glyphs = vec![glyph(1, false), glyph(1, true), glyph(2, false)];
+
+        refresh_mwnd_glyph_appearance(&mut glyphs, 0);
+        assert!(!glyphs[0].appeared);
+        assert!(!glyphs[1].appeared, "ruby must not appear before the body");
+        assert!(!glyphs[2].appeared);
+
+        refresh_mwnd_glyph_appearance(&mut glyphs, 1);
+        assert!(glyphs[0].appeared);
+        assert!(glyphs[1].appeared, "ruby follows body #1");
+        assert!(!glyphs[2].appeared);
+
+        refresh_mwnd_glyph_appearance(&mut glyphs, 2);
+        assert!(glyphs[2].appeared);
+    }
+
+    #[test]
+    fn ruby_spanning_several_glyphs_appears_with_the_last_body_glyph() {
+        // C_elm_mwnd_msg::end_ruby() appends the ruby glyphs after the body
+        // run, so a ruby over body #1..#2 appears together with body #2.
+        let mut glyphs = vec![glyph(1, false), glyph(2, false), glyph(2, true)];
+
+        refresh_mwnd_glyph_appearance(&mut glyphs, 1);
+        assert!(glyphs[0].appeared);
+        assert!(!glyphs[1].appeared);
+        assert!(!glyphs[2].appeared, "ruby must wait for the full run");
+
+        refresh_mwnd_glyph_appearance(&mut glyphs, 2);
+        assert!(glyphs[1].appeared);
+        assert!(glyphs[2].appeared);
     }
 }
