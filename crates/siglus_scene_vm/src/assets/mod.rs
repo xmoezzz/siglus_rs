@@ -1,8 +1,8 @@
 pub mod g00;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "engine")]
 use anyhow::{Context, Result, bail};
-#[cfg(feature = "runtime")]
+#[cfg(feature = "engine")]
 use std::path::Path;
 
 /// A decoded RGBA image.
@@ -19,7 +19,7 @@ pub struct RgbaImage {
     pub rgba: Vec<u8>,
 }
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "engine")]
 /// Load an image from disk.
 ///
 /// Supported:

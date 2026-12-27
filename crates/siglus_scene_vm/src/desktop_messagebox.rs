@@ -448,7 +448,7 @@ impl DesktopMessageBoxWindow {
             }
         }
 
-        let frame = match self.renderer.surface.get_current_texture() {
+        let frame = match self.renderer.surface.as_ref().expect("desktop surface").get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {

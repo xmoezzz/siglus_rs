@@ -1576,6 +1576,12 @@ pub fn apply_config_dialog_state(
 }
 
 pub fn write_config_save(ctx: &CommandContext) {
+    if let Err(err) = try_write_config_save(ctx) {
+        log::error!("[SG_SAVE] failed to write config.sav: {err:#}");
+    }
+}
+
+fn try_write_config_save(ctx: &CommandContext) -> Result<()> {
     let cfg = config_state_for_save(ctx);
     let mut stream = original_save::OriginalStreamWriter::new();
     stream.push_i32(cfg.screen_size_mode as i32);
@@ -1663,10 +1669,7 @@ pub fn write_config_save(ctx: &CommandContext) {
     stream.push_bool(cfg.joypad_swap_ab);
     stream.push_bool(cfg.joypad_swap_xy);
 
-    if let Err(err) = original_save::write_config_save_file(&ctx.project_dir, &stream.into_inner())
-    {
-        log::error!("[SG_SAVE] failed to write config.sav: {err:#}");
-    }
+    original_save::write_config_save_file(&ctx.project_dir, &stream.into_inner())
 }
 
 fn load_config_save(ctx: &mut CommandContext) -> Result<()> {
@@ -1768,7 +1771,13 @@ pub fn global_save_fingerprint(ctx: &CommandContext) -> u64 {
 }
 
 pub fn write_global_save(ctx: &CommandContext) {
-    write_config_save(ctx);
+    if let Err(err) = try_write_global_save(ctx) {
+        log::error!("[SG_SAVE] failed to persist game data: {err:#}");
+    }
+}
+
+pub(crate) fn try_write_global_save(ctx: &CommandContext) -> Result<()> {
+    let config = try_write_config_save(ctx);
     let mut stream = original_save::OriginalStreamWriter::new();
     stream.push_i64(ctx.globals.syscom.total_play_time);
 
@@ -1894,12 +1903,10 @@ pub fn write_global_save(ctx: &CommandContext) {
     }
 
     let payload = stream.into_inner();
-    if let Err(err) = original_save::write_global_save_file(&ctx.project_dir, &payload) {
-        eprintln!("[SG_SAVE] failed to write global.sav: {err:#}");
-    }
-    if let Err(err) = write_read_flags(ctx) {
-        eprintln!("[SG_SAVE] failed to write read.sav: {err:#}");
-    }
+    // Attempt every native file even when an earlier write failed.
+    let global = original_save::write_global_save_file(&ctx.project_dir, &payload);
+    let read = write_read_flags(ctx);
+    config.and(global).and(read)
 }
 
 pub fn load_global_save(ctx: &mut CommandContext) -> Result<()> {

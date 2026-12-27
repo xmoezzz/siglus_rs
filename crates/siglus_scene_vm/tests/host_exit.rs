@@ -1,3 +1,4 @@
+#![cfg(feature = "desktop")]
 //! Game-initiated exit through the embedded host, using generated public scenes only.
 #![cfg(any(target_os = "windows", target_os = "linux"))]
 

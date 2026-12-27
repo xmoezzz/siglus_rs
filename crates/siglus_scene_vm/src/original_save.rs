@@ -1002,7 +1002,7 @@ impl<'a> OriginalStreamReader<'a> {
 }
 
 pub fn save_dir(project_dir: &Path) -> PathBuf {
-    #[cfg(any(feature="nfs",feature="smb"))]
+    #[cfg(any(feature="nfs",feature="smb", feature = "host-storage"))]
     if let Ok(Some(user))=game_network::fs::user_root(project_dir) {return user;}
     #[cfg(target_os = "horizon")]
     {

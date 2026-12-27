@@ -636,6 +636,20 @@ impl FontCache {
         false
     }
 
+    /// Keep the supplied face alive through FontArc without leaking the backing bytes.
+    pub fn install_host_font(&mut self, bytes: Vec<u8>, index: u32) -> anyhow::Result<()> {
+        let ascent = face_em_ascent_ratio(&bytes, index);
+        let face = ab_glyph::FontVec::try_from_vec_and_index(bytes, index)
+            .map_err(|_| anyhow::anyhow!("invalid host font face {index}"))?;
+        self.resolved.clear();
+        self.font = Some(FontArc::new(face));
+        self.loaded_from = None;
+        self.loaded_face_index = index;
+        self.em_ascent_ratio = ascent;
+        self.glyph_fallbacks = Mutex::default();
+        Ok(())
+    }
+
     fn install_font_face(&mut self, path: &Path, data: &'static [u8], face_index: u32) -> bool {
         match FontRef::try_from_slice_and_index(data, face_index) {
             Ok(font) => {

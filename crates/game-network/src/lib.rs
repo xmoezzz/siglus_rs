@@ -131,6 +131,12 @@ impl Directory {
         })
     }
 
+    #[cfg(not(any(feature = "nfs", feature = "smb")))]
+    pub fn connect(_url: &str) -> anyhow::Result<Self> {
+        anyhow::bail!("network scheme unavailable; enable the matching nfs or smb feature")
+    }
+
+    #[cfg(any(feature = "nfs", feature = "smb"))]
     pub fn connect(url: &str) -> anyhow::Result<Self> {
         let (source, prefix): (Arc<dyn RemoteStorage>, String) =
             match url.split_once("://").map(|v| v.0) {

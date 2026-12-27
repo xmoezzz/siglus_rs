@@ -296,7 +296,7 @@ impl DesktopConfigWindow {
         paint_jobs: &[egui::ClippedPrimitive],
         screen_desc: &ScreenDescriptor,
     ) -> Result<()> {
-        let frame = match self.renderer.surface.get_current_texture() {
+        let frame = match self.renderer.surface.as_ref().expect("desktop surface").get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
@@ -1060,7 +1060,7 @@ mod tests {
                 ));
                 window.render().unwrap();
                 let _dialog = window.into_dialog();
-                let frame = match main_renderer.surface.get_current_texture() {
+                let frame = match main_renderer.surface.as_ref().expect("desktop surface").get_current_texture() {
                     wgpu::CurrentSurfaceTexture::Success(f)
                     | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
                     other => panic!("main surface acquire failed: {other:?}"),

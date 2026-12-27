@@ -11,26 +11,31 @@ pub use web_time::Instant;
 
 #[cfg(all(
     not(all(target_arch = "wasm32", target_os = "unknown")),
-    not(feature = "virtual-clock")
+    not(any(feature = "virtual-clock", feature = "embedded"))
 ))]
 pub use std::time::Instant;
 
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "virtual-clock", feature = "embedded")))]
+pub use virtual_clock::Instant;
 #[cfg(feature = "virtual-clock")]
-pub use virtual_clock::{Instant, advance_virtual_clock};
+pub use virtual_clock::advance_virtual_clock;
 
 /// A monotonic clock that only moves when told to, with the parts of
 /// `std::time::Instant`'s API the engine uses: VM replays then run the same
 /// on every machine and at any speed.
-#[cfg(feature = "virtual-clock")]
+#[cfg(any(feature = "virtual-clock", feature = "embedded"))]
 mod virtual_clock {
     use std::ops::{Add, AddAssign, Sub, SubAssign};
+    #[cfg(feature = "virtual-clock")]
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     /// Nanoseconds since the virtual epoch; starts at one day so that
     /// subtracting small durations from `now()` stays valid.
+    #[cfg(feature = "virtual-clock")]
     static NOW_NS: AtomicU64 = AtomicU64::new(86_400_000_000_000);
 
+    #[cfg(feature = "virtual-clock")]
     pub fn advance_virtual_clock(by: Duration) {
         NOW_NS.fetch_add(by.as_nanos() as u64, Ordering::SeqCst);
     }
@@ -40,7 +45,18 @@ mod virtual_clock {
 
     impl Instant {
         pub fn now() -> Self {
-            Self(NOW_NS.load(Ordering::SeqCst))
+            #[cfg(feature = "embedded")]
+            if let Some(time) = super::HOST_MS.get() {
+                return Self(86_400_000_000_000 + time * 1_000_000);
+            }
+            #[cfg(feature = "virtual-clock")]
+            return Self(NOW_NS.load(Ordering::SeqCst));
+            #[cfg(not(feature = "virtual-clock"))]
+            {
+                static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                let elapsed = EPOCH.get_or_init(std::time::Instant::now).elapsed();
+                Self(86_400_000_000_000 + elapsed.as_nanos() as u64)
+            }
         }
 
         pub fn elapsed(&self) -> Duration {
@@ -180,4 +196,26 @@ pub fn local_log_timestamp() -> String {
         minute = t.minute,
         second = t.second,
     )
+}
+
+// Scope the host clock to this call. Other sessions and the desktop player
+// can share the same thread without observing a different game's time.
+#[cfg(feature = "embedded")]
+thread_local! {
+    static HOST_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "embedded")]
+pub(crate) struct ClockScope(Option<u64>);
+
+#[cfg(feature = "embedded")]
+pub(crate) fn enter_host(time: Option<u64>) -> ClockScope {
+    ClockScope(HOST_MS.replace(time))
+}
+
+#[cfg(feature = "embedded")]
+impl Drop for ClockScope {
+    fn drop(&mut self) {
+        HOST_MS.set(self.0);
+    }
 }

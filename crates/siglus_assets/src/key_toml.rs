@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use crate::angou::{self, AngouStepKind};
 
 fn find_case_insensitive_child(parent: &Path, name: &str) -> Result<Option<PathBuf>> {
-    #[cfg(any(feature="nfs",feature="smb"))]
+    #[cfg(any(feature="nfs",feature="smb", feature = "host-storage"))]
     if game_network::fs::is_remote(parent) {
         let path=parent.join(name);
         return match game_network::fs::metadata(&path) {
@@ -91,7 +91,7 @@ pub fn load_emote_key_from_file(path: &Path) -> Result<Option<u32>> {
 }
 
 fn read_key_toml_text(path: &Path) -> Result<String> {
-    #[cfg(any(feature="nfs",feature="smb"))]
+    #[cfg(any(feature="nfs",feature="smb", feature = "host-storage"))]
     if game_network::fs::is_remote(path) {return Ok(game_network::fs::read_to_string(path)?);}
     #[cfg(target_os = "horizon")]
     {
