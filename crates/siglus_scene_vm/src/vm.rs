@@ -10329,7 +10329,7 @@ impl<'a> SceneVm<'a> {
         } else {
             m.filter_margin.unwrap_or((0, 0, 0, 0))
         };
-        let (a, r, g, b) = if name_waku {
+        let (r, g, b, a) = if name_waku {
             m.name_filter_color.unwrap_or((0, 0, 0, 0))
         } else {
             m.filter_color.unwrap_or((0, 0, 0, 0))
@@ -10398,7 +10398,7 @@ impl<'a> SceneVm<'a> {
             m.name_waku_file = waku_file;
             m.name_filter_file = filter_file;
             m.name_filter_margin = Some(margin);
-            m.name_filter_color = Some((color[3], color[2], color[1], color[0]));
+            m.name_filter_color = Some((color[2], color[1], color[0], color[3]));
             m.name_filter_config_color = filter_config_color;
             m.name_filter_config_tr = filter_config_tr;
         } else {
@@ -10406,7 +10406,7 @@ impl<'a> SceneVm<'a> {
             m.waku_file = waku_file;
             m.filter_file = filter_file;
             m.filter_margin = Some(margin);
-            m.filter_color = Some((color[3], color[2], color[1], color[0]));
+            m.filter_color = Some((color[2], color[1], color[0], color[3]));
             m.filter_config_color = filter_config_color;
             m.filter_config_tr = filter_config_tr;
             m.key_icon_mode = key_mode;
@@ -17141,6 +17141,11 @@ mod command_dispatch_tests {
         vm.write_cpp_mwnd_waku(&mut w, &m, false);
         vm.write_cpp_mwnd_waku(&mut w, &m, true);
         let data = w.into_inner();
+        // Verify C_argb on-disk byte order [b, g, r, a] for filter_color=(1, 2, 3, 4).
+        assert!(
+            data.windows(4).any(|bytes| bytes == [3, 2, 1, 4]),
+            "mwnd_waku C_argb must serialize (R,G,B,A)=(1,2,3,4) as [B,G,R,A]=[3,2,1,4]"
+        );
         let mut rd = crate::original_save::OriginalStreamReader::new(&data);
         let mut restored = runtime::globals::MwndState::default();
         SceneVm::read_cpp_mwnd_waku(&mut rd, &mut restored, false).expect("read message waku");

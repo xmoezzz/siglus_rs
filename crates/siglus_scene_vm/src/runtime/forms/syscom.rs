@@ -1378,6 +1378,17 @@ pub fn config_state_for_save(
     cfg
 }
 
+pub fn init_config_defaults(ctx: &mut CommandContext) {
+    ctx.globals.syscom.original_config = original_config_defaults(ctx);
+    apply_original_config_to_runtime(ctx);
+    let play_silent = gameexe_bool_or(ctx, "CONFIG.PLAY_SILENT_SOUND.ONOFF", false);
+    cfg_set_int(
+        &mut ctx.globals.syscom,
+        GET_PLAY_SILENT_SOUND_ONOFF,
+        if play_silent { 1 } else { 0 },
+    );
+}
+
 fn apply_original_config_to_runtime(ctx: &mut CommandContext) {
     let cfg = ctx.globals.syscom.original_config.clone();
     cfg_set_int(
@@ -5534,14 +5545,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         SET_WINDOW_MODE_SIZE => request_window_size(&mut ctx.globals.syscom, p_i64(params, 0)),
         SET_WINDOW_MODE_SIZE_DEFAULT => {
-            let value = ctx
-                .globals
-                .syscom
-                .original_config
-                .screen_size_scale
-                .0
-                .max(1);
-            request_window_size(&mut ctx.globals.syscom, value);
+            request_window_size(&mut ctx.globals.syscom, 100);
         }
         GET_WINDOW_MODE_SIZE => {
             let v = cfg_get_int(&ctx.globals.syscom, GET_WINDOW_MODE_SIZE, 100);
@@ -6058,22 +6062,22 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         SET_FILTER_COLOR_R => cfg_set_int(
             &mut ctx.globals.syscom,
             GET_FILTER_COLOR_R,
-            p_i64(params, 0),
+            p_i64(params, 0).clamp(0, 255),
         ),
         SET_FILTER_COLOR_G => cfg_set_int(
             &mut ctx.globals.syscom,
             GET_FILTER_COLOR_G,
-            p_i64(params, 0),
+            p_i64(params, 0).clamp(0, 255),
         ),
         SET_FILTER_COLOR_B => cfg_set_int(
             &mut ctx.globals.syscom,
             GET_FILTER_COLOR_B,
-            p_i64(params, 0),
+            p_i64(params, 0).clamp(0, 255),
         ),
         SET_FILTER_COLOR_A => cfg_set_int(
             &mut ctx.globals.syscom,
             GET_FILTER_COLOR_A,
-            p_i64(params, 0),
+            p_i64(params, 0).clamp(0, 255),
         ),
         SET_FILTER_COLOR_R_DEFAULT => {
             let (r, _, _, _) = config_filter_color_default(ctx);
@@ -6218,13 +6222,18 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(v));
             return Ok(true);
         }
-        SET_NO_WIPE_ANIME_ONOFF => cfg_set_int(
-            &mut ctx.globals.syscom,
-            GET_NO_WIPE_ANIME_ONOFF,
-            if p_bool(params, 0) { 1 } else { 0 },
-        ),
+        SET_NO_WIPE_ANIME_ONOFF => {
+            let value = p_bool(params, 0);
+            ctx.globals.syscom.original_config.no_wipe_anime_flag = value;
+            cfg_set_int(
+                &mut ctx.globals.syscom,
+                GET_NO_WIPE_ANIME_ONOFF,
+                if value { 1 } else { 0 },
+            );
+        }
         SET_NO_WIPE_ANIME_ONOFF_DEFAULT => {
             let value = gameexe_bool_or(ctx, "CONFIG.NO_WIPE_ANIME.ONOFF", false);
+            ctx.globals.syscom.original_config.no_wipe_anime_flag = value;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_NO_WIPE_ANIME_ONOFF,
@@ -6236,13 +6245,18 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(v));
             return Ok(true);
         }
-        SET_SKIP_WIPE_ANIME_ONOFF => cfg_set_int(
-            &mut ctx.globals.syscom,
-            GET_SKIP_WIPE_ANIME_ONOFF,
-            if p_bool(params, 0) { 1 } else { 0 },
-        ),
+        SET_SKIP_WIPE_ANIME_ONOFF => {
+            let value = p_bool(params, 0);
+            ctx.globals.syscom.original_config.skip_wipe_anime_flag = value;
+            cfg_set_int(
+                &mut ctx.globals.syscom,
+                GET_SKIP_WIPE_ANIME_ONOFF,
+                if value { 1 } else { 0 },
+            );
+        }
         SET_SKIP_WIPE_ANIME_ONOFF_DEFAULT => {
             let value = gameexe_bool_or(ctx, "CONFIG.SKIP_WIPE_ANIME.ONOFF", true);
+            ctx.globals.syscom.original_config.skip_wipe_anime_flag = value;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_SKIP_WIPE_ANIME_ONOFF,
@@ -6332,7 +6346,12 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             if p_bool(params, 0) { 1 } else { 0 },
         ),
         SET_PLAY_SILENT_SOUND_ONOFF_DEFAULT => {
-            cfg_set_int(&mut ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0)
+            let value = gameexe_bool_or(ctx, "CONFIG.PLAY_SILENT_SOUND.ONOFF", false);
+            cfg_set_int(
+                &mut ctx.globals.syscom,
+                GET_PLAY_SILENT_SOUND_ONOFF,
+                if value { 1 } else { 0 },
+            );
         }
         GET_PLAY_SILENT_SOUND_ONOFF => {
             let v = cfg_get_int(&ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0);

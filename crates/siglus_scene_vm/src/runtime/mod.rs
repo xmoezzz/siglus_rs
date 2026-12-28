@@ -610,6 +610,9 @@ pub struct CommandContext {
     msg_back_pressed: Option<ui::MsgBackHitAction>,
     stage_button_focus: Option<button_navigation::StageButton>,
     suppress_next_right_syscom_open: bool,
+    hide_mwnd_dismiss_armed: Option<input::VmMouseButton>,
+    swallow_next_key_up: Option<input::VmKey>,
+    swallow_next_mouse_up: Option<input::VmMouseButton>,
 }
 
 /// Convert a high-resolution wall-clock interval into the integer-millisecond
@@ -1758,6 +1761,9 @@ impl CommandContext {
             msg_back_pressed: None,
             stage_button_focus: None,
             suppress_next_right_syscom_open: false,
+            hide_mwnd_dismiss_armed: None,
+            swallow_next_key_up: None,
+            swallow_next_mouse_up: None,
         };
         ctx.set_active_append(initial_append.dir, initial_append.name);
         ctx.apply_gameexe_runtime_defaults();
@@ -1909,6 +1915,7 @@ impl CommandContext {
 
     fn apply_gameexe_runtime_defaults(&mut self) {
         forms::syscom::init_menu_flags(self);
+        forms::syscom::init_config_defaults(self);
         self.tables.object_display = forms::stage::object_display_defaults(self);
         self.tables.input_scenes = input_scenes::load(self.tables.gameexe.as_ref());
         self.tables.quick_slot_count = forms::syscom::configured_save_count(self, true);
@@ -4008,6 +4015,12 @@ impl CommandContext {
             return;
         }
         self.input.on_key_up(k);
+        if self.swallow_next_key_up == Some(k) {
+            self.swallow_next_key_up = None;
+            self.input.use_current();
+            self.script_input.use_current();
+            return;
+        }
         if self.globals.syscom.msg_back_open
             && let Some(vk @ (0x0d | 0x58)) = input::vmkey_to_vk_code(k)
         {
@@ -4029,6 +4042,9 @@ impl CommandContext {
             )
         {
             self.globals.syscom.hide_mwnd.onoff = false;
+            self.hide_mwnd_dismiss_armed = None;
+            self.input.use_current();
+            self.script_input.use_current();
             return;
         }
         if let Some(vk) = input::vmkey_to_vk_code(k) {
@@ -4163,6 +4179,7 @@ impl CommandContext {
     fn dialogue_owns_wheel(&self) -> bool {
         !self.excall_state.ex_call_flag
             && !self.globals.syscom.menu_open
+            && !self.globals.syscom.hide_mwnd.onoff
             && self.globals.system.messagebox_modal.is_none()
             && !self.wait.button_selection_waiting()
             && (self.wait.message_key_waiting() || self.wait.message_reveal_waiting())
@@ -4269,6 +4286,12 @@ impl CommandContext {
         if self.globals.syscom.msg_back_open {
             self.input.on_mouse_down(b);
             self.handle_msg_back_mouse_down(b);
+            return;
+        }
+        if self.globals.syscom.hide_mwnd.onoff {
+            if matches!(b, input::VmMouseButton::Left | input::VmMouseButton::Right) {
+                self.hide_mwnd_dismiss_armed = Some(b);
+            }
             return;
         }
         self.cancel_pending_editbox_composition();
@@ -4384,10 +4407,26 @@ impl CommandContext {
             );
         }
         self.input.on_mouse_up(b);
+        if self.swallow_next_mouse_up == Some(b) {
+            self.swallow_next_mouse_up = None;
+            self.input.use_current();
+            self.script_input.use_current();
+            return;
+        }
         if self.finish_editbox_mouse_up(b) {
             return;
         }
         if self.handle_msg_back_mouse_up(b) {
+            return;
+        }
+        if self.hide_mwnd_dismiss_armed == Some(b)
+            || (self.globals.syscom.hide_mwnd.onoff
+                && matches!(b, input::VmMouseButton::Left | input::VmMouseButton::Right))
+        {
+            self.hide_mwnd_dismiss_armed = None;
+            self.globals.syscom.hide_mwnd.onoff = false;
+            self.input.use_current();
+            self.script_input.use_current();
             return;
         }
         if self.selbtn_input_enabled() && self.handle_selbtn_mouse_up(b) {
@@ -5551,6 +5590,7 @@ impl CommandContext {
             _ => {}
         }
         if let Some(value) = finish_value {
+            self.swallow_next_key_up = Some(k);
             self.finish_system_messagebox(value);
         }
         true
@@ -5592,10 +5632,12 @@ impl CommandContext {
                 });
                 modal.cursor = idx;
                 let value = modal.selected_value();
+                self.swallow_next_mouse_up = Some(b);
                 self.finish_system_messagebox(value);
             }
             input::VmMouseButton::Right => {
                 let value = modal.cancel_value();
+                self.swallow_next_mouse_up = Some(b);
                 self.finish_system_messagebox(value);
             }
             _ => {}
@@ -6523,6 +6565,7 @@ impl CommandContext {
                 }
             }
             input::VmKey::Escape | input::VmKey::Space => {
+                self.swallow_next_key_up = Some(k);
                 self.close_msg_back_proc();
             }
             input::VmKey::ArrowUp | input::VmKey::ArrowLeft => self.msg_back_target_up(),
@@ -7748,6 +7791,7 @@ impl CommandContext {
                     .get(idx)
                     .is_some_and(Self::selbtn_choice_selectable)
                 {
+                    self.swallow_next_key_up = Some(k);
                     self.finish_selbtn(idx as i64);
                 }
                 true
@@ -19078,6 +19122,64 @@ mod load_message_window_tests {
         ctx.begin_runtime_load_apply();
         assert!(!ctx.globals.syscom.hide_mwnd.onoff);
         assert!(!ctx.globals.syscom.hide_mwnd.enable);
+    }
+
+    #[test]
+    fn clicking_while_mwnd_is_hidden_restores_window_without_advancing_dialogue() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-hide-mwnd-click"));
+        ctx.globals.script.skip_trigger = true;
+        ctx.ui.set_message("Hidden line".to_string());
+        ctx.ui.reveal_message_now();
+        ctx.wait.wait_key();
+        ctx.globals.syscom.hide_mwnd.onoff = true;
+
+        assert!(!ctx.dialogue_owns_wheel());
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.hide_mwnd.onoff);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+
+        assert!(!ctx.globals.syscom.hide_mwnd.onoff);
+        assert!(
+            ctx.wait.waiting_for_key(),
+            "dismissing hide_mwnd must not advance underlying dialogue"
+        );
+    }
+
+    #[test]
+    fn closing_backlog_with_space_swallows_release_without_advancing_dialogue() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-msgbk-space"));
+        ctx.globals.script.skip_trigger = true;
+        ctx.ui.set_message("Current line".to_string());
+        ctx.ui.reveal_message_now();
+        ctx.wait.wait_key();
+        ctx.globals.syscom.msg_back_open = true;
+
+        ctx.on_key_down(input::VmKey::Space);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        ctx.on_key_up(input::VmKey::Space);
+        assert!(
+            ctx.wait.waiting_for_key(),
+            "releasing Space after closing backlog must not advance dialogue"
+        );
+    }
+
+    #[test]
+    fn syscom_wipe_anime_toggles_update_original_config_immediately() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-wipe-anime-toggle"));
+        let form_id = ctx.ids.form_global_syscom;
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![63, forms::codes::syscom_op::SET_NO_WIPE_ANIME_ONOFF],
+            ..Default::default()
+        });
+        assert!(forms::syscom::dispatch(&mut ctx, form_id, &[Value::Int(1)]).unwrap());
+        assert!(ctx.globals.syscom.original_config.no_wipe_anime_flag);
+
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![63, forms::codes::syscom_op::SET_SKIP_WIPE_ANIME_ONOFF],
+            ..Default::default()
+        });
+        assert!(forms::syscom::dispatch(&mut ctx, form_id, &[Value::Int(0)]).unwrap());
+        assert!(!ctx.globals.syscom.original_config.skip_wipe_anime_flag);
     }
 }
 

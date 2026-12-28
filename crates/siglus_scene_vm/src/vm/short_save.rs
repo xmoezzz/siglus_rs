@@ -433,13 +433,13 @@ impl<'a> SceneVm<'a> {
         if name_waku {
             m.name_waku_no = (template_no >= 0).then_some(template_no);
             m.name_filter_margin = Some(margin);
-            m.name_filter_color = Some((color[3], color[2], color[1], color[0]));
+            m.name_filter_color = Some((color[2], color[1], color[0], color[3]));
             m.name_filter_config_color = filter_config_color;
             m.name_filter_config_tr = filter_config_tr;
         } else {
             m.msg_waku_no = Some(template_no);
             m.filter_margin = Some(margin);
-            m.filter_color = Some((color[3], color[2], color[1], color[0]));
+            m.filter_color = Some((color[2], color[1], color[0], color[3]));
             m.filter_config_color = filter_config_color;
             m.filter_config_tr = filter_config_tr;
             m.key_icon_mode = key_mode;
