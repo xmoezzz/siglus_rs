@@ -1301,7 +1301,7 @@ pub fn config_state_for_save(
     cfg.font_shadow = cfg_get_int(&ctx.globals.syscom, GET_FONT_DECORATION, cfg.font_shadow);
 
     cfg.message_speed = cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_SPEED, cfg.message_speed);
-    cfg.message_speed_nowait = ctx.globals.script.msg_nowait;
+    cfg.message_speed_nowait = ctx.globals.syscom.message_speed_nowait();
     cfg.auto_mode_onoff = ctx.globals.syscom.auto_mode.onoff;
     cfg.auto_mode_moji_wait = ctx.globals.syscom.auto_mode_moji_wait();
     cfg.auto_mode_min_wait = ctx.globals.syscom.auto_mode_min_wait();
@@ -1483,7 +1483,6 @@ fn apply_original_config_to_runtime(ctx: &mut CommandContext) {
         GET_MESSAGE_NOWAIT,
         if cfg.message_speed_nowait { 1 } else { 0 },
     );
-    ctx.globals.script.msg_nowait = cfg.message_speed_nowait;
     ctx.globals.syscom.auto_mode.onoff = cfg.auto_mode_onoff;
     let defaults = crate::runtime::globals::OriginalConfigRuntimeState::default();
     let auto_mode_moji_wait = if cfg.auto_mode_moji_wait < 0 {
@@ -3129,8 +3128,7 @@ fn open_config_volume_fallback(ctx: &mut CommandContext, sound_type: usize) {
 
 fn open_config_message_fallback(ctx: &mut CommandContext) {
     let speed = cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_SPEED, 20).clamp(0, 100);
-    let nowait = ctx.globals.script.msg_nowait
-        || cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_NOWAIT, 0) != 0;
+    let nowait = ctx.globals.syscom.message_speed_nowait();
     request_fallback_dialog(
         ctx,
         SyscomFallbackDialogKind::ConfigMessage,
@@ -3569,9 +3567,7 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
                 open_config_message_fallback(ctx);
             }
             1 => {
-                let next = !(ctx.globals.script.msg_nowait
-                    || cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_NOWAIT, 0) != 0);
-                ctx.globals.script.msg_nowait = next;
+                let next = !ctx.globals.syscom.message_speed_nowait();
                 cfg_set_int(
                     &mut ctx.globals.syscom,
                     GET_MESSAGE_NOWAIT,
@@ -5974,7 +5970,6 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         SET_MESSAGE_NOWAIT => {
             let v = p_bool(params, 0);
-            ctx.globals.script.msg_nowait = v;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_MESSAGE_NOWAIT,
@@ -5983,7 +5978,6 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         SET_MESSAGE_NOWAIT_DEFAULT => {
             let value = gameexe_bool_or(ctx, "CONFIG.MESSAGE_SPEED_NOWAIT.ONOFF", false);
-            ctx.globals.script.msg_nowait = value;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_MESSAGE_NOWAIT,
@@ -5991,10 +5985,10 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             );
         }
         GET_MESSAGE_NOWAIT => {
-            let v = if ctx.globals.script.msg_nowait {
+            let v = if ctx.globals.syscom.message_speed_nowait() {
                 1
             } else {
-                cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_NOWAIT, 0)
+                0
             };
             ctx.push(Value::Int(v));
             return Ok(true);
@@ -7089,6 +7083,44 @@ mod global_save_init_tests {
         load_config_save(&mut zero_ctx).expect("load zero config.sav");
         assert_eq!(zero_ctx.globals.syscom.auto_mode_moji_wait(), 0);
         assert_eq!(zero_ctx.globals.syscom.auto_mode_min_wait(), 0);
+
+        let _ = fs::remove_dir_all(project_dir);
+    }
+
+    #[test]
+    fn message_nowait_config_is_decoupled_from_script_flag_and_does_not_auto_advance() {
+        let project_dir = test_project_dir();
+        fs::create_dir_all(&project_dir).expect("test project dir");
+        let mut ctx = CommandContext::new(project_dir.clone());
+
+        // Enabling Config "instant display" must not set script.msg_nowait or skip message wait.
+        ctx.vm_call = Some(crate::runtime::VmCallMeta {
+            element: vec![63, SET_MESSAGE_NOWAIT],
+            ..Default::default()
+        });
+        assert!(dispatch(&mut ctx, 63, &[Value::Int(1)]).unwrap());
+        ctx.vm_call = None;
+        assert!(ctx.globals.syscom.message_speed_nowait());
+        assert!(!ctx.globals.script.msg_nowait);
+
+        ctx.ui.set_message("Instant display text".to_string());
+        ctx.ui.begin_wait_message();
+        assert!(
+            !ctx.ui
+                .auto_advance_due(&ctx.globals.script, &ctx.globals.syscom),
+            "SYSCOM message_speed_nowait must only reveal text immediately, not skip click wait"
+        );
+
+        // Conversely, a transient script.msg_nowait flag must not leak into config.sav.
+        ctx.vm_call = Some(crate::runtime::VmCallMeta {
+            element: vec![63, SET_MESSAGE_NOWAIT],
+            ..Default::default()
+        });
+        assert!(dispatch(&mut ctx, 63, &[Value::Int(0)]).unwrap());
+        ctx.vm_call = None;
+        ctx.globals.script.msg_nowait = true;
+        assert!(!ctx.globals.syscom.message_speed_nowait());
+        assert!(!config_state_for_save(&ctx).message_speed_nowait);
 
         let _ = fs::remove_dir_all(project_dir);
     }

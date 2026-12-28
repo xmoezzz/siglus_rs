@@ -4938,9 +4938,8 @@ fn auto_mode_timing(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) ->
 
 fn message_speed_ms(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> Option<u64> {
     const GET_MESSAGE_SPEED: i32 = crate::runtime::constants::elm_value::SYSCOM_GET_MESSAGE_SPEED;
-    const GET_MESSAGE_NOWAIT: i32 = crate::runtime::constants::elm_value::SYSCOM_GET_MESSAGE_NOWAIT;
 
-    if script.msg_nowait || *syscom.config_int.get(&GET_MESSAGE_NOWAIT).unwrap_or(&0) != 0 {
+    if script.msg_nowait || syscom.message_speed_nowait() {
         return None;
     }
     let speed = if script.msg_speed >= 0 {
