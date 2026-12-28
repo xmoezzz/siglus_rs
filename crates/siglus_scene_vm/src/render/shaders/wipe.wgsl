@@ -182,12 +182,39 @@ fn sample_mosaic(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, size: f32) -
 }
 
 fn explosion(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, center: vec2<f32>, power: f32) -> vec4<f32> {
-    var sum = vec4<f32>(0.0);
-    let delta = (center - uv) * power / 16.0;
-    for (var i = 0; i < 16; i = i + 1) {
-        sum += textureSample(tex, smp, clamp(uv + delta * f32(i), vec2<f32>(0.0), vec2<f32>(1.0)));
-    }
-    return sum / 16.0;
+    // Matches define/shader.cfx tec_tex1_explosion_blur: 10 taps along
+    // (center - uv) / max(w, h) * blur_power * blur_coeff with linearly
+    // decaying weights (0.19 .. 0.01). Negative coefficients are valid.
+    let texel = 1.0 / max(max(wipe.kind_progress.z, wipe.kind_progress.w), 1.0);
+    let step = (center - uv) * texel * power;
+    let lo = vec2<f32>(0.0);
+    let hi = vec2<f32>(1.0);
+    return
+        textureSample(tex, smp, clamp(uv, lo, hi)) * 0.19 +
+        textureSample(tex, smp, clamp(uv + step * 1.0, lo, hi)) * 0.17 +
+        textureSample(tex, smp, clamp(uv + step * 2.0, lo, hi)) * 0.15 +
+        textureSample(tex, smp, clamp(uv + step * 3.0, lo, hi)) * 0.13 +
+        textureSample(tex, smp, clamp(uv + step * 4.0, lo, hi)) * 0.11 +
+        textureSample(tex, smp, clamp(uv + step * 5.0, lo, hi)) * 0.09 +
+        textureSample(tex, smp, clamp(uv + step * 6.0, lo, hi)) * 0.07 +
+        textureSample(tex, smp, clamp(uv + step * 7.0, lo, hi)) * 0.05 +
+        textureSample(tex, smp, clamp(uv + step * 8.0, lo, hi)) * 0.03 +
+        textureSample(tex, smp, clamp(uv + step * 9.0, lo, hi)) * 0.01;
+}
+
+fn explosion_cross(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, center: vec2<f32>, power: f32) -> vec4<f32> {
+    // Matches define/shader.cfx tec_tex2_explosion_blur: 5 taps at offsets
+    // 0, 2, 4, 6, 8 with weights 0.40, 0.24, 0.16, 0.14, 0.06.
+    let texel = 1.0 / max(max(wipe.kind_progress.z, wipe.kind_progress.w), 1.0);
+    let step = (center - uv) * texel * power;
+    let lo = vec2<f32>(0.0);
+    let hi = vec2<f32>(1.0);
+    return
+        textureSample(tex, smp, clamp(uv, lo, hi)) * 0.40 +
+        textureSample(tex, smp, clamp(uv + step * 2.0, lo, hi)) * 0.24 +
+        textureSample(tex, smp, clamp(uv + step * 4.0, lo, hi)) * 0.16 +
+        textureSample(tex, smp, clamp(uv + step * 6.0, lo, hi)) * 0.14 +
+        textureSample(tex, smp, clamp(uv + step * 8.0, lo, hi)) * 0.06;
 }
 
 fn raster_offset(uv: vec2<f32>, vertical: bool, fraction: f32, wave: f32, power: f32, progress: f32) -> vec2<f32> {
@@ -246,6 +273,54 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
     }
     if (kind == 1) { return current; }
     if (kind == 2) { return next; }
+
+    if (kind >= 240 && kind <= 243) {
+        let is_cross = kind == 240 || kind == 242;
+        let alpha_type = i32(select(option(0), option(2), kind <= 241));
+        let alpha_reverse = i32(select(option(1), option(3), kind <= 241)) != 0;
+        // In SiglusEngine, rp.tr is opacity (255 = opaque, 0 = transparent).
+        let tr = triangular_parameter(alpha_type, alpha_reverse, p);
+
+        let power_type = i32(select(option(2), option(4), kind <= 241));
+        let power_reverse = i32(select(option(3), option(5), kind <= 241)) != 0;
+        let power = triangular_parameter(power_type, power_reverse, p);
+        let coefficient = select(option(4), option(6), kind <= 241);
+        let blur_strength = power * coefficient;
+
+        var center = vec2<f32>(0.5);
+        if (kind <= 241) {
+            center = vec2<f32>(
+                option(0) / max(wipe.kind_progress.z, 1.0),
+                option(1) / max(wipe.kind_progress.w, 1.0),
+            );
+        } else {
+            let seed = option(15);
+            center = fract(vec2<f32>(sin(seed * 12.9898), sin(seed * 78.233)) * 43758.5453);
+        }
+
+        if (is_cross) {
+            // Types 240/242 (tec_tex2_explosion_blur): blur both FRONT
+            // (current_tex, buffer 0) and NEXT (next_tex, buffer 1) and blend
+            // via lerp(s0_blur, s1_blur, tr). With default alpha_type=0
+            // (tr: 1 -> 0), the transition runs from NEXT (old) to FRONT (new).
+            let blurred_current = explosion_cross(current_tex, current_smp, uv, center, blur_strength);
+            let blurred_next = explosion_cross(next_tex, next_smp, uv, center, blur_strength);
+            return mix(blurred_current, blurred_next, tr);
+        }
+
+        // Types 241/243 (tec_tex1_explosion_blur): option 7/5 chooses which
+        // stage is blurred (0 = old/NEXT over new/FRONT, 1 = new/FRONT over
+        // old/NEXT) with vertex alpha = tr.
+        var base_is_current = false;
+        if (kind == 241) { base_is_current = i32(option(7)) == 0; }
+        if (kind == 243) { base_is_current = i32(option(5)) == 0; }
+        if (base_is_current) {
+            let blurred = explosion(next_tex, next_smp, uv, center, blur_strength);
+            return alpha_over(current, vec4<f32>(blurred.rgb, blurred.a * tr));
+        }
+        let blurred = explosion(current_tex, current_smp, uv, center, blur_strength);
+        return alpha_over(next, vec4<f32>(blurred.rgb, blurred.a * tr));
+    }
 
     // C++ mask and raster wipes always transition from NEXT (the saved old
     // scene) to FRONT (the prepared new scene). Keep the legacy endpoint
@@ -346,45 +421,6 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
         let size = mix(max(option(0), 1.0), 1.0, p);
         let src = select(sample_mosaic(current_tex, current_smp, uv, size), sample_mosaic(next_tex, next_smp, uv, size), use_next);
         return vec4<f32>(src.rgb, src.a * select(1.0 - p, p, use_next));
-    }
-    if (kind >= 240 && kind <= 243) {
-        // C_tnm_wnd::disp_proc_wipe_for_explosion_blur_get_stage returns the
-        // stage drawn underneath. The opposite stage is the sprite processed
-        // by the explosion-blur technique.
-        var base_is_current = false;
-        if (kind == 241) { base_is_current = i32(option(7)) == 0; }
-        if (kind == 243) { base_is_current = i32(option(5)) == 0; }
-        let processed_is_next = base_is_current;
-        let base = select(next, current, base_is_current);
-        let processed = select(current, next, processed_is_next);
-
-        let alpha_type = i32(select(option(0), option(2), kind <= 241));
-        let alpha_reverse = i32(select(option(1), option(3), kind <= 241)) != 0;
-        // The C++ value is rp.tr (transparency), so convert it to visible alpha.
-        let visible_alpha = 1.0 - triangular_parameter(alpha_type, alpha_reverse, p);
-
-        let power_type = i32(select(option(2), option(4), kind <= 241));
-        let power_reverse = i32(select(option(3), option(5), kind <= 241)) != 0;
-        let power = triangular_parameter(power_type, power_reverse, p);
-        let coefficient = max(select(option(4), option(6), kind <= 241), 0.0);
-
-        var center = vec2<f32>(0.5);
-        if (kind <= 241) {
-            center = vec2<f32>(
-                option(0) / max(wipe.kind_progress.z, 1.0),
-                option(1) / max(wipe.kind_progress.w, 1.0),
-            );
-        } else {
-            let seed = option(15);
-            center = fract(vec2<f32>(sin(seed * 12.9898), sin(seed * 78.233)) * 43758.5453);
-        }
-        let blurred = select(
-            explosion(current_tex, current_smp, uv, center, power * coefficient),
-            explosion(next_tex, next_smp, uv, center, power * coefficient),
-            processed_is_next,
-        );
-        let processed_color = vec4<f32>(blurred.rgb, processed.a * visible_alpha);
-        return alpha_over(base, processed_color);
     }
     if (kind == 50) {
         // Original type 50 draws NEXT first and then draws FRONT through
