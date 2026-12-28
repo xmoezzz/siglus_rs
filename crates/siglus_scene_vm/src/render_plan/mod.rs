@@ -237,7 +237,16 @@ impl FramePlanner {
                     sprite.tonecurve_sat,
                 ]
             } else {
-                [0.0, if has_wipe_src { 1.0 } else { 0.0 }, blend_code, 0.0]
+                [
+                    if sprite.wipe_fx_mode != 0 {
+                        sprite.wipe_fx_params[3]
+                    } else {
+                        0.0
+                    },
+                    if has_wipe_src { 1.0 } else { 0.0 },
+                    blend_code,
+                    0.0,
+                ]
             };
             let effects8 = [
                 sprite.light_diffuse[0],
@@ -2782,7 +2791,7 @@ pub(crate) fn project_page_wipe_vertex(
     let aspect = (width / height.max(1.0)).max(0.000001);
     let x_scale = y_scale / aspect;
     let near = 1.0;
-    let far = 10000.0;
+    let far = (focal + width.max(height) * 2.0).max(10000.0);
     let clip_z = far / (far - near) * view_z - near * far / (far - near);
     PageWipeVertex {
         clip_position: [world_x * x_scale, position[1] * y_scale, clip_z, view_z],
@@ -2846,7 +2855,7 @@ pub(crate) fn build_page_300_draw(
     ];
     let uvs = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
     let fov = (wipe_option(&wipe.option, 1, 450) as f32 / 10.0)
-        .clamp(1.0, 179.0)
+        .clamp(0.1, 179.9)
         .to_radians();
     PageWipeDraw {
         use_current,
@@ -2863,7 +2872,7 @@ pub(crate) fn build_page_301_draws_for_stage(
 ) -> Vec<PageWipeDraw> {
     let reverse = wipe_option(&wipe.option, 0, 0) != 0;
     let fov = (wipe_option(&wipe.option, 1, 450) as f32 / 10.0)
-        .clamp(1.0, 179.0)
+        .clamp(0.1, 179.9)
         .to_radians();
     let half_width = width * 0.5;
     let half_height = height * 0.5;
@@ -2912,20 +2921,31 @@ pub(crate) fn build_page_wipe_draws(
     height: f32,
 ) -> Vec<PageWipeDraw> {
     match wipe.wipe_type {
+        // FRONT (current_tex, use_current=true) rotates in during the second half
+        // (is_front=true); NEXT (next_tex, use_current=false) rotates out during
+        // the first half (is_front=false).
         300 => vec![
-            build_page_300_draw(wipe, width, height, false, true),
-            build_page_300_draw(wipe, width, height, true, false),
+            build_page_300_draw(wipe, width, height, true, true),
+            build_page_300_draw(wipe, width, height, false, false),
         ],
         301 => {
+            // Keep (use_current, is_front) paired: NEW=(true,true), OLD=(false,false).
+            // Before progress=0.5, draw NEW underneath OLD's turning half; after 0.5,
+            // draw OLD underneath NEW's turning half.
             let front_stage_first = wipe.progress < 0.5;
-            let first_current = front_stage_first;
-            let mut out = build_page_301_draws_for_stage(wipe, width, height, first_current, true);
+            let mut out = build_page_301_draws_for_stage(
+                wipe,
+                width,
+                height,
+                front_stage_first,
+                front_stage_first,
+            );
             out.extend(build_page_301_draws_for_stage(
                 wipe,
                 width,
                 height,
-                !first_current,
-                false,
+                !front_stage_first,
+                !front_stage_first,
             ));
             out
         }
@@ -2982,4 +3002,85 @@ pub(crate) fn generated_wipe_mask(
         center_y: 0,
         rgba,
     })
+}
+
+#[cfg(test)]
+mod page_wipe_tests {
+    use super::{build_page_wipe_draws, project_page_wipe_vertex};
+    use crate::layer::WipeRenderPlan;
+
+    fn plan(wipe_type: i32, option: Vec<i32>, progress: f32) -> WipeRenderPlan {
+        WipeRenderPlan {
+            under: Vec::new(),
+            current: Vec::new(),
+            next: Vec::new(),
+            over: Vec::new(),
+            wipe_type,
+            option,
+            progress,
+            mask_image_id: None,
+            random_seed: 0,
+        }
+    }
+
+    fn is_ccw_front_facing(verts: &[super::PageWipeVertex]) -> bool {
+        let ndc = |v: &super::PageWipeVertex| {
+            (v.clip_position[0] / v.clip_position[3], v.clip_position[1] / v.clip_position[3])
+        };
+        let (x0, y0) = ndc(&verts[0]);
+        let (x1, y1) = ndc(&verts[1]);
+        let (x2, y2) = ndc(&verts[2]);
+        // Positive signed area in clip/NDC space is CCW (visible under Face::Back culling).
+        (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) > 0.0
+    }
+
+    #[test]
+    fn page_wipe_300_shows_old_before_midpoint_and_new_after_midpoint() {
+        let early = build_page_wipe_draws(&plan(300, vec![0, 450, 0], 0.2), 1920.0, 1080.0);
+        let early_visible: Vec<bool> = early
+            .iter()
+            .filter(|d| is_ccw_front_facing(&d.vertices))
+            .map(|d| d.use_current)
+            .collect();
+        assert_eq!(early_visible, vec![false], "p=0.2 must show OLD (next_tex)");
+
+        let late = build_page_wipe_draws(&plan(300, vec![0, 450, 0], 0.8), 1920.0, 1080.0);
+        let late_visible: Vec<bool> = late
+            .iter()
+            .filter(|d| is_ccw_front_facing(&d.vertices))
+            .map(|d| d.use_current)
+            .collect();
+        assert_eq!(late_visible, vec![true], "p=0.8 must show NEW (current_tex)");
+    }
+
+    #[test]
+    fn page_wipe_301_keeps_old_and_new_paired_across_midpoint_order_swap() {
+        let before = build_page_wipe_draws(&plan(301, vec![0, 450, 0], 0.25), 1920.0, 1080.0);
+        // Before p=0.5: NEW drawn first (underneath), OLD drawn second (turning half on top).
+        assert!(before[0].use_current && before[1].use_current);
+        assert!(!before[2].use_current && !before[3].use_current);
+        // Right half (idx 3, OLD) is still front-facing during p < 0.5; left half of NEW (idx 0) is back-facing.
+        assert!(!is_ccw_front_facing(&before[0].vertices));
+        assert!(is_ccw_front_facing(&before[3].vertices));
+
+        let after = build_page_wipe_draws(&plan(301, vec![0, 450, 0], 0.75), 1920.0, 1080.0);
+        // After p=0.5: OLD drawn first (underneath), NEW drawn second (turning half on top).
+        assert!(!after[0].use_current && !after[1].use_current);
+        assert!(after[2].use_current && after[3].use_current);
+        // Left half of NEW (idx 2) is now front-facing and turning onto left side; right half of OLD (idx 1) is back-facing.
+        assert!(!is_ccw_front_facing(&after[1].vertices));
+        assert!(is_ccw_front_facing(&after[2].vertices));
+    }
+
+    #[test]
+    fn page_wipe_small_fov_stays_inside_clip_depth_range() {
+        // Op1 = 10 -> 1.0 deg FOV at 1920x1080 has focal > 60,000, previously clipped by far=10000.
+        let fov = 1.0_f32.to_radians();
+        let v = project_page_wipe_vertex([960.0, 540.0, 0.0], [1.0, 0.0], 0.5, 1920.0, 1080.0, fov);
+        let ndc_z = v.clip_position[2] / v.clip_position[3];
+        assert!(
+            (0.0..=1.0).contains(&ndc_z),
+            "small-FOV vertex must not be clipped by far plane, ndc_z={ndc_z}"
+        );
+    }
 }

@@ -113,10 +113,10 @@ fn move_rect(direction: i32, mode: i32, progress: f32, incoming: bool) -> vec4<f
     var rect = vec4<f32>(0.0, 0.0, 1.0, 1.0);
     if (direction <= 1) {
         rect.w = scale;
-        if (direction == 1) { rect.y = 1.0 - scale; }
+        if ((direction == 1) == incoming) { rect.y = 1.0 - scale; }
     } else {
         rect.z = scale;
-        if (direction == 3) { rect.x = 1.0 - scale; }
+        if ((direction == 3) == incoming) { rect.x = 1.0 - scale; }
     }
     return rect;
 }
@@ -137,7 +137,11 @@ fn scale_rect(mode: i32, scale_value: f32) -> vec4<f32> {
         case 9: { anchor = vec2<f32>(0.0, 0.0); scale.y = 1.0; }
         case 10: { anchor = vec2<f32>(1.0, 0.0); scale.y = 1.0; }
         case 11: {
-            anchor = vec2<f32>(option(2) / max(wipe.kind_progress.z, 1.0), option(3) / max(wipe.kind_progress.w, 1.0));
+            anchor = clamp(
+                vec2<f32>(option(2) / max(wipe.kind_progress.z, 1.0), option(3) / max(wipe.kind_progress.w, 1.0)),
+                vec2<f32>(0.0),
+                vec2<f32>(1.0),
+            );
         }
         default: {}
     }
@@ -145,23 +149,23 @@ fn scale_rect(mode: i32, scale_value: f32) -> vec4<f32> {
 }
 
 fn scale_uv(mode: i32, rate_in: f32) -> vec4<f32> {
-    var rate = rate_in;
-    var vrate = rate_in;
+    let rate = clamp(rate_in, 0.000001, 1.0);
+    let vrate = rate;
     switch mode {
         case 0: { return vec4<f32>(0.5 - 0.5 * rate, 0.5 - 0.5 * vrate, rate, vrate); }
         case 1: { return vec4<f32>(0.0, 0.0, rate, vrate); }
         case 2: { return vec4<f32>(1.0 - rate, 0.0, rate, vrate); }
         case 3: { return vec4<f32>(0.0, 1.0 - vrate, rate, vrate); }
         case 4: { return vec4<f32>(1.0 - rate, 1.0 - vrate, rate, vrate); }
-        case 5: { vrate = mix(0.49, 1.0, clamp(vrate, 0.0, 1.0)); return vec4<f32>(0.0, 1.0 - vrate, 1.0, 2.0 * vrate - 1.0); }
-        case 6: { rate = mix(0.49, 1.0, clamp(rate, 0.0, 1.0)); return vec4<f32>(1.0 - rate, 0.0, 2.0 * rate - 1.0, 1.0); }
+        case 5: { return vec4<f32>(0.0, 0.5 - 0.5 * vrate, 1.0, vrate); }
+        case 6: { return vec4<f32>(0.5 - 0.5 * rate, 0.0, rate, 1.0); }
         case 7: { return vec4<f32>(0.0, 0.0, 1.0, vrate); }
         case 8: { return vec4<f32>(0.0, 1.0 - vrate, 1.0, vrate); }
         case 9: { return vec4<f32>(0.0, 0.0, rate, 1.0); }
         case 10: { return vec4<f32>(1.0 - rate, 0.0, rate, 1.0); }
         case 11: {
-            let x = option(2) / max(wipe.kind_progress.z, 1.0);
-            let y = option(3) / max(wipe.kind_progress.w, 1.0);
+            let x = clamp(option(2) / max(wipe.kind_progress.z, 1.0), 0.0, 1.0);
+            let y = clamp(option(3) / max(wipe.kind_progress.w, 1.0), 0.0, 1.0);
             return vec4<f32>(x - x * rate, y - y * vrate, rate, vrate);
         }
         default: { return vec4<f32>(0.0, 0.0, 1.0, 1.0); }
@@ -217,11 +221,30 @@ fn explosion_cross(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, center: ve
         textureSample(tex, smp, clamp(uv + step * 8.0, lo, hi)) * 0.06;
 }
 
-fn raster_offset(uv: vec2<f32>, vertical: bool, fraction: f32, wave: f32, power: f32, progress: f32) -> vec2<f32> {
-    let axis = select(uv.x, uv.y, vertical);
-    let phase = axis * max(fraction, 1.0) * 6.28318530718 + progress * wave * 6.28318530718;
-    let amp = sin(phase) * power;
-    return select(vec2<f32>(amp, 0.0), vec2<f32>(0.0, amp), vertical);
+fn raster_amp(progress: f32) -> f32 {
+    // Matches define/shader.cfx raster envelope: smooth logarithmic decay from
+    // 1.0 near progress=0 down to 0.0 at progress=1.
+    let lv = clamp(progress * 100.0, 0.1, 100.0);
+    return max(1.0 - ((log(lv) / log(10.0)) + 1.0) / 3.0, 0.0);
+}
+
+fn raster_offset(uv: vec2<f32>, vertical: bool, fraction: f32, wave: f32, power: f32, progress: f32, amp_scale: f32) -> vec2<f32> {
+    // Matches define/shader.cfx tec_tex*_raster_h/v: quantize strips along the
+    // slice axis (y for Op0=0 vertical wave, x for Op0=1 horizontal wave) and
+    // displace orthogonally along the perpendicular axis.
+    let fnn = max(fraction, 1.0);
+    let slice_axis = select(uv.x, uv.y, vertical);
+    let strip = (trunc(slice_axis * fnn) - fnn * 0.1) / fnn;
+    let phase = strip * wave * 3.14159265 + progress * power * 3.14159265;
+    let disp = sin(phase) * raster_amp(progress) * amp_scale;
+    return select(vec2<f32>(0.0, disp), vec2<f32>(disp, 0.0), vertical);
+}
+
+fn mosaic_max_cell(level_in: f32) -> f32 {
+    // Manual Op0: 0..9 coarseness level (0=finest, 9=coarsest).
+    let level = clamp(level_in, 0.0, 9.0);
+    let max_dim = max(max(wipe.kind_progress.z, wipe.kind_progress.w), 1.0);
+    return max(max_dim / exp2(7.0 - level * 0.5), 2.0);
 }
 
 fn wipe_shimi_source(color_in: vec4<f32>, fade: f32, progress: f32, reverse: bool) -> vec4<f32> {
@@ -322,47 +345,49 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
         return alpha_over(next, vec4<f32>(blurred.rgb, blurred.a * tr));
     }
 
-    // C++ mask and raster wipes always transition from NEXT (the saved old
-    // scene) to FRONT (the prepared new scene). Keep the legacy endpoint
-    // behavior for the other effect families until each of those families is
-    // audited independently against eng_disp_wipe.cpp.
-    let old_to_new_family =
-        (kind >= 5 && kind < 200) || kind == 900 || kind == 901 || kind == 220 || kind == 221;
-    if (old_to_new_family) {
-        if (p <= 0.0) { return next; }
-        if (p >= 1.0) { return current; }
-    } else {
-        if (p <= 0.0) { return current; }
-        if (p >= 1.0) { return next; }
-    }
+    // Every remaining wipe transitions from NEXT (the saved old scene) at p=0
+    // to FRONT (the prepared new scene) at p=1.
+    if (p <= 0.0) { return next; }
+    if (p >= 1.0) { return current; }
+
     if (kind == 200) {
-        let direction = i32(option(0)) % 4;
-        let cmode = i32(option(1));
-        let nmode = i32(option(2));
-        let c = rect_sample(current_tex, current_smp, uv, move_rect(direction, cmode, p, false), 1.0);
-        let n = rect_sample(next_tex, next_smp, uv, move_rect(direction, nmode, p, true), 1.0);
-        return select(alpha_over(n, c), alpha_over(c, n), cmode == 0);
+        let direction = ((i32(option(0)) % 4) + 4) % 4;
+        // Op1 = 次絵 (NEW / current_tex) incoming movement,
+        // Op2 = 元絵 (OLD / next_tex) outgoing movement.
+        let new_mode = i32(option(1));
+        let old_mode = i32(option(2));
+        let new_c = rect_sample(current_tex, current_smp, uv, move_rect(direction, new_mode, p, true), 1.0);
+        let old_c = rect_sample(next_tex, next_smp, uv, move_rect(direction, old_mode, p, false), 1.0);
+        return select(alpha_over(old_c, new_c), alpha_over(new_c, old_c), new_mode == 0);
     }
-    if (kind == 210 || kind == 211) {
-        let incoming = kind == 210;
-        let base = select(current, next, incoming);
-        let moving_tex_next = incoming;
-        let rect = scale_rect(i32(option(0)), select(1.0 - p, p, incoming));
-        let alpha = select(select(1.0, 1.0 - p, i32(option(1)) == 1), select(1.0, p, i32(option(1)) == 1), incoming);
-        let moving = select(rect_sample(current_tex, current_smp, uv, rect, alpha), rect_sample(next_tex, next_smp, uv, rect, alpha), moving_tex_next);
-        return alpha_over(base, moving);
+    if (kind == 210) {
+        // 次絵を拡大表示: NEW expands over stationary OLD.
+        let rect = scale_rect(i32(option(0)), p);
+        let alpha = select(1.0, p, i32(option(1)) == 1);
+        let moving = rect_sample(current_tex, current_smp, uv, rect, alpha);
+        return alpha_over(next, moving);
+    }
+    if (kind == 211) {
+        // 元絵を縮小表示: OLD shrinks over stationary NEW.
+        let rect = scale_rect(i32(option(0)), 1.0 - p);
+        let alpha = select(1.0, 1.0 - p, i32(option(1)) == 1);
+        let moving = rect_sample(next_tex, next_smp, uv, rect, alpha);
+        return alpha_over(current, moving);
     }
     if (kind == 212) {
-        if (p < 0.5) { return sample_uv_box(current_tex, current_smp, uv, scale_uv(i32(option(0)), mix(1.0, 0.001, p * 2.0)), 1.0); }
-        return sample_uv_box(next_tex, next_smp, uv, scale_uv(i32(option(0)), mix(0.001, 1.0, (p - 0.5) * 2.0)), 1.0);
+        // 元絵を拡大後、次絵に変更して縮小表示.
+        if (p < 0.5) { return sample_uv_box(next_tex, next_smp, uv, scale_uv(i32(option(0)), mix(1.0, 0.001, p * 2.0)), 1.0); }
+        return sample_uv_box(current_tex, current_smp, uv, scale_uv(i32(option(0)), mix(0.001, 1.0, (p - 0.5) * 2.0)), 1.0);
     }
     if (kind == 213) {
-        let n = sample_uv_box(next_tex, next_smp, uv, scale_uv(i32(option(0)), mix(0.333, 1.0, p)), p);
-        return alpha_over(current, n);
+        // 次絵を拡大状態からフェードINしながら縮小表示.
+        let new_c = sample_uv_box(current_tex, current_smp, uv, scale_uv(i32(option(0)), mix(0.333, 1.0, p)), p);
+        return alpha_over(next, new_c);
     }
     if (kind == 214) {
-        let c = sample_uv_box(current_tex, current_smp, uv, scale_uv(i32(option(0)), mix(1.0, 0.333, p)), 1.0 - p);
-        return alpha_over(next, c);
+        // 元絵をフェードOUTしながら拡大表示.
+        let old_c = sample_uv_box(next_tex, next_smp, uv, scale_uv(i32(option(0)), mix(1.0, 0.333, p)), 1.0 - p);
+        return alpha_over(current, old_c);
     }
     if (kind == 215) {
         let sx = clamp(option(2) / max(wipe.kind_progress.z, 1.0), 0.0, 1.0);
@@ -373,54 +398,64 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
         let alpha_mode = i32(option(0));
         let alpha = select(select(1.0, 1.0 - p, alpha_mode == 2), p, alpha_mode == 1);
         if (i32(option(1)) == 0) {
+            // Op1=0: NEW expands from specified rect to full screen over OLD.
             let rect = mix(specified, vec4<f32>(0.0, 0.0, 1.0, 1.0), p);
-            return alpha_over(current, rect_sample(next_tex, next_smp, uv, rect, alpha));
+            return alpha_over(next, rect_sample(current_tex, current_smp, uv, rect, alpha));
         }
+        // Op1=1: OLD shrinks from full screen to specified rect over NEW.
         let rect = mix(vec4<f32>(0.0, 0.0, 1.0, 1.0), specified, p);
-        return alpha_over(next, rect_sample(current_tex, current_smp, uv, rect, alpha));
+        return alpha_over(current, rect_sample(next_tex, next_smp, uv, rect, alpha));
     }
     if (kind == 220 || kind == 221) {
         let vertical = i32(option(0)) == 0;
         let dim = select(wipe.kind_progress.z, wipe.kind_progress.w, vertical);
         let fraction = dim / max(option(1), 1.0);
+        let wave_num = option(2);
+        let power = option(3);
         if (kind == 220) {
-            // C++ cross-raster renders NEXT (the pre-wipe/old scene) into
-            // wipe buffer 1 and FRONT (the prepared/new scene) into buffer 0.
-            // The transition therefore has to start at NEXT and finish at
-            // FRONT. Keep both endpoints undistorted, with the opposite image
-            // carrying the full raster displacement away from its endpoint.
-            let offset = raster_offset(uv, vertical, fraction, option(2), option(3) / max(dim, 1.0), p);
-            let old_scene = sample_or_zero(next_tex, next_smp, uv - offset * p);
-            let new_scene = sample_or_zero(current_tex, current_smp, uv + offset * (1.0 - p));
+            // Cross-raster (tec_tex2_raster_h/v): warp both OLD and NEW with
+            // zero displacement at p=0 and p=1, peaking at p=0.5, and crossfade.
+            let env_t = abs(2.0 * p - 1.0);
+            let offset = raster_offset(uv, vertical, fraction, wave_num, power, env_t, 0.5);
+            let old_scene = sample_or_zero(next_tex, next_smp, uv + offset);
+            let new_scene = sample_or_zero(current_tex, current_smp, uv + offset);
             return mix(old_scene, new_scene, p);
         }
 
-        // C++ single-raster chooses which stage is rendered directly and which
-        // one is processed through the wipe buffer. option[4]==0 means
-        // base=NEXT(old), processed=FRONT(new), wpf=p. option[4]!=0 means
-        // base=FRONT(new), processed=NEXT(old), wpf=1-p. In both cases the
-        // visible result progresses old -> new.
+        // Single-raster (tec_tex1_raster_h/v): Op4==0 fades warped NEW in over
+        // OLD (t: 0->1); Op4!=0 fades warped OLD out over NEW (t: 1->0).
         let reverse = i32(option(4)) != 0;
         let t = select(p, 1.0 - p, reverse);
-        let offset = raster_offset(uv, vertical, fraction, option(2), option(3) / max(dim, 1.0), t);
+        let offset = raster_offset(uv, vertical, fraction, wave_num, power, t, 1.0);
         if (!reverse) {
-            let warped_new = sample_or_zero(current_tex, current_smp, uv + offset * (1.0 - t));
+            let warped_new = sample_or_zero(current_tex, current_smp, uv + offset);
             return alpha_over(next, vec4<f32>(warped_new.rgb, warped_new.a * t));
         }
-        let warped_old = sample_or_zero(next_tex, next_smp, uv + offset * (1.0 - t));
+        let warped_old = sample_or_zero(next_tex, next_smp, uv + offset);
         return alpha_over(current, vec4<f32>(warped_old.rgb, warped_old.a * t));
     }
     if (kind == 230 || kind == 231) {
+        let max_cell = mosaic_max_cell(option(0));
         if (kind == 230) {
-            let first = p < 0.5;
-            let local = select((p - 0.5) * 2.0, p * 2.0, first);
-            let size = mix(1.0, max(option(0), 1.0), select(1.0 - local, local, first));
-            return select(sample_mosaic(next_tex, next_smp, uv, size), sample_mosaic(current_tex, current_smp, uv, size), first);
+            // Cross mosaic: OLD pixelates (p < 0.5), then NEW de-pixelates (p >= 0.5).
+            if (p < 0.5) {
+                let size = mix(1.0, max_cell, p * 2.0);
+                return sample_mosaic(next_tex, next_smp, uv, size);
+            }
+            let size = mix(max_cell, 1.0, (p - 0.5) * 2.0);
+            return sample_mosaic(current_tex, current_smp, uv, size);
         }
-        let use_next = i32(option(1)) != 0;
-        let size = mix(max(option(0), 1.0), 1.0, p);
-        let src = select(sample_mosaic(current_tex, current_smp, uv, size), sample_mosaic(next_tex, next_smp, uv, size), use_next);
-        return vec4<f32>(src.rgb, src.a * select(1.0 - p, p, use_next));
+        // Single mosaic: Op1==0 fades de-pixelating NEW in over OLD;
+        // Op1!=0 fades pixelating OLD out over NEW.
+        let fade_out_old = i32(option(1)) != 0;
+        if (!fade_out_old) {
+            let size = mix(max_cell, 1.0, p);
+            let src = sample_mosaic(current_tex, current_smp, uv, size);
+            return alpha_over(next, vec4<f32>(src.rgb, src.a * p));
+        }
+        let size = mix(1.0, max_cell, p);
+        let src = sample_mosaic(next_tex, next_smp, uv, size);
+        return alpha_over(current, vec4<f32>(src.rgb, src.a * (1.0 - p)));
     }
     if (kind == 50) {
         // Original type 50 draws NEXT first and then draws FRONT through
@@ -435,24 +470,34 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
         return alpha_over(next, processed);
     }
     if (kind == 901) {
+        let shrink = i32(option(0)) != 0;
         let max_root = sqrt(max(option(1) / 1000.0, 0.000001));
-        let root_now = select(max_root * p, max_root * (1.0 - p), i32(option(0)) != 0);
+        let root_now = select(max_root * p, max_root * (1.0 - p), shrink);
         let scale = max(root_now * root_now, 0.000001);
         let angle = radians(360.0 * option(2) * p);
         let cs = cos(angle);
         let sn = sin(angle);
-        let d = uv - vec2<f32>(0.5);
-        var muv = vec2<f32>(cs * d.x + sn * d.y, -sn * d.x + cs * d.y) / scale + vec2<f32>(0.5);
-        let cells = clamp(option(3), 0.0, 64.0);
-        var mask_value = 1.0;
-        if (cells > 0.0) {
-            muv = fract(muv * cells);
-            if (i32(option(4)) != 0 && (muv.x < 0.03 || muv.y < 0.03 || muv.x > 0.97 || muv.y > 0.97)) { mask_value = 1.0; }
-            else { mask_value = luminance(textureSample(mask_tex, mask_smp, muv)); }
-        } else if (inside(muv)) {
+        let cells = clamp(floor(option(3)), 0.0, 64.0);
+        var local_uv = uv;
+        if (cells >= 2.0) {
+            var grid = uv * cells;
+            if (i32(option(4)) != 0 && (i32(floor(grid.y)) & 1) != 0) {
+                grid.x += 0.5;
+            }
+            local_uv = fract(grid);
+        }
+        let d = local_uv - vec2<f32>(0.5);
+        let muv = vec2<f32>(cs * d.x + sn * d.y, -sn * d.x + cs * d.y) / scale + vec2<f32>(0.5);
+        var mask_value = 0.0;
+        if (inside(muv)) {
             mask_value = luminance(textureSample(mask_tex, mask_smp, muv));
         }
-        return mix(current, next, select(0.0, 1.0, mask_value >= 0.5));
+        // White (>= 0.5) marks the mask interior. For Op0=0 (expand), interior
+        // grows from 0 to cover the screen and reveals NEW; for Op0=1 (shrink),
+        // interior shrinks from full screen to 0 and holds OLD while exterior reveals NEW.
+        let in_mask = mask_value >= 0.5;
+        let reveal = select(select(0.0, 1.0, in_mask), select(1.0, 0.0, in_mask), shrink);
+        return mix(next, current, reveal);
     }
     if (kind == 900 || (kind >= 5 && kind < 200)) {
         let mask_value = luminance(textureSample(mask_tex, mask_smp, uv));
@@ -465,7 +510,7 @@ fn affected_color(uv: vec2<f32>) -> vec4<f32> {
         // which is especially obvious for blind masks (102/122/142/152).
         return mix(next, current, reveal);
     }
-    return mix(current, next, p);
+    return mix(next, current, p);
 }
 
 @fragment

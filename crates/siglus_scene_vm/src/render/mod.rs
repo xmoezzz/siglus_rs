@@ -4354,6 +4354,135 @@ mod explosion_blur_wipe_tests {
             neg_inside[0] > 30,
             "expected outward blur into red surround with negative coeff, got {neg_inside:?}"
         );
+
+        // Ensure sprite.wgsl also validates cleanly after wipe helper updates.
+        let _sprite_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test-sprite-shader"),
+            source: wgpu::ShaderSource::Wgsl(super::SHADER.into()),
+        });
+
+        // Solid OLD (Red) vs NEW (Green) scenes for directional / composition checks.
+        let mut solid_old = vec![0u8; 64 * 64 * 4];
+        let mut solid_new = vec![0u8; 64 * 64 * 4];
+        let mut white_mask = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let idx = (y * 64 + x) * 4;
+                solid_old[idx..idx + 4].copy_from_slice(&[240, 0, 0, 255]);
+                solid_new[idx..idx + 4].copy_from_slice(&[0, 220, 0, 255]);
+                white_mask[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+
+        // Type 200 (slide in from top, Op1=2 expand NEW, Op2=2 shrink OLD):
+        // top half must be NEW (Green), bottom half must be OLD (Red) with no black gap.
+        let out_200 = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(200, vec![0, 2, 2], 0.5),
+        );
+        assert_eq!(px(&out_200, 32, 16), [0, 220, 0, 255]);
+        assert_eq!(px(&out_200, 32, 48), [240, 0, 0, 255]);
+
+        // Type 210 (NEW expands from center over OLD): center=NEW, corner=OLD.
+        let out_210 = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(210, vec![0, 0], 0.5),
+        );
+        assert_eq!(px(&out_210, 32, 32), [0, 220, 0, 255]);
+        assert_eq!(px(&out_210, 4, 4), [240, 0, 0, 255]);
+
+        // Type 211 (OLD shrinks toward center over NEW): center=OLD, corner=NEW.
+        let out_211 = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(211, vec![0, 0], 0.5),
+        );
+        assert_eq!(px(&out_211, 32, 32), [240, 0, 0, 255]);
+        assert_eq!(px(&out_211, 4, 4), [0, 220, 0, 255]);
+
+        // Type 212 (OLD zooms in for p < 0.5, NEW zooms out for p >= 0.5).
+        let out_212_first = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(212, vec![5], 0.49),
+        );
+        assert_eq!(px(&out_212_first, 32, 32), [240, 0, 0, 255]);
+        let out_212_second = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(212, vec![5], 0.51),
+        );
+        assert_eq!(px(&out_212_second, 32, 32), [0, 220, 0, 255]);
+
+        // Type 231 (single mosaic): Op1=0 fades NEW in over OLD (not over black!).
+        let out_231_in = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &solid_new,
+            &solid_old,
+            &make_plan(231, vec![0, 0], 0.5),
+        );
+        let mid_231 = px(&out_231_in, 32, 32);
+        assert!(
+            mid_231[0] > 100 && mid_231[1] > 90 && mid_231[3] == 255,
+            "type 231 must blend NEW over OLD (not black), got {mid_231:?}"
+        );
+
+        // Type 221 (single raster, Op0=0 vertical slice -> horizontal x shift):
+        // With a left/right split texture (left=Blue, right=Yellow), vertical slices must
+        // shift horizontally across the vertical seam, changing x=32 while preserving full y bands.
+        let mut split_new = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let idx = (y * 64 + x) * 4;
+                let c = if x < 32 {
+                    [0, 0, 240, 255]
+                } else {
+                    [240, 240, 0, 255]
+                };
+                split_new[idx..idx + 4].copy_from_slice(&c);
+            }
+        }
+        let out_221 = render_wipe_64(
+            &device,
+            &queue,
+            &layout,
+            &pipeline,
+            &split_new,
+            &solid_old,
+            &make_plan(221, vec![0, 8, 4, 2, 0], 0.5),
+        );
+        // Orthogonal horizontal displacement must produce differing colors down the seam column x=31.
+        let seam_colors: std::collections::HashSet<[u8; 4]> =
+            (0..64).map(|y| px(&out_221, 31, y)).collect();
+        assert!(
+            seam_colors.len() > 1,
+            "vertical raster must displace horizontally across the vertical seam"
+        );
     }
 }
 

@@ -363,15 +363,13 @@ fn sample_mosaic_tex3(uv: vec2<f32>, cut_u: f32, tex_rate_for_square: f32) -> ve
 }
 
 fn raster_amp(progress: f32) -> f32 {
-  let rp = clamp(1.0 - progress, 1e-4, 1.0);
-  let lv = max((1.0 - rp) * 100.0, 1e-4);
-  return 1.0 - ((log(lv) / log(10.0)) + 1.0) / 3.0;
+  let lv = clamp(progress * 100.0, 0.1, 100.0);
+  return max(1.0 - ((log(lv) / log(10.0)) + 1.0) / 3.0, 0.0);
 }
 
 fn sample_raster_h_tex3(uv: vec2<f32>, fraction_num: f32, wave_num: f32, power: f32, progress: f32) -> vec4<f32> {
   let fnn = max(fraction_num, 1.0);
-  var tex_coord_for_sin = uv.y * fnn;
-  tex_coord_for_sin = fract(tex_coord_for_sin);
+  var tex_coord_for_sin = trunc(uv.y * fnn);
   tex_coord_for_sin = (tex_coord_for_sin - fnn * 0.1) / fnn;
   let dx = sin(3.14159265 * progress * power + tex_coord_for_sin * 3.14159265 * wave_num) * raster_amp(progress);
   return sample_tex3_safe(vec2<f32>(uv.x + dx, uv.y));
@@ -379,8 +377,7 @@ fn sample_raster_h_tex3(uv: vec2<f32>, fraction_num: f32, wave_num: f32, power: 
 
 fn sample_raster_v_tex3(uv: vec2<f32>, fraction_num: f32, wave_num: f32, power: f32, progress: f32) -> vec4<f32> {
   let fnn = max(fraction_num, 1.0);
-  var tex_coord_for_sin = uv.x * fnn;
-  tex_coord_for_sin = fract(tex_coord_for_sin);
+  var tex_coord_for_sin = trunc(uv.x * fnn);
   tex_coord_for_sin = (tex_coord_for_sin - fnn * 0.1) / fnn;
   let dy = sin(3.14159265 * progress * power + tex_coord_for_sin * 3.14159265 * wave_num) * raster_amp(progress);
   return sample_tex3_safe(vec2<f32>(uv.x, uv.y + dy));
@@ -390,12 +387,7 @@ fn sample_explosion_blur_tex3(uv: vec2<f32>, center_uv: vec2<f32>, blur_power: f
   let dims_u = textureDimensions(tex3, 0);
   let dims = vec2<f32>(f32(dims_u.x), f32(dims_u.y));
   let texel = 1.0 / max(max(dims.x, dims.y), 1.0);
-  var dir = center_uv - uv;
-  let len = length(dir);
-  if (len <= 1e-5 || blur_power <= 1e-5) {
-    return sample_tex3_safe(uv);
-  }
-  dir = normalize(dir) * texel * blur_power * len * max(blur_coeff, 0.0);
+  let dir = (center_uv - uv) * texel * blur_power * blur_coeff;
   return
       sample_tex3_safe(uv) * 0.19 +
       sample_tex3_safe(uv + dir * 1.0) * 0.17 +
@@ -418,8 +410,7 @@ fn sample_mosaic(uv: vec2<f32>, cut_u: f32, tex_rate_for_square: f32) -> vec4<f3
 
 fn sample_raster_h(uv: vec2<f32>, fraction_num: f32, wave_num: f32, power: f32, progress: f32) -> vec4<f32> {
   let fnn = max(fraction_num, 1.0);
-  var tex_coord_for_sin = uv.y * fnn;
-  tex_coord_for_sin = fract(tex_coord_for_sin);
+  var tex_coord_for_sin = trunc(uv.y * fnn);
   tex_coord_for_sin = (tex_coord_for_sin - fnn * 0.1) / fnn;
   let dx = sin(3.14159265 * progress * power + tex_coord_for_sin * 3.14159265 * wave_num) * raster_amp(progress);
   return sample_tex0_safe(vec2<f32>(uv.x + dx, uv.y));
@@ -427,8 +418,7 @@ fn sample_raster_h(uv: vec2<f32>, fraction_num: f32, wave_num: f32, power: f32, 
 
 fn sample_raster_v(uv: vec2<f32>, fraction_num: f32, wave_num: f32, power: f32, progress: f32) -> vec4<f32> {
   let fnn = max(fraction_num, 1.0);
-  var tex_coord_for_sin = uv.x * fnn;
-  tex_coord_for_sin = fract(tex_coord_for_sin);
+  var tex_coord_for_sin = trunc(uv.x * fnn);
   tex_coord_for_sin = (tex_coord_for_sin - fnn * 0.1) / fnn;
   let dy = sin(3.14159265 * progress * power + tex_coord_for_sin * 3.14159265 * wave_num) * raster_amp(progress);
   return sample_tex0_safe(vec2<f32>(uv.x, uv.y + dy));
@@ -438,12 +428,7 @@ fn sample_explosion_blur(uv: vec2<f32>, center_uv: vec2<f32>, blur_power: f32, b
   let dims_u = textureDimensions(tex0, 0);
   let dims = vec2<f32>(f32(dims_u.x), f32(dims_u.y));
   let texel = 1.0 / max(max(dims.x, dims.y), 1.0);
-  var dir = center_uv - uv;
-  let len = length(dir);
-  if (len <= 1e-5 || blur_power <= 1e-5) {
-    return sample_tex0_safe(uv);
-  }
-  dir = normalize(dir) * texel * blur_power * len * max(blur_coeff, 0.0);
+  let dir = (center_uv - uv) * texel * blur_power * blur_coeff;
   return
       sample_tex0_safe(uv) * 0.19 +
       sample_tex0_safe(uv + dir * 1.0) * 0.17 +
@@ -463,9 +448,9 @@ fn rgb_brightness(color: vec4<f32>) -> f32 {
 
 fn sample_shimi(uv: vec2<f32>, fade_multiplier: f32, threshold: f32) -> vec4<f32> {
   var color = sample_tex0_safe(uv);
-  // tec_tex1_shimi: pixels whose luminance is at or below c1.w have
-  // their alpha multiplied by c2.x. RGB is not modified.
-  if (rgb_brightness(color) <= threshold) {
+  // tec_tex1_shimi: pixels whose luminance exceeds c1.w have their alpha
+  // multiplied by c2.x while darker pixels remain opaque. RGB is not modified.
+  if (rgb_brightness(color) > threshold) {
     color.a = color.a * fade_multiplier;
   }
   return color;
@@ -474,7 +459,7 @@ fn sample_shimi(uv: vec2<f32>, fade_multiplier: f32, threshold: f32) -> vec4<f32
 fn sample_shimi_inv(uv: vec2<f32>, fade_multiplier: f32, threshold: f32) -> vec4<f32> {
   var color = sample_tex0_safe(uv);
   // tec_tex1_shimi_inv performs the complementary comparison.
-  if (rgb_brightness(color) >= threshold) {
+  if (rgb_brightness(color) < threshold) {
     color.a = color.a * fade_multiplier;
   }
   return color;
