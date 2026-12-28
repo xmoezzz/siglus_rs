@@ -1485,15 +1485,28 @@ fn apply_original_config_to_runtime(ctx: &mut CommandContext) {
     );
     ctx.globals.script.msg_nowait = cfg.message_speed_nowait;
     ctx.globals.syscom.auto_mode.onoff = cfg.auto_mode_onoff;
+    let defaults = crate::runtime::globals::OriginalConfigRuntimeState::default();
+    let auto_mode_moji_wait = if cfg.auto_mode_moji_wait < 0 {
+        defaults.auto_mode_moji_wait
+    } else {
+        cfg.auto_mode_moji_wait
+    };
+    let auto_mode_min_wait = if cfg.auto_mode_min_wait < 0 {
+        defaults.auto_mode_min_wait
+    } else {
+        cfg.auto_mode_min_wait
+    };
+    ctx.globals.syscom.original_config.auto_mode_moji_wait = auto_mode_moji_wait;
+    ctx.globals.syscom.original_config.auto_mode_min_wait = auto_mode_min_wait;
     cfg_set_int(
         &mut ctx.globals.syscom,
         GET_AUTO_MODE_MOJI_WAIT,
-        cfg.auto_mode_moji_wait,
+        auto_mode_moji_wait,
     );
     cfg_set_int(
         &mut ctx.globals.syscom,
         GET_AUTO_MODE_MIN_WAIT,
-        cfg.auto_mode_min_wait,
+        auto_mode_min_wait,
     );
     cfg_set_int(
         &mut ctx.globals.syscom,
@@ -1674,6 +1687,8 @@ fn try_write_config_save(ctx: &CommandContext) -> Result<()> {
 
 fn load_config_save(ctx: &mut CommandContext) -> Result<()> {
     let mut cfg = original_config_defaults(ctx);
+    let default_moji_wait = cfg.auto_mode_moji_wait;
+    let default_min_wait = cfg.auto_mode_min_wait;
     let config_path = original_save::save_dir(&ctx.project_dir).join("config.sav");
     if !crate::resource::game_file_exists(&config_path) {
         resize_original_config_arrays(ctx, &mut cfg);
@@ -1688,6 +1703,15 @@ fn load_config_save(ctx: &mut CommandContext) -> Result<()> {
         &mut cfg,
         &gameexe_unquoted_owned(ctx, "GAMEID"),
     )?;
+    // Earlier siglus_rs builds serialized ScriptRuntimeState's `-1` "inherit
+    // config" sentinel into config.sav's auto_mode_*_wait fields. Restore the
+    // valid defaults (70 / 300) when loading such legacy config saves.
+    if cfg.auto_mode_moji_wait < 0 {
+        cfg.auto_mode_moji_wait = default_moji_wait;
+    }
+    if cfg.auto_mode_min_wait < 0 {
+        cfg.auto_mode_min_wait = default_min_wait;
+    }
     resize_original_config_arrays(ctx, &mut cfg);
     ctx.globals.syscom.original_config = cfg;
     apply_original_config_to_runtime(ctx);
@@ -7035,6 +7059,36 @@ mod global_save_init_tests {
         let mut ctx = CommandContext::new(project_dir.clone());
 
         assert!(load_global_save(&mut ctx).is_err());
+
+        let _ = fs::remove_dir_all(project_dir);
+    }
+
+    #[test]
+    fn legacy_negative_auto_mode_waits_in_config_save_fall_back_to_defaults() {
+        let project_dir = test_project_dir();
+        fs::create_dir_all(&project_dir).expect("test project dir");
+
+        let mut writer_ctx = CommandContext::new(project_dir.clone());
+        writer_ctx.globals.syscom.original_config.auto_mode_moji_wait = -1;
+        writer_ctx.globals.syscom.original_config.auto_mode_min_wait = -1;
+        cfg_set_int(&mut writer_ctx.globals.syscom, GET_AUTO_MODE_MOJI_WAIT, -1);
+        cfg_set_int(&mut writer_ctx.globals.syscom, GET_AUTO_MODE_MIN_WAIT, -1);
+        write_config_save(&writer_ctx);
+
+        let mut loaded_ctx = CommandContext::new(project_dir.clone());
+        load_config_save(&mut loaded_ctx).expect("load legacy config.sav");
+        assert_eq!(loaded_ctx.globals.syscom.auto_mode_moji_wait(), 70);
+        assert_eq!(loaded_ctx.globals.syscom.auto_mode_min_wait(), 300);
+
+        // Explicit 0 ms user settings must still round-trip untouched.
+        cfg_set_int(&mut loaded_ctx.globals.syscom, GET_AUTO_MODE_MOJI_WAIT, 0);
+        cfg_set_int(&mut loaded_ctx.globals.syscom, GET_AUTO_MODE_MIN_WAIT, 0);
+        write_config_save(&loaded_ctx);
+
+        let mut zero_ctx = CommandContext::new(project_dir.clone());
+        load_config_save(&mut zero_ctx).expect("load zero config.sav");
+        assert_eq!(zero_ctx.globals.syscom.auto_mode_moji_wait(), 0);
+        assert_eq!(zero_ctx.globals.syscom.auto_mode_min_wait(), 0);
 
         let _ = fs::remove_dir_all(project_dir);
     }
