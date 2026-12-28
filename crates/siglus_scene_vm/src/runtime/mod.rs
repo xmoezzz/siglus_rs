@@ -6375,6 +6375,11 @@ impl CommandContext {
         self.globals.syscom.msg_back_proc_initialized = false;
         self.ui.set_msg_back_projection(None);
         self.ui.set_sys_overlay(false, String::new());
+        // Match original Gp_cur_input->use(): consume the closing press/key
+        // edge so its release cannot complete a DOWN_UP pair on the underlying
+        // dialogue or syscom layer (advancing text or opening right-click menu).
+        self.input.use_current();
+        self.script_input.use_current();
     }
 
     fn replay_msg_back_koe(&mut self, history_index: usize) {
@@ -6550,10 +6555,6 @@ impl CommandContext {
         }
         match b {
             input::VmMouseButton::Right => {
-                // The matching right-up is still delivered after close_msg_back_proc()
-                // turns msg_back_open off. Consume it here so the same click cannot
-                // also open the syscom menu through cancel_call_proc().
-                self.suppress_next_right_syscom_open = true;
                 self.close_msg_back_proc();
             }
             input::VmMouseButton::Left => {
@@ -6561,11 +6562,11 @@ impl CommandContext {
                     .ui
                     .msg_back_hit_action(self.input.mouse_x, self.input.mouse_y)
                 {
-                    Some(ui::MsgBackHitAction::Close) => self.close_msg_back_proc(),
                     Some(ui::MsgBackHitAction::Up) => self.msg_back_target_up(),
                     Some(ui::MsgBackHitAction::Down) => self.msg_back_target_down(),
                     Some(
-                        action @ (ui::MsgBackHitAction::ReplayKoe(_)
+                        action @ (ui::MsgBackHitAction::Close
+                        | ui::MsgBackHitAction::ReplayKoe(_)
                         | ui::MsgBackHitAction::Load(_)),
                     ) => {
                         self.msg_back_pressed = Some(action);
@@ -6621,6 +6622,7 @@ impl CommandContext {
                         self.gameexe_i64_default(Self::msg_back_control_se_key(action), 0);
                     self.play_button_template_se(template, ButtonSeEvent::Decide);
                     match action {
+                        ui::MsgBackHitAction::Close => self.close_msg_back_proc(),
                         ui::MsgBackHitAction::ReplayKoe(index) => self.replay_msg_back_koe(index),
                         ui::MsgBackHitAction::Load(index) => self.msg_back_load_call(index),
                         _ => {}
@@ -18668,6 +18670,60 @@ mod msg_back_voice_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn close_button_closes_backlog_on_release_without_advancing_message() {
+        let mut ctx =
+            CommandContext::new(std::env::temp_dir().join("siglus-backlog-close-button"));
+        ctx.globals.script.skip_trigger = true;
+        ctx.ui.set_message("Current line".to_string());
+        ctx.ui.reveal_message_now();
+        ctx.wait.wait_key();
+        ctx.globals.syscom.msg_back_open = true;
+
+        let mut projection = ctx.build_msg_back_projection().unwrap();
+        projection.window_x = 100;
+        projection.window_y = 50;
+        projection.close_btn_pos = (20, 10);
+        let close_x = projection.window_x + projection.close_btn_pos.0 + 4;
+        let close_y = projection.window_y + projection.close_btn_pos.1 + 4;
+        ctx.ui.set_msg_back_projection(Some(projection));
+        ctx.ui.msg_back.close_btn = ui::MsgBackButtonRuntime {
+            image: Some(ctx.images.solid_rgba((255, 255, 255, 255))),
+            size: Some((24, 24)),
+            center: Some((0, 0)),
+            ..Default::default()
+        };
+
+        // Pressing Close and dragging off cancels without closing.
+        ctx.on_mouse_move(close_x, close_y);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_open);
+        ctx.on_mouse_move(close_x + 100, close_y + 100);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_open);
+        assert!(ctx.wait.waiting_for_key());
+
+        // Pressing and releasing inside Close closes backlog without advancing dialogue.
+        ctx.on_mouse_move(close_x, close_y);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_open);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        assert!(
+            ctx.wait.waiting_for_key(),
+            "releasing the backlog Close button must not advance the underlying message wait"
+        );
+        assert!(
+            !ctx.skip_because_skip_trigger,
+            "releasing the backlog Close button must not trigger script skip_trigger"
+        );
+
+        // A subsequent independent click still advances the wait.
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(!ctx.wait.waiting_for_key() || ctx.skip_because_skip_trigger);
     }
 
     #[test]
