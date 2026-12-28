@@ -7971,6 +7971,7 @@ impl CommandContext {
                     };
 
                     let projection = crate::runtime::ui::MwndProjectionState {
+                        msg_waku_no: m.msg_waku_no,
                         bg_file: (!m.waku_file.is_empty()).then(|| m.waku_file.clone()),
                         filter_file: (!m.filter_file.is_empty()).then(|| m.filter_file.clone()),
                         filter_margin: m.filter_margin,
