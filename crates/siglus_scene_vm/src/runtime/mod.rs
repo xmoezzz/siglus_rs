@@ -610,6 +610,9 @@ pub struct CommandContext {
     msg_back_pressed: Option<ui::MsgBackHitAction>,
     stage_button_focus: Option<button_navigation::StageButton>,
     suppress_next_right_syscom_open: bool,
+    /// Reusable per-stage layer for SELBTN choice sprites so repeated choices
+    /// do not leak fresh Layer instances on every prompt.
+    pub(crate) selbtn_layers: std::collections::HashMap<i64, crate::layer::LayerId>,
 }
 
 /// Convert a high-resolution wall-clock interval into the integer-millisecond
@@ -875,7 +878,10 @@ impl CommandContext {
         // through to the restored scene. Without this, a stage that the live save menu
         // populated but the snapshot omits would survive across the load.
         self.backlog_wipe = None;
-        self.layers.clear_all();
+        self.layers.reset_all();
+        self.selbtn_layers.clear();
+        self.globals.mov.layer_id = None;
+        self.globals.mov.sprite_id = None;
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
         self.wait = wait::VmWait::default();
@@ -1758,6 +1764,7 @@ impl CommandContext {
             msg_back_pressed: None,
             stage_button_focus: None,
             suppress_next_right_syscom_open: false,
+            selbtn_layers: Default::default(),
         };
         ctx.set_active_append(initial_append.dir, initial_append.name);
         ctx.apply_gameexe_runtime_defaults();
@@ -2492,7 +2499,10 @@ impl CommandContext {
             self.controller_cursor_image = None;
         }
         self.solid_white = self.images.solid_rgba((255, 255, 255, 255));
-        self.layers.clear_all();
+        self.layers.reset_all();
+        self.selbtn_layers.clear();
+        self.globals.mov.layer_id = None;
+        self.globals.mov.sprite_id = None;
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
         self.font_cache = FontCache::with_layout_profile(self.font_cache.layout_profile());

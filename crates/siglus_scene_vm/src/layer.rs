@@ -412,6 +412,11 @@ impl Layer {
         }
     }
 
+    /// Reclaim all sprite slots in a layer whose logical owners have been reset.
+    pub fn reset_sprites(&mut self) {
+        self.sprites.clear();
+    }
+
     fn sprite_ids_sorted(&self) -> Vec<SpriteId> {
         let mut ids: Vec<SpriteId> = (0..self.sprites.len()).collect();
         ids.sort_by(|&a, &b| {
@@ -709,11 +714,27 @@ impl LayerManager {
         }
     }
 
+    /// Clear and shrink sprite storage for an exclusively owned transient layer
+    /// (such as `NEXT_STAGE` after a wipe finishes).
+    pub fn reset_layer(&mut self, id: LayerId) {
+        if let Some(layer) = self.layers.get_mut(id) {
+            layer.reset_sprites();
+        }
+    }
+
     pub fn clear_all(&mut self) {
         self.clear_bg();
         for layer in &mut self.layers {
             layer.clear_all_sprites();
         }
+    }
+
+    /// Drop all layers and sprite slots when every logical layer owner
+    /// (`GfxRuntime`, `UiRuntime`, `StageFormState`, `BtnSelect`, global `MOV`)
+    /// is simultaneously reset (for example on save load or local reinit).
+    pub fn reset_all(&mut self) {
+        self.clear_bg();
+        self.layers.clear();
     }
 
     pub fn reset_runtime_effects(&mut self) {
@@ -745,6 +766,16 @@ impl LayerManager {
         self.bg.fog_texture_image_id = None;
         for layer in &mut self.layers {
             for s in &mut layer.sprites {
+                if !s.visible
+                    && s.mask_image_id.is_none()
+                    && s.tonecurve_image_id.is_none()
+                    && s.wipe_src_image_id.is_none()
+                    && !s.light_enabled
+                    && !s.fog_enabled
+                    && s.wipe_fx_mode == 0
+                {
+                    continue;
+                }
                 s.mask_image_id = None;
                 s.mask_offset_x = 0;
                 s.mask_offset_y = 0;
@@ -792,26 +823,56 @@ impl LayerManager {
             out.push(RenderSprite::new(None, None, bg));
         }
 
+        let mut visible_ids = Vec::new();
         for (layer_id, layer) in self.layers.iter().enumerate() {
-            for sprite_id in layer.sprite_ids_sorted() {
+            visible_ids.clear();
+            for (sprite_id, s) in layer.sprites.iter().enumerate() {
+                if !s.visible || s.image_id.is_none() || s.alpha == 0 || s.tr == 0 {
+                    continue;
+                }
                 if exclude(layer_id, sprite_id) {
                     continue;
                 }
-                let s = &layer.sprites[sprite_id];
-                if !s.visible {
-                    continue;
-                }
-                if s.image_id.is_none() || s.alpha == 0 || s.tr == 0 {
-                    continue;
-                }
+                visible_ids.push(sprite_id);
+            }
+            if visible_ids.len() > 1 {
+                visible_ids.sort_by(|&a, &b| {
+                    let oa = layer.sprites[a].order;
+                    let ob = layer.sprites[b].order;
+                    oa.cmp(&ob).then(a.cmp(&b))
+                });
+            }
+            for &sprite_id in &visible_ids {
                 out.push(RenderSprite::new(
                     Some(layer_id),
                     Some(sprite_id),
-                    s.clone(),
+                    layer.sprites[sprite_id].clone(),
                 ));
             }
         }
 
         out
+    }
+}
+
+#[cfg(test)]
+mod layer_reclaim_tests {
+    use super::*;
+
+    #[test]
+    fn reset_all_and_reset_layer_reclaim_dead_layers_and_sprites() {
+        let mut mgr = LayerManager::new();
+        let l0 = mgr.create_layer();
+        let l1 = mgr.create_layer();
+        for _ in 0..10 {
+            mgr.layer_mut(l0).unwrap().create_sprite();
+            mgr.layer_mut(l1).unwrap().create_sprite();
+        }
+        assert_eq!(mgr.layer(l1).unwrap().sprites.len(), 10);
+        mgr.reset_layer(l1);
+        assert!(mgr.layer(l1).unwrap().sprites.is_empty());
+
+        mgr.reset_all();
+        assert!(mgr.layer(0).is_none());
     }
 }

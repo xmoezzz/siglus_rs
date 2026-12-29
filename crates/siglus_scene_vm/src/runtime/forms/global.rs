@@ -477,6 +477,7 @@ fn hide_selbtn_object_backing(
             {
                 sprite.visible = false;
                 sprite.image_id = None;
+                sprite.emote_render = None;
             }
         }
         crate::runtime::globals::ObjectBackend::Number {
@@ -520,8 +521,20 @@ fn clear_existing_stage_btnselitems(ctx: &mut CommandContext, stage_idx: i64) {
     }
 }
 
+fn ensure_selbtn_layer(ctx: &mut CommandContext, stage_idx: i64) -> crate::layer::LayerId {
+    if let Some(&layer_id) = ctx.selbtn_layers.get(&stage_idx)
+        && ctx.layers.layer(layer_id).is_some()
+    {
+        return layer_id;
+    }
+    let layer_id = ctx.layers.create_layer();
+    ctx.selbtn_layers.insert(stage_idx, layer_id);
+    layer_id
+}
+
 fn make_selbtn_image_object(
     ctx: &mut CommandContext,
+    stage_idx: i64,
     file_name: &str,
     patno: u32,
     width: i64,
@@ -536,7 +549,7 @@ fn make_selbtn_image_object(
         .get(&img_id)
         .map(|img| (img.width.max(1), img.height.max(1)))
         .unwrap_or((width.max(1) as u32, height.max(1) as u32));
-    let layer_id = ctx.layers.create_layer();
+    let layer_id = ensure_selbtn_layer(ctx, stage_idx);
     let sprite_id = ctx
         .layers
         .layer_mut(layer_id)
@@ -596,6 +609,7 @@ fn make_selbtn_image_object(
 
 fn make_selbtn_text_object(
     ctx: &mut CommandContext,
+    stage_idx: i64,
     choice: &crate::runtime::globals::BtnSelectChoiceState,
     tmpl: &crate::runtime::tables::SelBtnTemplate,
     color_no: i64,
@@ -701,7 +715,7 @@ fn make_selbtn_text_object(
         bold: ctx.effective_font_bold(),
     };
 
-    let layer_id = ctx.layers.create_layer();
+    let layer_id = ensure_selbtn_layer(ctx, stage_idx);
     let mut glyphs = Vec::with_capacity(placements.len());
     let mut bounds_min_x = i64::MAX;
     let mut bounds_min_y = i64::MAX;
@@ -984,6 +998,7 @@ fn prepare_stage_btnselitems_from_state(
         item.generated_objects.push(
             make_selbtn_image_object(
                 ctx,
+                stage_idx,
                 base_file,
                 0,
                 item.size.0,
@@ -997,6 +1012,7 @@ fn prepare_stage_btnselitems_from_state(
         item.generated_objects.push(
             make_selbtn_image_object(
                 ctx,
+                stage_idx,
                 filter_file,
                 0,
                 item.size.0,
@@ -1007,7 +1023,9 @@ fn prepare_stage_btnselitems_from_state(
             )
             .unwrap_or_default(),
         );
-        if let Some(obj) = make_selbtn_text_object(ctx, choice, &tmpl, item.color, item.selected) {
+        if let Some(obj) =
+            make_selbtn_text_object(ctx, stage_idx, choice, &tmpl, item.color, item.selected)
+        {
             item.generated_objects.push(obj);
         }
         prepared.push(item);
