@@ -4737,6 +4737,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             });
             ctx.globals.syscom.last_menu_call = RETURN_TO_SEL;
             ctx.globals.syscom.menu_open = false;
+            ctx.request_proc_boundary(crate::runtime::ProcKind::Script);
         }
         RETURN_TO_MENU => {
             let leave_msgbk = params
@@ -4756,6 +4757,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             });
             ctx.globals.syscom.last_menu_call = RETURN_TO_MENU;
             ctx.globals.syscom.menu_open = false;
+            ctx.request_proc_boundary(crate::runtime::ProcKind::Script);
         }
         END_GAME => {
             ctx.globals.syscom.pending_proc = Some(SyscomPendingProc {

@@ -594,6 +594,11 @@ pub struct CommandContext {
     pending_backlog_message: bool,
     // A system wipe must not overwrite the scenario's NEXT stage.
     pub(crate) backlog_wipe: Option<(BacklogWipe, globals::WipeState)>,
+    /// Mirrors original `Gp_global->system_black_out` (`+0x1a4`): armed by
+    /// `GAME_END_WIPE` so frames rendered after the fade-out completes (before
+    /// `END_GAME` exits or `RETURN_TO_MENU` restarts) stay black instead of
+    /// flashing the previous scene.
+    pub(crate) system_black_out: bool,
     /// Gp_backlog_save is session state, independent of saved history and scene resets.
     pub(crate) backlog_saves: std::collections::HashMap<[u16; 7], LocalSaveSnapshot>,
 
@@ -875,6 +880,7 @@ impl CommandContext {
         // through to the restored scene. Without this, a stage that the live save menu
         // populated but the snapshot omits would survive across the load.
         self.backlog_wipe = None;
+        self.system_black_out = false;
         self.layers.clear_all();
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
@@ -1750,6 +1756,7 @@ impl CommandContext {
             has_selection_snapshot: false,
             pending_backlog_message: false,
             backlog_wipe: None,
+            system_black_out: false,
             backlog_saves: Default::default(),
             frame_clock_last: None,
             frame_clock_sub_ms_ns: 0,
@@ -2637,6 +2644,7 @@ impl CommandContext {
         self.globals.syscom.msg_back_resume_depth = None;
         self.pending_backlog_message = false;
         self.backlog_wipe = None;
+        self.system_black_out = false;
         self.frame_clock_last = None;
         self.frame_clock_sub_ms_ns = 0;
         self.last_button_hover_sound_pos = None;
@@ -6428,15 +6436,16 @@ impl CommandContext {
         Some(tid)
     }
 
-    /// Poll only on the host thread. Hold the final black frame until the
-    /// snapshot replaces the old scene, even if no input arrives.
-    pub fn poll_backlog_wipe(&mut self, direction: BacklogWipe) -> bool {
-        if let Some((_, wipe)) = &self.backlog_wipe {
-            if !wipe.is_done() {
-                return false;
+    fn poll_system_wipe(&mut self, direction: BacklogWipe, black_out: bool) -> bool {
+        if let Some((active_direction, wipe)) = &self.backlog_wipe {
+            if *active_direction == direction {
+                if !wipe.is_done() {
+                    return false;
+                }
+                self.backlog_wipe = None;
+                return true;
             }
             self.backlog_wipe = None;
-            return true;
         }
         let (kind, time) = self.gameexe_pair_default("LOAD.WIPE", (0, 1000));
         let skip = self.globals.syscom.original_config.no_wipe_anime_flag || time <= 0;
@@ -6444,6 +6453,11 @@ impl CommandContext {
             let _ = self.bgm.stop_fade(if skip { 0 } else { time });
             let _ = self.koe.stop(None);
             let _ = self.pcm.stop_all(None);
+        }
+        if black_out {
+            self.system_black_out = true;
+        } else if direction == BacklogWipe::In {
+            self.system_black_out = false;
         }
         if skip {
             return true;
@@ -6467,6 +6481,22 @@ impl CommandContext {
         );
         self.backlog_wipe = Some((direction, wipe));
         false
+    }
+
+    /// Poll only on the host thread. Hold the final black frame until the
+    /// snapshot replaces the old scene, even if no input arrives.
+    pub fn poll_backlog_wipe(&mut self, direction: BacklogWipe) -> bool {
+        self.poll_system_wipe(direction, false)
+    }
+
+    /// Poll `GAME_END_WIPE` (`tnm_game_end_wipe_proc`) on the host thread.
+    ///
+    /// Uses the full-screen `SYSTEM_OUT` wipe range (fading the live stage and
+    /// EXCALL layers to black without mutating `FRONT`/`NEXT`) and arms
+    /// `system_black_out` so trailing frames before exit or menu restart stay
+    /// black.
+    pub fn poll_game_end_wipe(&mut self) -> bool {
+        self.poll_system_wipe(BacklogWipe::Out, true)
     }
 
     fn msg_back_load_call(&mut self, index: usize) {
@@ -8847,6 +8877,13 @@ impl CommandContext {
     }
 
     fn render_frame_with_effects_inner(&mut self, include_mouse_cursor: bool) -> RenderFrame {
+        if self.backlog_wipe.is_none() && self.system_black_out {
+            let mut list = Vec::new();
+            if include_mouse_cursor {
+                self.append_mouse_cursor_sprite(&mut list);
+            }
+            return RenderFrame::ordinary(list);
+        }
         let (pre_wipe_list, debug_lines, mut object_keys) = self.build_render_list_pre_wipe();
         let frame = if let Some((direction, wipe)) = &self.backlog_wipe {
             let mut scene = pre_wipe_list;
@@ -18084,6 +18121,99 @@ mod msg_back_voice_tests {
         }
         ctx.globals.syscom.original_config.no_wipe_anime_flag = true;
         assert!(ctx.poll_backlog_wipe(BacklogWipe::In));
+    }
+
+    fn context_with_visible_sprite() -> CommandContext {
+        let mut ctx = CommandContext::new(PathBuf::from("."));
+        let layer_id = ctx.layers.create_layer();
+        let sprite_id = ctx.layers.layer_mut(layer_id).unwrap().create_sprite();
+        let image_id = ctx.images.solid_rgba((255, 255, 255, 255));
+        let sprite = ctx
+            .layers
+            .layer_mut(layer_id)
+            .unwrap()
+            .sprite_mut(sprite_id)
+            .unwrap();
+        sprite.visible = true;
+        sprite.image_id = Some(image_id);
+        sprite.size_mode = SpriteSizeMode::Explicit {
+            width: 128,
+            height: 128,
+        };
+        ctx
+    }
+
+    #[test]
+    fn game_end_wipe_fades_live_scene_to_black_and_holds_black_out() {
+        let mut ctx = context_with_visible_sprite();
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#LOAD.WIPE=0,123",
+        ));
+        let live_frame = ctx.render_frame_with_effects();
+        assert!(!live_frame.sprites.is_empty());
+
+        let before = ctx.globals.local_game_time;
+        assert!(!ctx.poll_game_end_wipe());
+        assert!(ctx.system_black_out);
+
+        let start_frame = ctx.render_frame_with_effects();
+        let plan = start_frame
+            .wipe
+            .as_ref()
+            .expect("GAME_END_WIPE should emit a system wipe plan");
+        assert!(
+            plan.current.is_empty(),
+            "SYSTEM_OUT destination (FRONT) must be black"
+        );
+        assert!(
+            !plan.next.is_empty(),
+            "SYSTEM_OUT source (NEXT) must hold the live scene"
+        );
+        assert_eq!(plan.progress, 0.0);
+
+        ctx.tick_frame();
+        let (_, wipe) = ctx.backlog_wipe.as_mut().unwrap();
+        wipe.advance(0);
+        wipe.advance(122);
+        assert!(!wipe.is_done());
+        assert!(!ctx.poll_game_end_wipe());
+
+        let (_, wipe) = ctx.backlog_wipe.as_mut().unwrap();
+        wipe.advance(1);
+        assert!(ctx.poll_game_end_wipe());
+        assert!(ctx.backlog_wipe.is_none());
+        assert_eq!(ctx.globals.local_game_time, before);
+        assert!(ctx.system_black_out);
+
+        // Trailing frames after GAME_END_WIPE finishes must stay pure black
+        // instead of flashing the pre-exit gameplay scene.
+        let black_frame = ctx.render_frame_with_effects();
+        assert!(black_frame.wipe.is_none());
+        assert!(black_frame.sprites.is_empty());
+
+        // Returning to menu or loading a snapshot clears system_black_out.
+        ctx.reset_for_scene_restart();
+        assert!(!ctx.system_black_out);
+
+        ctx.system_black_out = true;
+        ctx.begin_runtime_load_apply();
+        assert!(!ctx.system_black_out);
+    }
+
+    #[test]
+    fn game_end_wipe_with_no_wipe_anime_still_arms_black_out() {
+        let mut ctx = context_with_visible_sprite();
+        ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#LOAD.WIPE=0,123",
+        ));
+        ctx.globals.syscom.original_config.no_wipe_anime_flag = true;
+        assert!(ctx.poll_game_end_wipe());
+        assert!(ctx.backlog_wipe.is_none());
+        assert!(ctx.system_black_out);
+
+        let black_frame = ctx.render_frame_with_effects();
+        assert!(black_frame.wipe.is_none());
+        assert!(black_frame.sprites.is_empty());
     }
 
     #[test]

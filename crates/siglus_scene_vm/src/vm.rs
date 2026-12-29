@@ -16936,6 +16936,37 @@ mod command_dispatch_tests {
     }
 
     #[test]
+    fn syscom_return_to_menu_and_sel_yield_script_proc_immediately() {
+        use crate::runtime::globals::SyscomPendingProcKind;
+
+        let mut vm = test_vm();
+        for (op, expected_kind) in [
+            (
+                constants::elm_value::SYSCOM_RETURN_TO_MENU,
+                SyscomPendingProcKind::ReturnToMenu,
+            ),
+            (
+                constants::elm_value::SYSCOM_RETURN_TO_SEL,
+                SyscomPendingProcKind::ReturnToSel,
+            ),
+        ] {
+            let generation = vm.ctx.proc_generation();
+            let mut args = vec![Value::Int(0), Value::Int(1), Value::Int(1)];
+            vm.exec_command(
+                vec![constants::elm_value::GLOBAL_SYSCOM, op],
+                0,
+                vm.cfg.fm_void,
+                &mut args,
+            )
+            .unwrap();
+            assert_ne!(vm.ctx.proc_generation(), generation);
+            let pending = vm.ctx.globals.syscom.pending_proc.as_ref().unwrap();
+            assert_eq!(pending.kind, expected_kind);
+            assert!(pending.fade_out);
+        }
+    }
+
+    #[test]
     fn user_string_commands_extract_map_date_and_time() {
         use crate::runtime::forms::codes::str_op;
 
