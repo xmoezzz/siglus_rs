@@ -9854,6 +9854,7 @@ struct ObjectRenderInfo {
     blend: crate::layer::SpriteBlend,
     child_sort_type: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
     billboard: bool,
     file_name: Option<String>,
     mesh_animation: crate::mesh3d::MeshAnimationState,
@@ -10964,6 +10965,7 @@ struct ButtonObjectRenderInfo {
     tr_rep: i64,
     world_no: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
 }
 
 fn fetch_bound_render_sprites_for_hit(
@@ -11101,6 +11103,36 @@ fn button_object_render_info(
     } else {
         None
     };
+    let src_clip = if extra(ids.obj_src_clip_use, obj.base.src_clip_use) != 0 {
+        Some(ClipRect {
+            left: object_event_value(
+                ids,
+                obj,
+                ids.obj_src_clip_left_eve,
+                extra(ids.obj_src_clip_left, obj.base.src_clip_left),
+            ) as i32,
+            top: object_event_value(
+                ids,
+                obj,
+                ids.obj_src_clip_top_eve,
+                extra(ids.obj_src_clip_top, obj.base.src_clip_top),
+            ) as i32,
+            right: object_event_value(
+                ids,
+                obj,
+                ids.obj_src_clip_right_eve,
+                extra(ids.obj_src_clip_right, obj.base.src_clip_right),
+            ) as i32,
+            bottom: object_event_value(
+                ids,
+                obj,
+                ids.obj_src_clip_bottom_eve,
+                extra(ids.obj_src_clip_bottom, obj.base.src_clip_bottom),
+            ) as i32,
+        })
+    } else {
+        None
+    };
     ButtonObjectRenderInfo {
         disp: extra(ids.obj_disp, gfx_disp().unwrap_or(obj.base.disp)) != 0,
         x: object_event_value(
@@ -11180,6 +11212,7 @@ fn button_object_render_info(
         tr_rep,
         world_no: extra(ids.obj_world, obj.base.world),
         dst_clip,
+        src_clip,
     }
 }
 
@@ -11199,6 +11232,7 @@ fn apply_button_object_render_info_to_sprite(sprite: &mut Sprite, info: &ButtonO
     sprite.rotate_y = info.rotate_y as f32 * std::f32::consts::PI / 1800.0;
     sprite.tr = ((info.tr.clamp(0, 255) * info.tr_rep.clamp(0, 255)) / 255).clamp(0, 255) as u8;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_button_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ButtonObjectRenderInfo) {
@@ -13549,6 +13583,29 @@ fn effective_object_info(
     } else {
         None
     };
+    let src_clip = if base.src_clip_use != 0 {
+        Some(ClipRect {
+            left: event_or_base!(
+                ids.obj_src_clip_left,
+                ids.obj_src_clip_left_eve,
+                src_clip_left
+            ) as i32,
+            top: event_or_base!(ids.obj_src_clip_top, ids.obj_src_clip_top_eve, src_clip_top)
+                as i32,
+            right: event_or_base!(
+                ids.obj_src_clip_right,
+                ids.obj_src_clip_right_eve,
+                src_clip_right
+            ) as i32,
+            bottom: event_or_base!(
+                ids.obj_src_clip_bottom,
+                ids.obj_src_clip_bottom_eve,
+                src_clip_bottom
+            ) as i32,
+        })
+    } else {
+        None
+    };
 
     let x_rep_total = obj
         .runtime
@@ -13629,6 +13686,7 @@ fn effective_object_info(
         blend: crate::layer::SpriteBlend::from_i64(base.blend),
         child_sort_type: base.child_sort_type,
         dst_clip,
+        src_clip,
         billboard: obj.object_type == 7,
         file_name: obj.file_name.clone(),
         mesh_animation: obj.mesh_animation_state.clone(),
@@ -14574,6 +14632,7 @@ fn apply_object_render_info_to_sprite(sprite: &mut Sprite, info: &ObjectRenderIn
     sprite.color_b = info.color_b.clamp(0, 255) as u8;
     sprite.blend = info.blend;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ObjectRenderInfo) {
@@ -19180,6 +19239,63 @@ mod load_message_window_tests {
         });
         assert!(forms::syscom::dispatch(&mut ctx, form_id, &[Value::Int(0)]).unwrap());
         assert!(!ctx.globals.syscom.original_config.skip_wipe_anime_flag);
+    }
+
+    #[test]
+    fn object_render_info_applies_src_clip_to_sprites_and_button_hit_sprites() {
+        let ctx = CommandContext::new(std::env::temp_dir().join("siglus-src-clip-render-info"));
+        let mut obj = globals::ObjectState::default();
+        obj.used = true;
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_use, 1);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_left, 0);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_top, 0);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_right, 95);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_bottom, 18);
+
+        let info = effective_object_info(&ctx, 1, 0, &obj);
+        assert_eq!(
+            info.src_clip,
+            Some(ClipRect {
+                left: 0,
+                top: 0,
+                right: 95,
+                bottom: 18,
+            })
+        );
+
+        let mut sprite = Sprite::default();
+        assert_eq!(sprite.src_clip, None);
+        apply_object_render_info_to_sprite(&mut sprite, &info);
+        assert_eq!(sprite.src_clip, info.src_clip);
+
+        let btn_info = button_object_render_info(&ctx.ids, &ctx.gfx, 1, 0, &obj);
+        let mut hit_sprite = Sprite::default();
+        apply_button_object_render_info_to_sprite(&mut hit_sprite, &btn_info);
+        assert_eq!(hit_sprite.src_clip, info.src_clip);
+
+        // An active src_clip_right event interpolates cur_value while rendering.
+        obj.runtime
+            .prop_events
+            .src_clip_right
+            .set_event(195, 100, 0, 0, 0);
+        obj.runtime.prop_events.src_clip_right.tick(50);
+        let anim_info = effective_object_info(&ctx, 1, 0, &obj);
+        assert_eq!(
+            anim_info.src_clip,
+            Some(ClipRect {
+                left: 0,
+                top: 0,
+                right: 145,
+                bottom: 18,
+            })
+        );
+
+        // Clearing src_clip_use resets src_clip to None even if the backing sprite still held one.
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_use, 0);
+        let cleared_info = effective_object_info(&ctx, 1, 0, &obj);
+        apply_object_render_info_to_sprite(&mut sprite, &cleared_info);
+        assert_eq!(sprite.src_clip, None);
     }
 }
 
