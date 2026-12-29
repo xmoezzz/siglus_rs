@@ -4696,7 +4696,16 @@ impl CommandContext {
 
         // flow_proc.cpp::tnm_message_wait_proc(): click/message-skip first
         // forces every pending glyph visible, then MESSAGE_WAIT can pop.
+        // During message skip, the original force-display path also ends any
+        // active MWND open animation (such as AUTO_MESSAGE_OPEN without an
+        // explicit OPEN_WAIT) so skipped lines render at full opacity even
+        // when text is already revealed (msg_nowait / key-wait).
         let skipping_msg_before_reveal = self.runtime_is_skipping_msg();
+        if skipping_msg_before_reveal
+            && (self.wait.message_reveal_waiting() || self.wait.message_key_waiting())
+        {
+            self.ui.finish_mwnd_open_animation();
+        }
         if self.wait.message_reveal_waiting()
             && (self.msg_wait_skip_by_click || skipping_msg_before_reveal)
             && !self.ui.message_wait_text_fully_revealed()
@@ -19030,6 +19039,54 @@ mod load_message_window_tests {
         ctx.begin_runtime_load_apply();
         assert!(!ctx.globals.syscom.hide_mwnd.onoff);
         assert!(!ctx.globals.syscom.hide_mwnd.enable);
+    }
+
+    #[test]
+    fn message_skip_finishes_auto_open_animation_for_revealing_and_instant_text() {
+        // Case 1: unrevealed text in MESSAGE_WAIT while AUTO_MESSAGE_OPEN fade is running.
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-skip-open-anim-1"));
+        ctx.ui.begin_mwnd_open(1, 250);
+        assert!(ctx.ui.mwnd.anim.started_at.is_some());
+        ctx.ui.set_message("Hello world".to_string());
+        ctx.ui.mwnd.msg.visible_chars = 0;
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_message_reveal_then_key();
+        ctx.input.on_key_down(input::VmKey::Control);
+
+        let _ = ctx.wait_poll();
+        assert!(ctx.ui.mwnd.anim.started_at.is_none());
+        assert_eq!(ctx.ui.mwnd.anim.progress, 1.0);
+        assert!(ctx.ui.mwnd.anim.visible);
+
+        // Case 2: already-revealed text (e.g. instant text / key-wait) while open fade is running.
+        let mut ctx2 = CommandContext::new(std::env::temp_dir().join("siglus-skip-open-anim-2"));
+        ctx2.ui.begin_mwnd_open(1, 250);
+        ctx2.ui.set_message("Instant line".to_string());
+        ctx2.ui.reveal_message_now();
+        ctx2.ui.begin_wait_message();
+        ctx2.wait.wait_message_reveal_then_key();
+        assert!(ctx2.wait.finish_message_reveal());
+        assert!(ctx2.wait.message_key_waiting());
+        ctx2.input.on_key_down(input::VmKey::Control);
+
+        let _ = ctx2.wait_poll();
+        assert!(ctx2.ui.mwnd.anim.started_at.is_none());
+        assert_eq!(ctx2.ui.mwnd.anim.progress, 1.0);
+        assert!(ctx2.ui.mwnd.anim.visible);
+    }
+
+    #[test]
+    fn finish_mwnd_open_animation_does_not_disturb_close_animation() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-skip-close-guard"));
+        ctx.ui.show_message_bg(true);
+        ctx.ui.set_message("Closing".to_string());
+        ctx.ui.begin_mwnd_close(1, 250);
+        assert!(!ctx.ui.mwnd.anim.target_visible);
+        assert!(ctx.ui.mwnd.anim.started_at.is_some());
+
+        ctx.ui.finish_mwnd_open_animation();
+        assert!(ctx.ui.mwnd.anim.started_at.is_some());
+        assert!(!ctx.ui.mwnd.anim.target_visible);
     }
 }
 

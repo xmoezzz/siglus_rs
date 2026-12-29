@@ -2715,6 +2715,14 @@ impl UiRuntime {
         }
     }
 
+    /// Snap an in-progress message window open transition to fully visible
+    /// without disturbing close animations or already-hidden windows.
+    pub fn finish_mwnd_open_animation(&mut self) {
+        if self.mwnd.anim.target_visible && self.mwnd.anim.started_at.is_some() {
+            self.finish_mwnd_animation();
+        }
+    }
+
     pub fn set_message_filter(&mut self, img: Option<ImageHandle>) {
         self.mwnd.waku.filter_image = img;
     }
