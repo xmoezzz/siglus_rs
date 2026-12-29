@@ -102,6 +102,12 @@ impl PollingPads {
         }
     }
 
+    pub(crate) fn has_connected_gamepad(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source.gamepads().next().is_some())
+    }
+
     pub(crate) fn poll(&mut self, host: &mut crate::host::SiglusHost, active: bool) {
         let Some(source) = self.source.as_mut() else {
             return;

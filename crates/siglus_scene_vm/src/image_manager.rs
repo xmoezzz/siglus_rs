@@ -499,6 +499,13 @@ impl ImageManager {
         Some((entry.img.clone(), entry.version))
     }
 
+    pub fn version_by_key(&self, key: ImageKey) -> Option<u64> {
+        let registered = self.images.get(&key)?;
+        let album = registered.album.upgrade()?;
+        let frames = album.frames.read().expect("image album lock poisoned");
+        frames.get(registered.cut).map(|entry| entry.version)
+    }
+
     /// Script-visible canvas size, independent of the cropped GPU texture.
     /// The number of cuts in the album an image belongs to (a G00's
     /// pattern count).

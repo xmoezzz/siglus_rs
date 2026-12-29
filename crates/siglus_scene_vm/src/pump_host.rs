@@ -71,6 +71,9 @@ struct PumpApp {
     physical_pixels: bool,
     window_mode: WindowModeState,
     gamepad: crate::desktop_controller::PollingPads,
+    next_gamepad_poll_at: Option<std::time::Instant>,
+    pending_redraw: bool,
+    last_ime_state: Option<Option<(i32, i32, u32, u32)>>,
 }
 
 /// Keep native window observations separate from script/config requests.
@@ -163,6 +166,9 @@ impl PumpApp {
             native_messagebox_user_data: std::ptr::null_mut(),
             window_mode: WindowModeState::default(),
             gamepad: crate::desktop_controller::PollingPads::new(),
+            next_gamepad_poll_at: None,
+            pending_redraw: true,
+            last_ime_state: None,
         }
     }
 
@@ -248,7 +254,15 @@ impl PumpApp {
         let (gw, gh) = host.logical_size();
         let viewport = surface.map(|s| DesktopViewport::fit(s.width, s.height, gw, gh));
         match event {
-            WindowEvent::Focused(false) => host.vm_mut().ctx.release_controller(),
+            WindowEvent::Focused(false) => {
+                host.vm_mut().ctx.release_controller();
+                self.pending_redraw = true;
+            }
+            WindowEvent::Focused(true)
+            | WindowEvent::Occluded(false)
+            | WindowEvent::ScaleFactorChanged { .. } => {
+                self.pending_redraw = true;
+            }
             WindowEvent::CloseRequested => {
                 self.exit_requested = true;
                 elwt.exit();
@@ -256,6 +270,7 @@ impl PumpApp {
             WindowEvent::SurfaceResized(size) => {
                 let sf = scale as f32;
                 resize_game_viewport(host, size.width, size.height, sf);
+                self.pending_redraw = true;
             }
             WindowEvent::KeyboardInput {
                 event:
@@ -275,6 +290,7 @@ impl PumpApp {
                 {
                     host.text_input(text);
                 }
+                self.pending_redraw = true;
             }
             WindowEvent::KeyboardInput {
                 event:
@@ -288,10 +304,20 @@ impl PumpApp {
                 if let Some(k) = map_keycode(code) {
                     host.key_up(k);
                 }
+                self.pending_redraw = true;
             }
-            WindowEvent::Ime(Ime::Preedit(text, cursor)) => host.ime_preedit(&text, cursor),
-            WindowEvent::Ime(Ime::Commit(text)) => host.text_input(&text),
-            WindowEvent::Ime(Ime::Disabled) => host.ime_disabled(),
+            WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
+                host.ime_preedit(&text, cursor);
+                self.pending_redraw = true;
+            }
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                host.text_input(&text);
+                self.pending_redraw = true;
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                host.ime_disabled();
+                self.pending_redraw = true;
+            }
             WindowEvent::Ime(Ime::Enabled) => {}
             WindowEvent::PointerMoved {
                 position,
@@ -308,6 +334,7 @@ impl PumpApp {
                 };
                 let (x, y) = viewport.game_position(position.x, position.y);
                 host.mouse_move(x, y);
+                self.pending_redraw = true;
             }
             WindowEvent::PointerButton {
                 state,
@@ -338,6 +365,7 @@ impl PumpApp {
                         (ElementState::Released, b) => host.mouse_up(b),
                     }
                 }
+                self.pending_redraw = true;
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
@@ -346,12 +374,14 @@ impl PumpApp {
                     _ => 0,
                 };
                 host.mouse_wheel(dy);
+                self.pending_redraw = true;
             }
             WindowEvent::RedrawRequested => {
+                self.pending_redraw = false;
                 if let Some(window) = self.window.as_ref() {
                     self.window_mode
                         .observe(&mut host.vm_mut().ctx, window.fullscreen().is_some());
-                    apply_ime_window_state(*window, host);
+                    apply_ime_window_state(*window, host, &mut self.last_ime_state);
                     self.gamepad.poll(host, window.has_focus());
                 }
                 let status = parse_bool_exit(host.step(16), "siglus_pump_step/redraw");
@@ -416,15 +446,43 @@ impl ApplicationHandler for PumpApp {
     }
 
     fn about_to_wait(&mut self, elwt: &dyn ActiveEventLoop) {
+        const IDLE_GAMEPAD_POLL_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
+
         if self.exit_requested {
             elwt.exit();
             return;
         }
-        if let Some(w) = self.window.as_ref() {
-            w.request_redraw();
+        let (Some(window), Some(host)) = (self.window.as_ref(), self.host.as_ref()) else {
+            elwt.set_control_flow(ControlFlow::Wait);
+            return;
+        };
+        if host.vsync_disabled() {
+            self.pending_redraw = false;
+            self.next_gamepad_poll_at = None;
+            window.request_redraw();
+            elwt.set_control_flow(ControlFlow::Poll);
+            return;
         }
-        // elwt.set_control_flow(ControlFlow::WaitUntil(std::time::Instant::now() + Duration::from_millis(16)));
-        elwt.set_control_flow(ControlFlow::Poll);
+        if self.pending_redraw || host.needs_continuous_tick() {
+            self.pending_redraw = false;
+            self.next_gamepad_poll_at = None;
+            window.request_redraw();
+            elwt.set_control_flow(ControlFlow::Wait);
+        } else if self.gamepad.has_connected_gamepad() {
+            let now = std::time::Instant::now();
+            let due = self.next_gamepad_poll_at.unwrap_or(now);
+            if now >= due {
+                window.request_redraw();
+                let next = now + IDLE_GAMEPAD_POLL_PERIOD;
+                self.next_gamepad_poll_at = Some(next);
+                elwt.set_control_flow(ControlFlow::WaitUntil(next));
+            } else {
+                elwt.set_control_flow(ControlFlow::WaitUntil(due));
+            }
+        } else {
+            self.next_gamepad_poll_at = None;
+            elwt.set_control_flow(ControlFlow::Wait);
+        }
     }
 }
 
@@ -434,18 +492,34 @@ fn resize_game_viewport(host: &mut SiglusHost, width: u32, height: u32, scale: f
     host.resize_with_logical_viewport(width.max(1), height.max(1), scale, gw, gh, x, y, w, h);
 }
 
-fn apply_ime_window_state(window: &dyn Window, host: &mut SiglusHost) {
-    if let Some((x, y, width, height)) = host.vm_mut().ctx.focused_editbox_ime_area() {
+fn apply_ime_window_state(
+    window: &dyn Window,
+    host: &mut SiglusHost,
+    last_state: &mut Option<Option<(i32, i32, u32, u32)>>,
+) {
+    let desired = if let Some((x, y, width, height)) = host.vm_mut().ctx.focused_editbox_ime_area()
+    {
         let surface = window.surface_size();
         let (gw, gh) = host.logical_size();
         let viewport = DesktopViewport::fit(surface.width, surface.height, gw, gh);
         let (px, py) = viewport.surface_position(x.max(0) as f64, y.max(0) as f64);
         let (pw, ph) = viewport.surface_extent(width.max(1) as f64, height.max(1) as f64);
-        let position =
-            winit::dpi::PhysicalPosition::new(px.round() as i32, py.round() as i32).into();
-        let size =
-            winit::dpi::PhysicalSize::new(pw.round().max(1.0) as u32, ph.round().max(1.0) as u32)
-                .into();
+        Some((
+            px.round() as i32,
+            py.round() as i32,
+            pw.round().max(1.0) as u32,
+            ph.round().max(1.0) as u32,
+        ))
+    } else {
+        None
+    };
+    if *last_state == Some(desired) {
+        return;
+    }
+    *last_state = Some(desired);
+    if let Some((px, py, pw, ph)) = desired {
+        let position = winit::dpi::PhysicalPosition::new(px, py).into();
+        let size = winit::dpi::PhysicalSize::new(pw, ph).into();
         crate::ime::enable_ime(window, position, size);
     } else {
         crate::ime::disable_ime(window);
@@ -802,7 +876,7 @@ pub fn run_game(game_root: &str, physical_pixels: bool) -> i32 {
             return 1;
         }
     };
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let config = SiglusHostConfig::new(PathBuf::from(game_root));
     let mut app = PumpApp::new(config);
     app.physical_pixels = physical_pixels;

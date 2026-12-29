@@ -3858,6 +3858,15 @@ impl<'a> SceneVm<'a> {
                 }
             }
         }
+        fn object_has_frame_action_recursive(obj: &crate::runtime::globals::ObjectState) -> bool {
+            !obj.frame_action.cmd_name.is_empty()
+                || obj.frame_action_ch.iter().any(|fa| !fa.cmd_name.is_empty())
+                || obj
+                    .runtime
+                    .child_objects
+                    .iter()
+                    .any(object_has_frame_action_recursive)
+        }
         let mut stage_form_ids: Vec<u32> = self.ctx.globals.stage_forms.keys().copied().collect();
         stage_form_ids.sort_unstable();
         for form_id in stage_form_ids {
@@ -3873,6 +3882,7 @@ impl<'a> SceneVm<'a> {
                 for (obj_idx, obj) in objs.iter().enumerate() {
                     if st.is_embedded_object_slot(stage_idx, obj_idx)
                         || !st.object_slot_is_used(stage_idx, obj_idx)
+                        || !object_has_frame_action_recursive(obj)
                     {
                         continue;
                     }
@@ -3902,6 +3912,9 @@ impl<'a> SceneVm<'a> {
                 };
                 for (mwnd_idx, mwnd) in mwnds.iter().enumerate() {
                     for (obj_idx, obj) in mwnd.button_list.iter().enumerate() {
+                        if !object_has_frame_action_recursive(obj) {
+                            continue;
+                        }
                         let mut object_chain = vec![
                             form_id as i32,
                             self.ctx.ids.elm_array,
@@ -3922,6 +3935,9 @@ impl<'a> SceneVm<'a> {
                         );
                     }
                     for (obj_idx, obj) in mwnd.face_list.iter().enumerate() {
+                        if !object_has_frame_action_recursive(obj) {
+                            continue;
+                        }
                         let mut object_chain = vec![
                             form_id as i32,
                             self.ctx.ids.elm_array,
@@ -3942,6 +3958,9 @@ impl<'a> SceneVm<'a> {
                         );
                     }
                     for (obj_idx, obj) in mwnd.object_list.iter().enumerate() {
+                        if !object_has_frame_action_recursive(obj) {
+                            continue;
+                        }
                         let mut object_chain = vec![
                             form_id as i32,
                             self.ctx.ids.elm_array,

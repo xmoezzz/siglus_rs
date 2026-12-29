@@ -3439,6 +3439,11 @@ impl Renderer {
     }
 
     fn ensure_texture_uploaded(&mut self, images: &ImageManager, key: ImageKey) -> Result<()> {
+        if let Some(tex) = self.textures.get(&key)
+            && images.version_by_key(key) == Some(tex.version)
+        {
+            return Ok(());
+        }
         let Some(id) = images.image_handle(key) else {
             return Ok(());
         };

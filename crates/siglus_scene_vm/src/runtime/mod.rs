@@ -1018,7 +1018,12 @@ impl CommandContext {
         {
             return true;
         }
-        if self.globals.mov.playing || self.globals.wipe.is_some() {
+        if self.globals.mov.playing
+            || self.globals.wipe.is_some()
+            || self.backlog_wipe.is_some()
+            || self.runtime_is_skipping()
+            || self.runtime_is_skipping_msg()
+        {
             return true;
         }
         if self.custom_mouse_cursor_needs_tick() {
@@ -17439,6 +17444,25 @@ mod skip_state_parity_tests {
         // release is not a MESSAGE_KEY_WAIT decision.
         assert!(ctx.wait.message_key_waiting());
         assert!(ctx.ui.message_waiting());
+    }
+
+    #[test]
+    fn static_message_wait_can_sleep_until_auto_or_skip_is_active() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.ui.set_message("Static line".to_string());
+        ctx.ui.reveal_message_now();
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_message_reveal_then_key();
+        assert!(ctx.wait.finish_message_reveal());
+        assert!(!ctx.needs_continuous_frame());
+
+        ctx.globals.syscom.auto_mode.onoff = true;
+        assert!(ctx.needs_continuous_frame());
+        ctx.globals.syscom.auto_mode.onoff = false;
+        assert!(!ctx.needs_continuous_frame());
+
+        ctx.input.on_key_down(input::VmKey::Control);
+        assert!(ctx.needs_continuous_frame());
     }
 
     #[test]

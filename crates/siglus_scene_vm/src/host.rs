@@ -386,6 +386,20 @@ impl SiglusHost {
         self.script_needs_pump = true;
     }
 
+    pub fn vsync_disabled(&self) -> bool {
+        self.vm.ctx.globals.script.wait_display_vsync_off_flag
+    }
+
+    pub fn needs_continuous_tick(&self) -> bool {
+        if self.pending_exit || self.native_messagebox_pending() {
+            return false;
+        }
+        self.script_needs_pump
+            || self.script_resume_after_redraw
+            || self.proc_needs_poll()
+            || self.vm.ctx.needs_continuous_frame()
+    }
+
     pub fn logical_size(&self) -> (u32, u32) {
         (self.vm.ctx.screen_w.max(1), self.vm.ctx.screen_h.max(1))
     }
