@@ -1676,7 +1676,10 @@ fn load_emoji_templates(cfg: &GameexeConfig) -> Vec<EmojiTemplate> {
     let cnt = cfg.get_usize("EMOJI.CNT").unwrap_or(16).min(256);
     let mut out = vec![EmojiTemplate::default(); cnt];
     for (i, item) in out.iter_mut().enumerate() {
-        let raw = cfg.get_unquoted(&format!("EMOJI.{i}"));
+        let raw = cfg
+            .get_unquoted(&format!("EMOJI.{i:03}"))
+            .or_else(|| cfg.get_unquoted(&format!("EMOJI.{i:02}")))
+            .or_else(|| cfg.get_unquoted(&format!("EMOJI.{i}")));
         let Some(raw) = raw else {
             continue;
         };
@@ -1693,8 +1696,11 @@ fn load_message_button_templates(cfg: &GameexeConfig) -> Vec<MessageButtonTempla
     const STATES: [(&str, usize); 3] = [("NORMAL", 0), ("HIT", 1), ("PUSH", 2)];
     for (i, item) in out.iter_mut().enumerate() {
         for (name, state) in STATES {
-            let key = format!("MSGBTN.{i}.{name}.COLOR");
-            if let Some(value) = cfg.get_unquoted(&key).and_then(parse_i64_like_local) {
+            let field = format!("{name}.COLOR");
+            if let Some(value) = cfg
+                .get_indexed_field_unquoted("MSGBTN", i, &field)
+                .and_then(parse_i64_like_local)
+            {
                 item.color_no[state] = value;
             }
         }

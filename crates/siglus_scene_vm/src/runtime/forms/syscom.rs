@@ -674,7 +674,6 @@ fn apply_toggle_set(
         SET_AUTO_MODE_ONOFF_FLAG => st.auto_mode.onoff = v,
         SET_AUTO_MODE_ENABLE_FLAG => st.auto_mode.enable = v,
         SET_AUTO_MODE_EXIST_FLAG => st.auto_mode.exist = v,
-        SET_HIDE_MWND_ONOFF_FLAG => st.hide_mwnd.onoff = v,
         SET_HIDE_MWND_ENABLE_FLAG => st.hide_mwnd.enable = v,
         SET_HIDE_MWND_EXIST_FLAG => st.hide_mwnd.exist = v,
         SET_MSG_BACK_ENABLE_FLAG => st.msg_back.enable = v,
@@ -1301,7 +1300,7 @@ pub fn config_state_for_save(
     cfg.font_shadow = cfg_get_int(&ctx.globals.syscom, GET_FONT_DECORATION, cfg.font_shadow);
 
     cfg.message_speed = cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_SPEED, cfg.message_speed);
-    cfg.message_speed_nowait = ctx.globals.script.msg_nowait;
+    cfg.message_speed_nowait = ctx.globals.syscom.message_speed_nowait();
     cfg.auto_mode_onoff = ctx.globals.syscom.auto_mode.onoff;
     cfg.auto_mode_moji_wait = ctx.globals.syscom.auto_mode_moji_wait();
     cfg.auto_mode_min_wait = ctx.globals.syscom.auto_mode_min_wait();
@@ -1376,6 +1375,13 @@ pub fn config_state_for_save(
     ) != 0;
 
     cfg
+}
+
+pub fn init_config_defaults(ctx: &mut CommandContext) {
+    ctx.globals.syscom.original_config = original_config_defaults(ctx);
+    apply_original_config_to_runtime(ctx);
+    // tnm_ini.cpp ignores PLAY_SILENT_SOUND.ONOFF and eng_config.cpp defaults it to false.
+    cfg_set_int(&mut ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0);
 }
 
 fn apply_original_config_to_runtime(ctx: &mut CommandContext) {
@@ -1483,17 +1489,29 @@ fn apply_original_config_to_runtime(ctx: &mut CommandContext) {
         GET_MESSAGE_NOWAIT,
         if cfg.message_speed_nowait { 1 } else { 0 },
     );
-    ctx.globals.script.msg_nowait = cfg.message_speed_nowait;
     ctx.globals.syscom.auto_mode.onoff = cfg.auto_mode_onoff;
+    let defaults = crate::runtime::globals::OriginalConfigRuntimeState::default();
+    let auto_mode_moji_wait = if cfg.auto_mode_moji_wait < 0 {
+        defaults.auto_mode_moji_wait
+    } else {
+        cfg.auto_mode_moji_wait
+    };
+    let auto_mode_min_wait = if cfg.auto_mode_min_wait < 0 {
+        defaults.auto_mode_min_wait
+    } else {
+        cfg.auto_mode_min_wait
+    };
+    ctx.globals.syscom.original_config.auto_mode_moji_wait = auto_mode_moji_wait;
+    ctx.globals.syscom.original_config.auto_mode_min_wait = auto_mode_min_wait;
     cfg_set_int(
         &mut ctx.globals.syscom,
         GET_AUTO_MODE_MOJI_WAIT,
-        cfg.auto_mode_moji_wait,
+        auto_mode_moji_wait,
     );
     cfg_set_int(
         &mut ctx.globals.syscom,
         GET_AUTO_MODE_MIN_WAIT,
-        cfg.auto_mode_min_wait,
+        auto_mode_min_wait,
     );
     cfg_set_int(
         &mut ctx.globals.syscom,
@@ -1674,6 +1692,8 @@ fn try_write_config_save(ctx: &CommandContext) -> Result<()> {
 
 fn load_config_save(ctx: &mut CommandContext) -> Result<()> {
     let mut cfg = original_config_defaults(ctx);
+    let default_moji_wait = cfg.auto_mode_moji_wait;
+    let default_min_wait = cfg.auto_mode_min_wait;
     let config_path = original_save::save_dir(&ctx.project_dir).join("config.sav");
     if !crate::resource::game_file_exists(&config_path) {
         resize_original_config_arrays(ctx, &mut cfg);
@@ -1688,6 +1708,15 @@ fn load_config_save(ctx: &mut CommandContext) -> Result<()> {
         &mut cfg,
         &gameexe_unquoted_owned(ctx, "GAMEID"),
     )?;
+    // Earlier siglus_rs builds serialized ScriptRuntimeState's `-1` "inherit
+    // config" sentinel into config.sav's auto_mode_*_wait fields. Restore the
+    // valid defaults (70 / 300) when loading such legacy config saves.
+    if cfg.auto_mode_moji_wait < 0 {
+        cfg.auto_mode_moji_wait = default_moji_wait;
+    }
+    if cfg.auto_mode_min_wait < 0 {
+        cfg.auto_mode_min_wait = default_min_wait;
+    }
     resize_original_config_arrays(ctx, &mut cfg);
     ctx.globals.syscom.original_config = cfg;
     apply_original_config_to_runtime(ctx);
@@ -3105,8 +3134,7 @@ fn open_config_volume_fallback(ctx: &mut CommandContext, sound_type: usize) {
 
 fn open_config_message_fallback(ctx: &mut CommandContext) {
     let speed = cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_SPEED, 20).clamp(0, 100);
-    let nowait = ctx.globals.script.msg_nowait
-        || cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_NOWAIT, 0) != 0;
+    let nowait = ctx.globals.syscom.message_speed_nowait();
     request_fallback_dialog(
         ctx,
         SyscomFallbackDialogKind::ConfigMessage,
@@ -3387,7 +3415,7 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
                 queue_fallback_pending_proc(ctx, SyscomPendingProcKind::MsgBack, false, 0);
             }
             4 => {
-                ctx.globals.syscom.hide_mwnd.onoff = !ctx.globals.syscom.hide_mwnd.onoff;
+                ctx.set_mwnd_hidden(!ctx.globals.syscom.hide_mwnd.onoff);
                 open_system_menu_fallback(ctx);
             }
             5 => queue_fallback_pending_proc(ctx, SyscomPendingProcKind::ReturnToMenu, true, 0),
@@ -3545,9 +3573,7 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
                 open_config_message_fallback(ctx);
             }
             1 => {
-                let next = !(ctx.globals.script.msg_nowait
-                    || cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_NOWAIT, 0) != 0);
-                ctx.globals.script.msg_nowait = next;
+                let next = !ctx.globals.syscom.message_speed_nowait();
                 cfg_set_int(
                     &mut ctx.globals.syscom,
                     GET_MESSAGE_NOWAIT,
@@ -4619,6 +4645,11 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
     }
 
     match op {
+        SET_HIDE_MWND_ONOFF_FLAG => {
+            ctx.set_mwnd_hidden(p_bool(params, 0));
+            ctx.push(Value::Int(0));
+            return Ok(true);
+        }
         CALL_EX => {
             // C++ routes SYSCOM.CALL_EX to tnm_command_proc_farcall_ex(..., FM_VOID).
             // That transfer is implemented in the VM before generic form dispatch,
@@ -5514,14 +5545,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         SET_WINDOW_MODE_SIZE => request_window_size(&mut ctx.globals.syscom, p_i64(params, 0)),
         SET_WINDOW_MODE_SIZE_DEFAULT => {
-            let value = ctx
-                .globals
-                .syscom
-                .original_config
-                .screen_size_scale
-                .0
-                .max(1);
-            request_window_size(&mut ctx.globals.syscom, value);
+            request_window_size(&mut ctx.globals.syscom, 100);
         }
         GET_WINDOW_MODE_SIZE => {
             let v = cfg_get_int(&ctx.globals.syscom, GET_WINDOW_MODE_SIZE, 100);
@@ -5950,7 +5974,6 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         SET_MESSAGE_NOWAIT => {
             let v = p_bool(params, 0);
-            ctx.globals.script.msg_nowait = v;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_MESSAGE_NOWAIT,
@@ -5959,7 +5982,6 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         }
         SET_MESSAGE_NOWAIT_DEFAULT => {
             let value = gameexe_bool_or(ctx, "CONFIG.MESSAGE_SPEED_NOWAIT.ONOFF", false);
-            ctx.globals.script.msg_nowait = value;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_MESSAGE_NOWAIT,
@@ -5967,10 +5989,10 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             );
         }
         GET_MESSAGE_NOWAIT => {
-            let v = if ctx.globals.script.msg_nowait {
+            let v = if ctx.globals.syscom.message_speed_nowait() {
                 1
             } else {
-                cfg_get_int(&ctx.globals.syscom, GET_MESSAGE_NOWAIT, 0)
+                0
             };
             ctx.push(Value::Int(v));
             return Ok(true);
@@ -6040,22 +6062,22 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
         SET_FILTER_COLOR_R => cfg_set_int(
             &mut ctx.globals.syscom,
             GET_FILTER_COLOR_R,
-            p_i64(params, 0),
+            p_i64(params, 0).clamp(0, 255),
         ),
         SET_FILTER_COLOR_G => cfg_set_int(
             &mut ctx.globals.syscom,
             GET_FILTER_COLOR_G,
-            p_i64(params, 0),
+            p_i64(params, 0).clamp(0, 255),
         ),
         SET_FILTER_COLOR_B => cfg_set_int(
             &mut ctx.globals.syscom,
             GET_FILTER_COLOR_B,
-            p_i64(params, 0),
+            p_i64(params, 0).clamp(0, 255),
         ),
         SET_FILTER_COLOR_A => cfg_set_int(
             &mut ctx.globals.syscom,
             GET_FILTER_COLOR_A,
-            p_i64(params, 0),
+            p_i64(params, 0).clamp(0, 255),
         ),
         SET_FILTER_COLOR_R_DEFAULT => {
             let (r, _, _, _) = config_filter_color_default(ctx);
@@ -6200,13 +6222,18 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(v));
             return Ok(true);
         }
-        SET_NO_WIPE_ANIME_ONOFF => cfg_set_int(
-            &mut ctx.globals.syscom,
-            GET_NO_WIPE_ANIME_ONOFF,
-            if p_bool(params, 0) { 1 } else { 0 },
-        ),
+        SET_NO_WIPE_ANIME_ONOFF => {
+            let value = p_bool(params, 0);
+            ctx.globals.syscom.original_config.no_wipe_anime_flag = value;
+            cfg_set_int(
+                &mut ctx.globals.syscom,
+                GET_NO_WIPE_ANIME_ONOFF,
+                if value { 1 } else { 0 },
+            );
+        }
         SET_NO_WIPE_ANIME_ONOFF_DEFAULT => {
             let value = gameexe_bool_or(ctx, "CONFIG.NO_WIPE_ANIME.ONOFF", false);
+            ctx.globals.syscom.original_config.no_wipe_anime_flag = value;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_NO_WIPE_ANIME_ONOFF,
@@ -6218,13 +6245,18 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             ctx.push(Value::Int(v));
             return Ok(true);
         }
-        SET_SKIP_WIPE_ANIME_ONOFF => cfg_set_int(
-            &mut ctx.globals.syscom,
-            GET_SKIP_WIPE_ANIME_ONOFF,
-            if p_bool(params, 0) { 1 } else { 0 },
-        ),
+        SET_SKIP_WIPE_ANIME_ONOFF => {
+            let value = p_bool(params, 0);
+            ctx.globals.syscom.original_config.skip_wipe_anime_flag = value;
+            cfg_set_int(
+                &mut ctx.globals.syscom,
+                GET_SKIP_WIPE_ANIME_ONOFF,
+                if value { 1 } else { 0 },
+            );
+        }
         SET_SKIP_WIPE_ANIME_ONOFF_DEFAULT => {
             let value = gameexe_bool_or(ctx, "CONFIG.SKIP_WIPE_ANIME.ONOFF", true);
+            ctx.globals.syscom.original_config.skip_wipe_anime_flag = value;
             cfg_set_int(
                 &mut ctx.globals.syscom,
                 GET_SKIP_WIPE_ANIME_ONOFF,
@@ -6314,7 +6346,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             if p_bool(params, 0) { 1 } else { 0 },
         ),
         SET_PLAY_SILENT_SOUND_ONOFF_DEFAULT => {
-            cfg_set_int(&mut ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0)
+            cfg_set_int(&mut ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0);
         }
         GET_PLAY_SILENT_SOUND_ONOFF => {
             let v = cfg_get_int(&ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0);
@@ -7035,6 +7067,74 @@ mod global_save_init_tests {
         let mut ctx = CommandContext::new(project_dir.clone());
 
         assert!(load_global_save(&mut ctx).is_err());
+
+        let _ = fs::remove_dir_all(project_dir);
+    }
+
+    #[test]
+    fn legacy_negative_auto_mode_waits_in_config_save_fall_back_to_defaults() {
+        let project_dir = test_project_dir();
+        fs::create_dir_all(&project_dir).expect("test project dir");
+
+        let mut writer_ctx = CommandContext::new(project_dir.clone());
+        writer_ctx.globals.syscom.original_config.auto_mode_moji_wait = -1;
+        writer_ctx.globals.syscom.original_config.auto_mode_min_wait = -1;
+        cfg_set_int(&mut writer_ctx.globals.syscom, GET_AUTO_MODE_MOJI_WAIT, -1);
+        cfg_set_int(&mut writer_ctx.globals.syscom, GET_AUTO_MODE_MIN_WAIT, -1);
+        write_config_save(&writer_ctx);
+
+        let mut loaded_ctx = CommandContext::new(project_dir.clone());
+        load_config_save(&mut loaded_ctx).expect("load legacy config.sav");
+        assert_eq!(loaded_ctx.globals.syscom.auto_mode_moji_wait(), 70);
+        assert_eq!(loaded_ctx.globals.syscom.auto_mode_min_wait(), 300);
+
+        // Explicit 0 ms user settings must still round-trip untouched.
+        cfg_set_int(&mut loaded_ctx.globals.syscom, GET_AUTO_MODE_MOJI_WAIT, 0);
+        cfg_set_int(&mut loaded_ctx.globals.syscom, GET_AUTO_MODE_MIN_WAIT, 0);
+        write_config_save(&loaded_ctx);
+
+        let mut zero_ctx = CommandContext::new(project_dir.clone());
+        load_config_save(&mut zero_ctx).expect("load zero config.sav");
+        assert_eq!(zero_ctx.globals.syscom.auto_mode_moji_wait(), 0);
+        assert_eq!(zero_ctx.globals.syscom.auto_mode_min_wait(), 0);
+
+        let _ = fs::remove_dir_all(project_dir);
+    }
+
+    #[test]
+    fn message_nowait_config_is_decoupled_from_script_flag_and_does_not_auto_advance() {
+        let project_dir = test_project_dir();
+        fs::create_dir_all(&project_dir).expect("test project dir");
+        let mut ctx = CommandContext::new(project_dir.clone());
+
+        // Enabling Config "instant display" must not set script.msg_nowait or skip message wait.
+        ctx.vm_call = Some(crate::runtime::VmCallMeta {
+            element: vec![63, SET_MESSAGE_NOWAIT],
+            ..Default::default()
+        });
+        assert!(dispatch(&mut ctx, 63, &[Value::Int(1)]).unwrap());
+        ctx.vm_call = None;
+        assert!(ctx.globals.syscom.message_speed_nowait());
+        assert!(!ctx.globals.script.msg_nowait);
+
+        ctx.ui.set_message("Instant display text".to_string());
+        ctx.ui.begin_wait_message();
+        assert!(
+            !ctx.ui
+                .auto_advance_due(&ctx.globals.script, &ctx.globals.syscom),
+            "SYSCOM message_speed_nowait must only reveal text immediately, not skip click wait"
+        );
+
+        // Conversely, a transient script.msg_nowait flag must not leak into config.sav.
+        ctx.vm_call = Some(crate::runtime::VmCallMeta {
+            element: vec![63, SET_MESSAGE_NOWAIT],
+            ..Default::default()
+        });
+        assert!(dispatch(&mut ctx, 63, &[Value::Int(0)]).unwrap());
+        ctx.vm_call = None;
+        ctx.globals.script.msg_nowait = true;
+        assert!(!ctx.globals.syscom.message_speed_nowait());
+        assert!(!config_state_for_save(&ctx).message_speed_nowait);
 
         let _ = fs::remove_dir_all(project_dir);
     }

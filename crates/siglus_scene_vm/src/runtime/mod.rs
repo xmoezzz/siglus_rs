@@ -610,6 +610,9 @@ pub struct CommandContext {
     msg_back_pressed: Option<ui::MsgBackHitAction>,
     stage_button_focus: Option<button_navigation::StageButton>,
     suppress_next_right_syscom_open: bool,
+    hide_mwnd_dismiss_armed: Option<input::VmMouseButton>,
+    swallow_next_key_up: Option<input::VmKey>,
+    swallow_next_mouse_up: Option<input::VmMouseButton>,
 }
 
 /// Convert a high-resolution wall-clock interval into the integer-millisecond
@@ -1561,12 +1564,24 @@ impl CommandContext {
         }
     }
 
+    fn set_mwnd_hidden(&mut self, hidden: bool) {
+        if self.globals.syscom.hide_mwnd.onoff == hidden {
+            return;
+        }
+        self.globals.syscom.hide_mwnd.onoff = hidden;
+        self.hide_mwnd_dismiss_armed = None;
+        // eng_frame.cpp restarts the auto-mode counter when the window returns.
+        if !hidden && self.ui.mwnd.msg.waiting {
+            self.ui.mwnd.msg.wait_started_at = Some(crate::platform_time::Instant::now());
+        }
+    }
+
     /// Advance the current message wait.
     ///
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
     fn advance_message_wait(&mut self, allow: bool) -> bool {
-        if !allow || !self.ui.mwnd.msg.waiting {
+        if !allow || !self.ui.mwnd.msg.waiting || self.globals.syscom.hide_mwnd.onoff {
             return false;
         }
         if !self.ui.message_wait_text_fully_revealed() {
@@ -1758,6 +1773,9 @@ impl CommandContext {
             msg_back_pressed: None,
             stage_button_focus: None,
             suppress_next_right_syscom_open: false,
+            hide_mwnd_dismiss_armed: None,
+            swallow_next_key_up: None,
+            swallow_next_mouse_up: None,
         };
         ctx.set_active_append(initial_append.dir, initial_append.name);
         ctx.apply_gameexe_runtime_defaults();
@@ -1909,6 +1927,7 @@ impl CommandContext {
 
     fn apply_gameexe_runtime_defaults(&mut self) {
         forms::syscom::init_menu_flags(self);
+        forms::syscom::init_config_defaults(self);
         self.tables.object_display = forms::stage::object_display_defaults(self);
         self.tables.input_scenes = input_scenes::load(self.tables.gameexe.as_ref());
         self.tables.quick_slot_count = forms::syscom::configured_save_count(self, true);
@@ -4008,6 +4027,12 @@ impl CommandContext {
             return;
         }
         self.input.on_key_up(k);
+        if self.swallow_next_key_up == Some(k) {
+            self.swallow_next_key_up = None;
+            self.input.use_current();
+            self.script_input.use_current();
+            return;
+        }
         if self.globals.syscom.msg_back_open
             && let Some(vk @ (0x0d | 0x58)) = input::vmkey_to_vk_code(k)
         {
@@ -4028,7 +4053,9 @@ impl CommandContext {
                 input::VmKey::Enter | input::VmKey::Escape | input::VmKey::Space
             )
         {
-            self.globals.syscom.hide_mwnd.onoff = false;
+            self.set_mwnd_hidden(false);
+            self.input.use_current();
+            self.script_input.use_current();
             return;
         }
         if let Some(vk) = input::vmkey_to_vk_code(k) {
@@ -4163,6 +4190,7 @@ impl CommandContext {
     fn dialogue_owns_wheel(&self) -> bool {
         !self.excall_state.ex_call_flag
             && !self.globals.syscom.menu_open
+            && !self.globals.syscom.hide_mwnd.onoff
             && self.globals.system.messagebox_modal.is_none()
             && !self.wait.button_selection_waiting()
             && (self.wait.message_key_waiting() || self.wait.message_reveal_waiting())
@@ -4269,6 +4297,12 @@ impl CommandContext {
         if self.globals.syscom.msg_back_open {
             self.input.on_mouse_down(b);
             self.handle_msg_back_mouse_down(b);
+            return;
+        }
+        if self.globals.syscom.hide_mwnd.onoff {
+            if matches!(b, input::VmMouseButton::Left | input::VmMouseButton::Right) {
+                self.hide_mwnd_dismiss_armed = Some(b);
+            }
             return;
         }
         self.cancel_pending_editbox_composition();
@@ -4384,10 +4418,25 @@ impl CommandContext {
             );
         }
         self.input.on_mouse_up(b);
+        if self.swallow_next_mouse_up == Some(b) {
+            self.swallow_next_mouse_up = None;
+            self.input.use_current();
+            self.script_input.use_current();
+            return;
+        }
         if self.finish_editbox_mouse_up(b) {
             return;
         }
         if self.handle_msg_back_mouse_up(b) {
+            return;
+        }
+        if self.hide_mwnd_dismiss_armed == Some(b)
+            || (self.globals.syscom.hide_mwnd.onoff
+                && matches!(b, input::VmMouseButton::Left | input::VmMouseButton::Right))
+        {
+            self.set_mwnd_hidden(false);
+            self.input.use_current();
+            self.script_input.use_current();
             return;
         }
         if self.selbtn_input_enabled() && self.handle_selbtn_mouse_up(b) {
@@ -5053,7 +5102,7 @@ impl CommandContext {
         if trace {
             eprintln!("[SG_CTX_TICK] after apply_syscom_skip_flags");
         }
-        if self.ui.mwnd.msg.wait_for_voice {
+        if self.ui.mwnd.msg.wait_for_voice && !self.globals.syscom.hide_mwnd.onoff {
             self.ui.update_voice_wait(self.koe.is_playing_any());
         }
         if self
@@ -5551,6 +5600,7 @@ impl CommandContext {
             _ => {}
         }
         if let Some(value) = finish_value {
+            self.swallow_next_key_up = Some(k);
             self.finish_system_messagebox(value);
         }
         true
@@ -5592,10 +5642,12 @@ impl CommandContext {
                 });
                 modal.cursor = idx;
                 let value = modal.selected_value();
+                self.swallow_next_mouse_up = Some(b);
                 self.finish_system_messagebox(value);
             }
             input::VmMouseButton::Right => {
                 let value = modal.cancel_value();
+                self.swallow_next_mouse_up = Some(b);
                 self.finish_system_messagebox(value);
             }
             _ => {}
@@ -6375,6 +6427,11 @@ impl CommandContext {
         self.globals.syscom.msg_back_proc_initialized = false;
         self.ui.set_msg_back_projection(None);
         self.ui.set_sys_overlay(false, String::new());
+        // Match original Gp_cur_input->use(): consume the closing press/key
+        // edge so its release cannot complete a DOWN_UP pair on the underlying
+        // dialogue or syscom layer (advancing text or opening right-click menu).
+        self.input.use_current();
+        self.script_input.use_current();
     }
 
     fn replay_msg_back_koe(&mut self, history_index: usize) {
@@ -6518,6 +6575,7 @@ impl CommandContext {
                 }
             }
             input::VmKey::Escape | input::VmKey::Space => {
+                self.swallow_next_key_up = Some(k);
                 self.close_msg_back_proc();
             }
             input::VmKey::ArrowUp | input::VmKey::ArrowLeft => self.msg_back_target_up(),
@@ -6550,10 +6608,6 @@ impl CommandContext {
         }
         match b {
             input::VmMouseButton::Right => {
-                // The matching right-up is still delivered after close_msg_back_proc()
-                // turns msg_back_open off. Consume it here so the same click cannot
-                // also open the syscom menu through cancel_call_proc().
-                self.suppress_next_right_syscom_open = true;
                 self.close_msg_back_proc();
             }
             input::VmMouseButton::Left => {
@@ -6561,11 +6615,11 @@ impl CommandContext {
                     .ui
                     .msg_back_hit_action(self.input.mouse_x, self.input.mouse_y)
                 {
-                    Some(ui::MsgBackHitAction::Close) => self.close_msg_back_proc(),
                     Some(ui::MsgBackHitAction::Up) => self.msg_back_target_up(),
                     Some(ui::MsgBackHitAction::Down) => self.msg_back_target_down(),
                     Some(
-                        action @ (ui::MsgBackHitAction::ReplayKoe(_)
+                        action @ (ui::MsgBackHitAction::Close
+                        | ui::MsgBackHitAction::ReplayKoe(_)
                         | ui::MsgBackHitAction::Load(_)),
                     ) => {
                         self.msg_back_pressed = Some(action);
@@ -6621,6 +6675,7 @@ impl CommandContext {
                         self.gameexe_i64_default(Self::msg_back_control_se_key(action), 0);
                     self.play_button_template_se(template, ButtonSeEvent::Decide);
                     match action {
+                        ui::MsgBackHitAction::Close => self.close_msg_back_proc(),
                         ui::MsgBackHitAction::ReplayKoe(index) => self.replay_msg_back_koe(index),
                         ui::MsgBackHitAction::Load(index) => self.msg_back_load_call(index),
                         _ => {}
@@ -7746,6 +7801,7 @@ impl CommandContext {
                     .get(idx)
                     .is_some_and(Self::selbtn_choice_selectable)
                 {
+                    self.swallow_next_key_up = Some(k);
                     self.finish_selbtn(idx as i64);
                 }
                 true
@@ -7969,6 +8025,7 @@ impl CommandContext {
                     };
 
                     let projection = crate::runtime::ui::MwndProjectionState {
+                        msg_waku_no: m.msg_waku_no,
                         bg_file: (!m.waku_file.is_empty()).then(|| m.waku_file.clone()),
                         filter_file: (!m.filter_file.is_empty()).then(|| m.filter_file.clone()),
                         filter_margin: m.filter_margin,
@@ -9807,6 +9864,7 @@ struct ObjectRenderInfo {
     blend: crate::layer::SpriteBlend,
     child_sort_type: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
     billboard: bool,
     file_name: Option<String>,
     mesh_animation: crate::mesh3d::MeshAnimationState,
@@ -10598,13 +10656,24 @@ fn hit_test_render_sprite(
     if !(0.0 <= local_x && local_x < w && 0.0 <= local_y && local_y < h) {
         return false;
     }
+    // SRC_CLIP cuts the local rectangle without moving the texture origin.
+    if sprite.src_clip.is_some() && sprite.fit == SpriteFit::PixelRect {
+        let Some((left, top, right, bottom)) =
+            crate::render_plan::tona_src_clip_local_rect(sprite, w, h)
+        else {
+            return false;
+        };
+        if local_x < left || local_x >= right || local_y < top || local_y >= bottom {
+            return false;
+        }
+    }
     if alpha_test {
-        let (sx, sy) = match sprite.src_clip {
-            Some(src) => (
+        let (sx, sy) = match (sprite.fit, sprite.src_clip) {
+            (SpriteFit::FullScreen, Some(src)) => (
                 src.left.saturating_add(local_x.floor() as i32),
                 src.top.saturating_add(local_y.floor() as i32),
             ),
-            None => (local_x.floor() as i32, local_y.floor() as i32),
+            _ => (local_x.floor() as i32, local_y.floor() as i32),
         };
         let opaque = if let Some(img) = img {
             CommandContext::alpha_test_image(img, sx, sy)
@@ -10917,6 +10986,7 @@ struct ButtonObjectRenderInfo {
     tr_rep: i64,
     world_no: i64,
     dst_clip: Option<ClipRect>,
+    src_clip: Option<ClipRect>,
 }
 
 fn fetch_bound_render_sprites_for_hit(
@@ -11054,6 +11124,36 @@ fn button_object_render_info(
     } else {
         None
     };
+    let src_clip = if extra(ids.obj_src_clip_use, obj.base.src_clip_use) != 0 {
+        Some(ClipRect {
+            left: object_event_value(
+                ids,
+                obj,
+                ids.obj_src_clip_left_eve,
+                extra(ids.obj_src_clip_left, obj.base.src_clip_left),
+            ) as i32,
+            top: object_event_value(
+                ids,
+                obj,
+                ids.obj_src_clip_top_eve,
+                extra(ids.obj_src_clip_top, obj.base.src_clip_top),
+            ) as i32,
+            right: object_event_value(
+                ids,
+                obj,
+                ids.obj_src_clip_right_eve,
+                extra(ids.obj_src_clip_right, obj.base.src_clip_right),
+            ) as i32,
+            bottom: object_event_value(
+                ids,
+                obj,
+                ids.obj_src_clip_bottom_eve,
+                extra(ids.obj_src_clip_bottom, obj.base.src_clip_bottom),
+            ) as i32,
+        })
+    } else {
+        None
+    };
     ButtonObjectRenderInfo {
         disp: extra(ids.obj_disp, gfx_disp().unwrap_or(obj.base.disp)) != 0,
         x: object_event_value(
@@ -11133,6 +11233,7 @@ fn button_object_render_info(
         tr_rep,
         world_no: extra(ids.obj_world, obj.base.world),
         dst_clip,
+        src_clip,
     }
 }
 
@@ -11152,6 +11253,7 @@ fn apply_button_object_render_info_to_sprite(sprite: &mut Sprite, info: &ButtonO
     sprite.rotate_y = info.rotate_y as f32 * std::f32::consts::PI / 1800.0;
     sprite.tr = ((info.tr.clamp(0, 255) * info.tr_rep.clamp(0, 255)) / 255).clamp(0, 255) as u8;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_button_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ButtonObjectRenderInfo) {
@@ -13502,6 +13604,29 @@ fn effective_object_info(
     } else {
         None
     };
+    let src_clip = if base.src_clip_use != 0 {
+        Some(ClipRect {
+            left: event_or_base!(
+                ids.obj_src_clip_left,
+                ids.obj_src_clip_left_eve,
+                src_clip_left
+            ) as i32,
+            top: event_or_base!(ids.obj_src_clip_top, ids.obj_src_clip_top_eve, src_clip_top)
+                as i32,
+            right: event_or_base!(
+                ids.obj_src_clip_right,
+                ids.obj_src_clip_right_eve,
+                src_clip_right
+            ) as i32,
+            bottom: event_or_base!(
+                ids.obj_src_clip_bottom,
+                ids.obj_src_clip_bottom_eve,
+                src_clip_bottom
+            ) as i32,
+        })
+    } else {
+        None
+    };
 
     let x_rep_total = obj
         .runtime
@@ -13582,6 +13707,7 @@ fn effective_object_info(
         blend: crate::layer::SpriteBlend::from_i64(base.blend),
         child_sort_type: base.child_sort_type,
         dst_clip,
+        src_clip,
         billboard: obj.object_type == 7,
         file_name: obj.file_name.clone(),
         mesh_animation: obj.mesh_animation_state.clone(),
@@ -14527,6 +14653,7 @@ fn apply_object_render_info_to_sprite(sprite: &mut Sprite, info: &ObjectRenderIn
     sprite.color_b = info.color_b.clamp(0, 255) as u8;
     sprite.blend = info.blend;
     sprite.dst_clip = info.dst_clip;
+    sprite.src_clip = info.src_clip;
 }
 
 fn finalize_object_center_rep_to_sprite(sprite: &mut Sprite, info: &ObjectRenderInfo) {
@@ -18671,6 +18798,60 @@ mod msg_back_voice_tests {
     }
 
     #[test]
+    fn close_button_closes_backlog_on_release_without_advancing_message() {
+        let mut ctx =
+            CommandContext::new(std::env::temp_dir().join("siglus-backlog-close-button"));
+        ctx.globals.script.skip_trigger = true;
+        ctx.ui.set_message("Current line".to_string());
+        ctx.ui.reveal_message_now();
+        ctx.wait.wait_key();
+        ctx.globals.syscom.msg_back_open = true;
+
+        let mut projection = ctx.build_msg_back_projection().unwrap();
+        projection.window_x = 100;
+        projection.window_y = 50;
+        projection.close_btn_pos = (20, 10);
+        let close_x = projection.window_x + projection.close_btn_pos.0 + 4;
+        let close_y = projection.window_y + projection.close_btn_pos.1 + 4;
+        ctx.ui.set_msg_back_projection(Some(projection));
+        ctx.ui.msg_back.close_btn = ui::MsgBackButtonRuntime {
+            image: Some(ctx.images.solid_rgba((255, 255, 255, 255))),
+            size: Some((24, 24)),
+            center: Some((0, 0)),
+            ..Default::default()
+        };
+
+        // Pressing Close and dragging off cancels without closing.
+        ctx.on_mouse_move(close_x, close_y);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_open);
+        ctx.on_mouse_move(close_x + 100, close_y + 100);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_open);
+        assert!(ctx.wait.waiting_for_key());
+
+        // Pressing and releasing inside Close closes backlog without advancing dialogue.
+        ctx.on_mouse_move(close_x, close_y);
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.msg_back_open);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        assert!(
+            ctx.wait.waiting_for_key(),
+            "releasing the backlog Close button must not advance the underlying message wait"
+        );
+        assert!(
+            !ctx.skip_because_skip_trigger,
+            "releasing the backlog Close button must not trigger script skip_trigger"
+        );
+
+        // A subsequent independent click still advances the wait.
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+        assert!(!ctx.wait.waiting_for_key() || ctx.skip_because_skip_trigger);
+    }
+
+    #[test]
     fn backlog_voice_click_cycles_clips_and_preserves_message_voice() {
         let mut ctx = backlog_with_button(
             std::env::temp_dir().join("siglus-backlog-click-test"),
@@ -19021,6 +19202,121 @@ mod load_message_window_tests {
         ctx.begin_runtime_load_apply();
         assert!(!ctx.globals.syscom.hide_mwnd.onoff);
         assert!(!ctx.globals.syscom.hide_mwnd.enable);
+    }
+
+    #[test]
+    fn clicking_while_mwnd_is_hidden_restores_window_without_advancing_dialogue() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-hide-mwnd-click"));
+        ctx.globals.script.skip_trigger = true;
+        ctx.ui.set_message("Hidden line".to_string());
+        ctx.ui.reveal_message_now();
+        ctx.wait.wait_key();
+        ctx.globals.syscom.hide_mwnd.onoff = true;
+
+        assert!(!ctx.dialogue_owns_wheel());
+        ctx.on_mouse_down(input::VmMouseButton::Left);
+        assert!(ctx.globals.syscom.hide_mwnd.onoff);
+        ctx.on_mouse_up(input::VmMouseButton::Left);
+
+        assert!(!ctx.globals.syscom.hide_mwnd.onoff);
+        assert!(
+            ctx.wait.waiting_for_key(),
+            "dismissing hide_mwnd must not advance underlying dialogue"
+        );
+    }
+
+    #[test]
+    fn closing_backlog_with_space_swallows_release_without_advancing_dialogue() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-msgbk-space"));
+        ctx.globals.script.skip_trigger = true;
+        ctx.ui.set_message("Current line".to_string());
+        ctx.ui.reveal_message_now();
+        ctx.wait.wait_key();
+        ctx.globals.syscom.msg_back_open = true;
+
+        ctx.on_key_down(input::VmKey::Space);
+        assert!(!ctx.globals.syscom.msg_back_open);
+        ctx.on_key_up(input::VmKey::Space);
+        assert!(
+            ctx.wait.waiting_for_key(),
+            "releasing Space after closing backlog must not advance dialogue"
+        );
+    }
+
+    #[test]
+    fn syscom_wipe_anime_toggles_update_original_config_immediately() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-wipe-anime-toggle"));
+        let form_id = ctx.ids.form_global_syscom;
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![63, forms::codes::syscom_op::SET_NO_WIPE_ANIME_ONOFF],
+            ..Default::default()
+        });
+        assert!(forms::syscom::dispatch(&mut ctx, form_id, &[Value::Int(1)]).unwrap());
+        assert!(ctx.globals.syscom.original_config.no_wipe_anime_flag);
+
+        ctx.vm_call = Some(VmCallMeta {
+            element: vec![63, forms::codes::syscom_op::SET_SKIP_WIPE_ANIME_ONOFF],
+            ..Default::default()
+        });
+        assert!(forms::syscom::dispatch(&mut ctx, form_id, &[Value::Int(0)]).unwrap());
+        assert!(!ctx.globals.syscom.original_config.skip_wipe_anime_flag);
+    }
+
+    #[test]
+    fn object_render_info_applies_src_clip_to_sprites_and_button_hit_sprites() {
+        let ctx = CommandContext::new(std::env::temp_dir().join("siglus-src-clip-render-info"));
+        let mut obj = globals::ObjectState::default();
+        obj.used = true;
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_disp, 1);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_use, 1);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_left, 0);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_top, 0);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_right, 95);
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_bottom, 18);
+
+        let info = effective_object_info(&ctx, 1, 0, &obj);
+        assert_eq!(
+            info.src_clip,
+            Some(ClipRect {
+                left: 0,
+                top: 0,
+                right: 95,
+                bottom: 18,
+            })
+        );
+
+        let mut sprite = Sprite::default();
+        assert_eq!(sprite.src_clip, None);
+        apply_object_render_info_to_sprite(&mut sprite, &info);
+        assert_eq!(sprite.src_clip, info.src_clip);
+
+        let btn_info = button_object_render_info(&ctx.ids, &ctx.gfx, 1, 0, &obj);
+        let mut hit_sprite = Sprite::default();
+        apply_button_object_render_info_to_sprite(&mut hit_sprite, &btn_info);
+        assert_eq!(hit_sprite.src_clip, info.src_clip);
+
+        // An active src_clip_right event interpolates cur_value while rendering.
+        obj.runtime
+            .prop_events
+            .src_clip_right
+            .set_event(195, 100, 0, 0, 0);
+        obj.runtime.prop_events.src_clip_right.tick(50);
+        let anim_info = effective_object_info(&ctx, 1, 0, &obj);
+        assert_eq!(
+            anim_info.src_clip,
+            Some(ClipRect {
+                left: 0,
+                top: 0,
+                right: 145,
+                bottom: 18,
+            })
+        );
+
+        // Clearing src_clip_use resets src_clip to None even if the backing sprite still held one.
+        obj.set_int_prop(&ctx.ids, ctx.ids.obj_src_clip_use, 0);
+        let cleared_info = effective_object_info(&ctx, 1, 0, &obj);
+        apply_object_render_info_to_sprite(&mut sprite, &cleared_info);
+        assert_eq!(sprite.src_clip, None);
     }
 }
 
