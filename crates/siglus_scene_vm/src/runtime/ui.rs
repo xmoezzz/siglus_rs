@@ -226,6 +226,8 @@ pub struct MwndAnimRuntime {
 pub struct MwndRuntime {
     pub layer: Option<LayerId>,
     pub projection_active: bool,
+    /// Whether the main message window's WAKU_NO currently resolves to a valid WAKU template.
+    pub waku_active: bool,
     pub sorter_order: i64,
     pub sorter_layer: i64,
     pub waku: MwndWakuRuntime,
@@ -484,6 +486,7 @@ pub struct MwndGlyphProjection {
 
 #[derive(Debug, Default, Clone)]
 pub struct MwndProjectionState {
+    pub msg_waku_no: Option<i64>,
     pub bg_file: Option<String>,
     pub filter_file: Option<String>,
     pub filter_margin: Option<(i64, i64, i64, i64)>,
@@ -2059,13 +2062,15 @@ impl UiRuntime {
         let mwnd_hidden =
             script.mwnd_disp_off_flag || syscom.hide_mwnd.onoff || syscom.msg_back_open;
         let mwnd_visible = self.mwnd.anim.visible && !mwnd_hidden;
+        let mwnd_waku_visible =
+            mwnd_visible && (!self.mwnd.projection_active || self.mwnd.waku_active);
         let anim_alpha = self.current_window_anim(self.window_rect(w, h), w, h).alpha;
 
         if let Some(s) = layers
             .layer_mut(ui_layer)
             .and_then(|l| l.sprite_mut(bg_sprite))
         {
-            s.visible = mwnd_visible && self.mwnd.waku.bg_image.is_some();
+            s.visible = mwnd_waku_visible && self.mwnd.waku.bg_image.is_some();
             s.alpha = anim_alpha;
             s.image_id = self.mwnd.waku.bg_image.clone();
         }
@@ -2080,7 +2085,7 @@ impl UiRuntime {
                 .waku
                 .solid_filter_image
                 .clone());
-            s.visible = mwnd_visible && image_id.is_some();
+            s.visible = mwnd_waku_visible && image_id.is_some();
             s.image_id = image_id;
             const GET_FILTER_COLOR_R: i32 = 84;
             const GET_FILTER_COLOR_G: i32 = 91;
@@ -2089,16 +2094,17 @@ impl UiRuntime {
             let cfg = &syscom.config_int;
             let (_, _, _, filter_a) = self.mwnd.waku.filter_color;
             let has_filter_texture = self.mwnd.waku.filter_image.is_some();
+            let base_tr = if has_filter_texture { 255 } else { filter_a };
             s.alpha = anim_alpha;
             s.tr = if self.mwnd.waku.filter_config_tr {
-                cfg.get(&GET_FILTER_COLOR_A)
+                let cfg_a = cfg
+                    .get(&GET_FILTER_COLOR_A)
                     .copied()
                     .unwrap_or(128)
-                    .clamp(0, 255) as u8
-            } else if has_filter_texture {
-                255
+                    .clamp(0, 255) as u16;
+                ((u16::from(base_tr) * cfg_a) / 255) as u8
             } else {
-                filter_a
+                base_tr
             };
             s.color_rate = 0;
             s.color_r = 255;
@@ -2306,16 +2312,17 @@ impl UiRuntime {
                 const GET_FILTER_COLOR_B: i32 = 92;
                 const GET_FILTER_COLOR_A: i32 = 93;
                 let cfg = &syscom.config_int;
+                let base_tr = if has_filter_texture { 255 } else { filter_a };
                 s.alpha = anim_alpha;
                 s.tr = if filter_config_tr {
-                    cfg.get(&GET_FILTER_COLOR_A)
+                    let cfg_a = cfg
+                        .get(&GET_FILTER_COLOR_A)
                         .copied()
                         .unwrap_or(128)
-                        .clamp(0, 255) as u8
-                } else if has_filter_texture {
-                    255
+                        .clamp(0, 255) as u16;
+                    ((u16::from(base_tr) * cfg_a) / 255) as u8
                 } else {
-                    filter_a
+                    base_tr
                 };
                 s.color_rate = 0;
                 s.color_r = 255;
@@ -2762,6 +2769,14 @@ impl UiRuntime {
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        self.mwnd.waku_active = match proj.msg_waku_no {
+            Some(no) => no >= 0,
+            None => {
+                self.mwnd.waku.bg_file.is_some()
+                    || filter_file.is_some()
+                    || proj.filter_color.is_some()
+            }
+        };
         if self.mwnd.waku.filter_file != filter_file {
             self.mwnd.waku.filter_file = filter_file;
             self.mwnd.waku.filter_image = None;
@@ -2770,7 +2785,7 @@ impl UiRuntime {
         }
         self.mwnd.waku.filter_margin = proj.filter_margin.unwrap_or((0, 0, 0, 0));
         let next_filter_color = proj.filter_color.unwrap_or((0, 0, 255, 128));
-        if self.mwnd.waku.filter_color != next_filter_color {
+        if self.mwnd.waku.filter_color != next_filter_color || !self.mwnd.waku_active {
             self.mwnd.waku.solid_filter_image = None;
         }
         self.mwnd.waku.filter_color = next_filter_color;
@@ -2998,6 +3013,7 @@ impl UiRuntime {
         self.mwnd.waku.bg_file = None;
         self.mwnd.waku.filter_file = None;
         self.mwnd.projection_active = false;
+        self.mwnd.waku_active = false;
         self.mwnd.waku.bg_image = None;
         self.mwnd.waku.filter_image = None;
         self.mwnd.waku.solid_filter_image = None;
@@ -3283,7 +3299,7 @@ impl UiRuntime {
         script: &ScriptRuntimeState,
         syscom: &SyscomRuntimeState,
     ) -> bool {
-        if !self.mwnd.msg.waiting {
+        if !self.mwnd.msg.waiting || syscom.hide_mwnd.onoff {
             return false;
         }
         if script.msg_nowait {
@@ -3444,9 +3460,14 @@ impl UiRuntime {
                 self.mwnd.waku.filter_size = Some((img.width, img.height));
             }
         }
-        if self.mwnd.waku.filter_image.is_none() && self.mwnd.waku.solid_filter_image.is_none() {
-            let (r, g, b, _a) = self.mwnd.waku.filter_color;
-            self.mwnd.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
+        if self.mwnd.waku.filter_image.is_none()
+            && self.mwnd.waku.solid_filter_image.is_none()
+            && (!self.mwnd.projection_active || self.mwnd.waku_active)
+        {
+            let (r, g, b, a) = self.mwnd.waku.filter_color;
+            if a > 0 {
+                self.mwnd.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
+            }
         }
         self.mwnd.waku.bg_center = self
             .mwnd
@@ -3502,9 +3523,12 @@ impl UiRuntime {
         }
         if self.mwnd.name.waku.filter_image.is_none()
             && self.mwnd.name.waku.solid_filter_image.is_none()
+            && self.mwnd.name.waku_active
         {
-            let (r, g, b, _a) = self.mwnd.name.waku.filter_color;
-            self.mwnd.name.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
+            let (r, g, b, a) = self.mwnd.name.waku.filter_color;
+            if a > 0 {
+                self.mwnd.name.waku.solid_filter_image = Some(images.solid_rgba((r, g, b, 255)));
+            }
         }
         let name_bg_size = self
             .mwnd
@@ -4953,9 +4977,8 @@ fn auto_mode_timing(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) ->
 
 fn message_speed_ms(script: &ScriptRuntimeState, syscom: &SyscomRuntimeState) -> Option<u64> {
     const GET_MESSAGE_SPEED: i32 = crate::runtime::constants::elm_value::SYSCOM_GET_MESSAGE_SPEED;
-    const GET_MESSAGE_NOWAIT: i32 = crate::runtime::constants::elm_value::SYSCOM_GET_MESSAGE_NOWAIT;
 
-    if script.msg_nowait || *syscom.config_int.get(&GET_MESSAGE_NOWAIT).unwrap_or(&0) != 0 {
+    if script.msg_nowait || syscom.message_speed_nowait() {
         return None;
     }
     let speed = if script.msg_speed >= 0 {
@@ -5348,5 +5371,98 @@ mod projection_dirty_tests {
             text_order > filter_order,
             "backlog text must draw over the filter"
         );
+    }
+
+    #[test]
+    fn frameless_mwnd_hides_filter_and_skips_solid_fallback() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        let script = crate::runtime::globals::ScriptRuntimeState::default();
+        let syscom = crate::runtime::globals::SyscomRuntimeState::default();
+
+        ui.apply_mwnd_projection(&MwndProjectionState {
+            msg_waku_no: Some(-1),
+            window_pos: Some((0, 0)),
+            window_size: Some((1920, 1080)),
+            open: true,
+            msg_text: "centered novel line".to_string(),
+            ..Default::default()
+        });
+        ui.tick_mwnd_only(
+            &mut layers,
+            &mut images,
+            Path::new("."),
+            1920,
+            1080,
+            &script,
+            &syscom,
+        );
+
+        assert!(!ui.mwnd.waku_active);
+        assert!(ui.mwnd.waku.solid_filter_image.is_none());
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        let filter = layer
+            .sprite(ui.mwnd.waku.filter_sprite.unwrap())
+            .unwrap();
+        assert!(!filter.visible);
+    }
+
+    #[test]
+    fn zero_alpha_solid_filter_stays_transparent_with_config_tr() {
+        let mut ui = UiRuntime::default();
+        let mut images = crate::image_manager::ImageManager::new(PathBuf::from("."));
+        let mut layers = crate::layer::LayerManager::new();
+        let script = crate::runtime::globals::ScriptRuntimeState::default();
+        let mut syscom = crate::runtime::globals::SyscomRuntimeState::default();
+        syscom.config_int.insert(93, 204); // GET_FILTER_COLOR_A
+
+        ui.apply_mwnd_projection(&MwndProjectionState {
+            msg_waku_no: Some(2),
+            window_pos: Some((0, 0)),
+            window_size: Some((1920, 1080)),
+            filter_color: Some((0, 0, 0, 0)),
+            filter_config_color: true,
+            filter_config_tr: true,
+            open: true,
+            ..Default::default()
+        });
+        ui.tick_mwnd_only(
+            &mut layers,
+            &mut images,
+            Path::new("."),
+            1920,
+            1080,
+            &script,
+            &syscom,
+        );
+
+        assert!(ui.mwnd.waku_active);
+        assert!(ui.mwnd.waku.solid_filter_image.is_none());
+        let layer = layers.layer(ui.mwnd.layer.unwrap()).unwrap();
+        let filter = layer
+            .sprite(ui.mwnd.waku.filter_sprite.unwrap())
+            .unwrap();
+        assert!(!filter.visible);
+        assert_eq!(filter.tr, 0);
+
+        // Textured filter with FILTER_CONFIG_TR=1 composes base 255 with config 204 -> 204.
+        ui.mwnd.waku.filter_image = Some(images.solid_rgba((255, 255, 255, 255)));
+        ui.tick_mwnd_only(
+            &mut layers,
+            &mut images,
+            Path::new("."),
+            1920,
+            1080,
+            &script,
+            &syscom,
+        );
+        let filter = layers
+            .layer(ui.mwnd.layer.unwrap())
+            .unwrap()
+            .sprite(ui.mwnd.waku.filter_sprite.unwrap())
+            .unwrap();
+        assert!(filter.visible);
+        assert_eq!(filter.tr, 204);
     }
 }
