@@ -1533,16 +1533,24 @@ impl Renderer {
         frame: &RenderFrame,
     ) -> Result<BackdropTarget> {
         self.ensure_offscreen_targets();
+        let scene = BackdropTarget::SceneA;
+        let black = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
         if let Some(wipe) = frame.wipe.as_ref() {
-            let current = self.render_sprite_list_to_scene_pair(images, &wipe.current, None)?;
+            // Moving layers must not cover a stationary background with black.
+            let clear = if wipe.under.is_empty() {
+                black
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            };
+            let current = self.render_sprite_list_to_scene_pair(images, &wipe.current, scene, clear)?;
             self.copy_internal_target(backdrop_to_internal(current), InternalColorTarget::WipeA);
-            let next = self.render_sprite_list_to_scene_pair(images, &wipe.next, None)?;
+            let next = self.render_sprite_list_to_scene_pair(images, &wipe.next, scene, clear)?;
             self.copy_internal_target(backdrop_to_internal(next), InternalColorTarget::WipeB);
-            let under = self.render_sprite_list_to_scene_pair(images, &wipe.under, None)?;
+            let under = self.render_sprite_list_to_scene_pair(images, &wipe.under, scene, black)?;
             let composed = self.render_wipe_composite(images, wipe, under)?;
-            self.render_sprite_list_to_scene_pair(images, &wipe.over, Some(composed))
+            self.render_sprite_list_to_scene_pair(images, &wipe.over, composed, wgpu::LoadOp::Load)
         } else {
-            self.render_sprite_list_to_scene_pair(images, &frame.sprites, None)
+            self.render_sprite_list_to_scene_pair(images, &frame.sprites, scene, black)
         }
     }
 
@@ -1550,7 +1558,8 @@ impl Renderer {
         &mut self,
         images: &ImageManager,
         sprites: &[RenderSprite],
-        initial: Option<BackdropTarget>,
+        mut current: BackdropTarget,
+        initial_color_load: wgpu::LoadOp<wgpu::Color>,
     ) -> Result<BackdropTarget> {
         let blit_range = self.prepare_draws(images, sprites, false)?;
         let draw_count = self.plan.draws.len();
@@ -1593,12 +1602,6 @@ impl Renderer {
             }
         }
 
-        let mut current = initial.unwrap_or(BackdropTarget::SceneA);
-        let initial_color_load = if initial.is_some() {
-            wgpu::LoadOp::Load
-        } else {
-            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
-        };
         self.render_command_slice(
             &mut encoder,
             ColorTarget::Internal(backdrop_to_internal(current)),
@@ -4436,7 +4439,7 @@ mod explosion_blur_wipe_tests {
         );
         assert_eq!(px(&out_212_second, 32, 32), [0, 220, 0, 255]);
 
-        // Type 231 (single mosaic): Op1=0 fades NEW in over OLD (not over black!).
+        // Type 231 (single mosaic): Op1=0 fades pixelated OLD out over NEW.
         let out_231_in = render_wipe_64(
             &device,
             &queue,

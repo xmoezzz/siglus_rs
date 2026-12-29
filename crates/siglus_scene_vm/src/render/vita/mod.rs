@@ -352,31 +352,33 @@ impl Renderer {
     /// target holding the result.
     fn render_frame_to_targets(&mut self, images: &ImageManager, frame: &RenderFrame) -> Result<Tgt> {
         self.ensure_targets()?;
+        let black = Some([0.0, 0.0, 0.0, 1.0]);
         let Some(wipe) = frame.wipe.as_ref() else {
-            return self.render_list(images, &frame.sprites, Tgt::SceneA, false);
+            return self.render_list(images, &frame.sprites, Tgt::SceneA, black);
         };
-        let current = self.render_list(images, &wipe.current, Tgt::WipeA, false)?;
+        let clear = if wipe.under.is_empty() { black } else { Some([0.0; 4]) };
+        let current = self.render_list(images, &wipe.current, Tgt::WipeA, clear)?;
         if current != Tgt::WipeA {
             self.copy_target(current, Tgt::WipeA);
         }
-        let next = self.render_list(images, &wipe.next, Tgt::WipeB, false)?;
+        let next = self.render_list(images, &wipe.next, Tgt::WipeB, clear)?;
         if next != Tgt::WipeB {
             self.copy_target(next, Tgt::WipeB);
         }
-        let under = self.render_list(images, &wipe.under, Tgt::SceneA, false)?;
+        let under = self.render_list(images, &wipe.under, Tgt::SceneA, black)?;
         let composed = self.render_wipe_composite(images, wipe, under)?;
-        self.render_list(images, &wipe.over, composed, true)
+        self.render_list(images, &wipe.over, composed, None)
     }
 
     /// `render_sprite_list_to_scene_pair`: `sprites` into `start` (over its
-    /// content when `load`). Overlay sprites read the scene drawn so far
+    /// content when `clear` is None). Overlay sprites read the scene drawn so far
     /// from the other scene target; returns the target holding the result.
     fn render_list(
         &mut self,
         images: &ImageManager,
         sprites: &[RenderSprite],
         start: Tgt,
-        load: bool,
+        clear: Option<[f32; 4]>,
     ) -> Result<Tgt> {
         let geom = self.target_geom();
         self.plan_sprites(images, sprites, geom)?;
@@ -386,8 +388,8 @@ impl Renderer {
         }
         let mut current = start;
         self.gpu.begin_scene(Some(&self.targets[current as usize]));
-        if !load {
-            self.clear(geom, [0.0, 0.0, 0.0, 1.0]);
+        if let Some(color) = clear {
+            self.clear(geom, color);
         }
         let Some(vertices) = vertices else {
             return Ok(current);
@@ -1066,12 +1068,16 @@ impl Renderer {
             self.gpu.end_scene();
             return Ok(target);
         }
-        let mask = match wipe.mask_image_id.as_ref() {
-            Some(id) => self.image_texture(images, id, true).map(|(bound, _)| bound),
-            None => self.generated_wipe_mask(wipe),
+        let mut uniform = wipe_uniform(wipe, self.logical_w as f32, self.logical_h as f32);
+        let (mask, size) = match wipe.mask_image_id.as_ref() {
+            Some(id) => self.image_texture(images, id, true),
+            None => self.generated_wipe_mask(wipe).map(|texture| (texture, [1.0; 2])),
         }
-        .unwrap_or_else(|| self.white.linear());
-        let uniform = wipe_uniform(wipe, self.logical_w as f32, self.logical_h as f32);
+        .unwrap_or_else(|| (self.white.linear(), [1.0; 2]));
+        // Cg has no textureDimensions. Keep the original size even for a reduced copy.
+        if wipe.wipe_type == 901 {
+            uniform.option2[..2].copy_from_slice(&size);
+        }
         let wu: [f32; 20] = bytemuck::cast(uniform);
         let corners = [
             WipeVertex {

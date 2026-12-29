@@ -126,18 +126,9 @@ impl WipeState {
             self.step = 2;
         }
 
-        let end = self.wipe_time_ms as f64;
-        let cur = self.cur_time_ms as f64;
-        let raw = if self.wipe_time_ms <= 0 {
-            1.0
-        } else {
-            match self.speed_mode {
-                1 => (cur * cur) / (end * end),
-                2 => 1.0 - ((cur - end) * (cur - end)) / (end * end),
-                _ => cur / end,
-            }
-        };
-        self.progress_value = raw.clamp(0.0, 1.0) as f32;
+        // Apply the speed curve once, as C_tnm_wipe::frame does.
+        let raw = self.cur_time_ms as f64 / self.wipe_time_ms.max(1) as f64;
+        self.progress_value = super::wipe::eased_progress(raw, self.speed_mode);
         if self.cur_time_ms >= self.wipe_time_ms as i64 {
             self.progress_value = 1.0;
             self.done = true;

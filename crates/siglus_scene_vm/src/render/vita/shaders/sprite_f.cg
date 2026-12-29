@@ -105,8 +105,8 @@ float4 main(
             clamp(wipe_p3, 0.0, 1.0));
     } else if (wipe_mode > 12.5 && wipe_mode < 13.5 && has_wipe_src > 0.5) {
         c = lerp(
-            sample_explosion_blur(tex3, tex3_size, uv, float2(wipe_p0, wipe_p1), wipe_p2, wipe_p3),
-            sample_explosion_blur(tex0, tex0_size, uv, float2(wipe_p0, wipe_p1), wipe_p2, wipe_p3),
+            sample_cross_explosion(tex3, tex3_size, uv, float2(wipe_p0, wipe_p1), wipe_p2, wipe_p3),
+            sample_cross_explosion(tex0, tex0_size, uv, float2(wipe_p0, wipe_p1), wipe_p2, wipe_p3),
             clamp(tonecurve_row, 0.0, 1.0));
         c.a = 1.0;
     } else {

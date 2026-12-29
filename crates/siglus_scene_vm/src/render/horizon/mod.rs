@@ -381,20 +381,22 @@ impl Renderer {
     /// `render_frame_to_internal`.
     fn render_frame_to_targets(&mut self, images: &ImageManager, frame: &RenderFrame) -> Result<Tgt> {
         self.ensure_targets()?;
+        let black = Some([0.0, 0.0, 0.0, 1.0]);
         let Some(wipe) = frame.wipe.as_ref() else {
-            return self.render_list(images, &frame.sprites, Tgt::SceneA, false);
+            return self.render_list(images, &frame.sprites, Tgt::SceneA, black);
         };
-        let current = self.render_list(images, &wipe.current, Tgt::WipeA, false)?;
+        let clear = if wipe.under.is_empty() { black } else { Some([0.0; 4]) };
+        let current = self.render_list(images, &wipe.current, Tgt::WipeA, clear)?;
         if current != Tgt::WipeA {
             self.copy_target(current, Tgt::WipeA);
         }
-        let next = self.render_list(images, &wipe.next, Tgt::WipeB, false)?;
+        let next = self.render_list(images, &wipe.next, Tgt::WipeB, clear)?;
         if next != Tgt::WipeB {
             self.copy_target(next, Tgt::WipeB);
         }
-        let under = self.render_list(images, &wipe.under, Tgt::SceneA, false)?;
+        let under = self.render_list(images, &wipe.under, Tgt::SceneA, black)?;
         let composed = self.render_wipe_composite(images, wipe, under)?;
-        self.render_list(images, &wipe.over, composed, true)
+        self.render_list(images, &wipe.over, composed, None)
     }
 
     /// `render_sprite_list_to_scene_pair`.
@@ -403,7 +405,7 @@ impl Renderer {
         images: &ImageManager,
         sprites: &[RenderSprite],
         start: Tgt,
-        load: bool,
+        clear: Option<[f32; 4]>,
     ) -> Result<Tgt> {
         let geom = self.target_geom();
         self.plan_sprites(images, sprites, geom)?;
@@ -411,7 +413,7 @@ impl Renderer {
         let mut current = start;
         gpu::begin_pass(
             Some(&self.targets[current as usize]),
-            (!load).then_some([0.0, 0.0, 0.0, 1.0]),
+            clear,
             true,
         );
         let count = self.plan.draws.len();

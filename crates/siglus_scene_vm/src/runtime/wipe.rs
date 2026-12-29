@@ -4,14 +4,18 @@
 //! render graph.  The only CPU-side work retained by the original engine is
 //! construction of the small 8-bit grayscale mask textures in `wipe_mask`.
 
-pub fn eased_progress(raw: f32, speed_mode: i32) -> f32 {
-    let progress = raw.clamp(0.0, 1.0);
-    match speed_mode {
-        1 => progress * progress,
-        2 => 1.0 - (1.0 - progress) * (1.0 - progress),
-        3 => progress * progress * (3.0 - 2.0 * progress),
-        _ => progress,
-    }
+pub fn eased_progress(raw: f64, speed_mode: i32) -> f32 {
+    let p = raw.clamp(0.0, 1.0);
+    // Original progress is an integer in units of 1/65536. Mode 2
+    // truncates the remaining distance before subtracting it.
+    const UNIT: f64 = 65536.0;
+    let ticks = match speed_mode {
+        1 => (p * p * UNIT).trunc(),
+        2 => UNIT - ((1.0 - p) * (1.0 - p) * UNIT).trunc(),
+        3 => p * p * (3.0 - 2.0 * p) * UNIT,
+        _ => (p * UNIT).trunc(),
+    };
+    (ticks / UNIT) as f32
 }
 
 #[cfg(test)]

@@ -383,24 +383,6 @@ fn sample_raster_v_tex3(uv: vec2<f32>, fraction_num: f32, wave_num: f32, power: 
   return sample_tex3_safe(vec2<f32>(uv.x, uv.y + dy));
 }
 
-fn sample_explosion_blur_tex3(uv: vec2<f32>, center_uv: vec2<f32>, blur_power: f32, blur_coeff: f32) -> vec4<f32> {
-  let dims_u = textureDimensions(tex3, 0);
-  let dims = vec2<f32>(f32(dims_u.x), f32(dims_u.y));
-  let texel = 1.0 / max(max(dims.x, dims.y), 1.0);
-  let dir = (center_uv - uv) * texel * blur_power * blur_coeff;
-  return
-      sample_tex3_safe(uv) * 0.19 +
-      sample_tex3_safe(uv + dir * 1.0) * 0.17 +
-      sample_tex3_safe(uv + dir * 2.0) * 0.15 +
-      sample_tex3_safe(uv + dir * 3.0) * 0.13 +
-      sample_tex3_safe(uv + dir * 4.0) * 0.11 +
-      sample_tex3_safe(uv + dir * 5.0) * 0.09 +
-      sample_tex3_safe(uv + dir * 6.0) * 0.07 +
-      sample_tex3_safe(uv + dir * 7.0) * 0.05 +
-      sample_tex3_safe(uv + dir * 8.0) * 0.03 +
-      sample_tex3_safe(uv + dir * 9.0) * 0.01;
-}
-
 fn sample_mosaic(uv: vec2<f32>, cut_u: f32, tex_rate_for_square: f32) -> vec4<f32> {
   let cu = max(cut_u, 1e-5);
   let cv = max(cut_u * max(tex_rate_for_square, 1e-5), 1e-5);
@@ -427,7 +409,7 @@ fn sample_raster_v(uv: vec2<f32>, fraction_num: f32, wave_num: f32, power: f32, 
 fn sample_explosion_blur(uv: vec2<f32>, center_uv: vec2<f32>, blur_power: f32, blur_coeff: f32) -> vec4<f32> {
   let dims_u = textureDimensions(tex0, 0);
   let dims = vec2<f32>(f32(dims_u.x), f32(dims_u.y));
-  let texel = 1.0 / max(max(dims.x, dims.y), 1.0);
+  let texel = 1.0 / max(dims.x, 1.0);
   let dir = (center_uv - uv) * texel * blur_power * blur_coeff;
   return
       sample_tex0_safe(uv) * 0.19 +
@@ -440,6 +422,15 @@ fn sample_explosion_blur(uv: vec2<f32>, center_uv: vec2<f32>, blur_power: f32, b
       sample_tex0_safe(uv + dir * 7.0) * 0.05 +
       sample_tex0_safe(uv + dir * 8.0) * 0.03 +
       sample_tex0_safe(uv + dir * 9.0) * 0.01;
+}
+
+fn sample_cross_explosion(tex: texture_2d<f32>, smp: sampler, uv: vec2<f32>, center: vec2<f32>, power: f32, coeff: f32) -> vec4<f32> {
+  let delta = (center - uv) * power * coeff / f32(textureDimensions(tex).x);
+  return textureSample(tex, smp, uv) * 0.40 +
+      textureSample(tex, smp, saturate(uv + delta * 2.0)) * 0.24 +
+      textureSample(tex, smp, saturate(uv + delta * 4.0)) * 0.16 +
+      textureSample(tex, smp, saturate(uv + delta * 6.0)) * 0.14 +
+      textureSample(tex, smp, saturate(uv + delta * 8.0)) * 0.06;
 }
 
 fn rgb_brightness(color: vec4<f32>) -> f32 {
@@ -799,8 +790,8 @@ fn fs_common_2d(i: VsOut2d) -> vec4<f32> {
     );
   } else if (wipe_mode > 12.5 && wipe_mode < 13.5 && has_wipe_src > 0.5) {
     c = mix(
-      sample_explosion_blur_tex3(i.uv, vec2<f32>(wipe_p0, wipe_p1), wipe_p2, wipe_p3),
-      sample_explosion_blur(i.uv, vec2<f32>(wipe_p0, wipe_p1), wipe_p2, wipe_p3),
+      sample_cross_explosion(tex3, smp3, i.uv, vec2<f32>(wipe_p0, wipe_p1), wipe_p2, wipe_p3),
+      sample_cross_explosion(tex0, smp0, i.uv, vec2<f32>(wipe_p0, wipe_p1), wipe_p2, wipe_p3),
       clamp(tonecurve_row, 0.0, 1.0)
     );
     c.a = 1.0;
@@ -990,7 +981,7 @@ fn fs_common(i: VsOut) -> vec4<f32> {
   } else if (wipe_mode > 11.5 && wipe_mode < 12.5 && has_wipe_src > 0.5) {
     c = mix(sample_raster_v_tex3(i.uv, wipe_p0, wipe_p1, wipe_p2, wipe_p3), sample_raster_v(i.uv, wipe_p0, wipe_p1, wipe_p2, wipe_p3), clamp(wipe_p3, 0.0, 1.0));
   } else if (wipe_mode > 12.5 && wipe_mode < 13.5 && has_wipe_src > 0.5) {
-    c = mix(sample_explosion_blur_tex3(i.uv, vec2<f32>(wipe_p0, wipe_p1), wipe_p2, wipe_p3), sample_explosion_blur(i.uv, vec2<f32>(wipe_p0, wipe_p1), wipe_p2, wipe_p3), clamp(tonecurve_row, 0.0, 1.0));
+    c = mix(sample_cross_explosion(tex3, smp3, i.uv, vec2<f32>(wipe_p0, wipe_p1), wipe_p2, wipe_p3), sample_cross_explosion(tex0, smp0, i.uv, vec2<f32>(wipe_p0, wipe_p1), wipe_p2, wipe_p3), clamp(tonecurve_row, 0.0, 1.0));
     c.a = 1.0;
   }
 

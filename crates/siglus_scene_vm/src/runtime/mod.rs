@@ -8945,20 +8945,11 @@ impl CommandContext {
             next.retain(render_sprite_visible_for_submit);
             over.retain(render_sprite_visible_for_submit);
 
-            // Siglus types 0/1/2 do not process isolated target sprites over a
-            // separately rendered `under` texture. The original engine draws
-            // complete scenes for these three basic modes:
-            //
-            //   type 0: base   = under + NEXT, wipe buffer = under + FRONT
-            //   type 1: result = under + FRONT
-            //   type 2: result = under + NEXT
-            //
-            // Keeping `under` separate here would render FRONT/NEXT target
-            // sprites against an opaque black offscreen clear and then place
-            // that full-screen black texture over the actual lower orders.
-            // Promote both target lists to complete scene inputs instead.
-            compose_basic_wipe_scene_inputs(
+            // Render the lower orders into each affected scene before filtering.
+            // Scroll and page wipes can leave the lower orders stationary.
+            compose_wipe_scene_inputs(
                 wipe_state.wipe_type,
+                with_low,
                 &mut under,
                 &mut current,
                 &mut next,
@@ -8967,7 +8958,7 @@ impl CommandContext {
                 self.append_mouse_cursor_sprite(&mut over);
             }
 
-            let progress = wipe::eased_progress(wipe_state.progress(), wipe_state.speed_mode);
+            let progress = wipe_state.progress();
             RenderFrame {
                 sprites: Vec::new(),
                 wipe: Some(WipeRenderPlan {
@@ -17001,13 +16992,14 @@ enum WipePartition {
     Over,
 }
 
-fn compose_basic_wipe_scene_inputs<T: Clone>(
+fn compose_wipe_scene_inputs<T: Clone>(
     wipe_type: i32,
+    with_low: bool,
     under: &mut Vec<T>,
     front: &mut Vec<T>,
     next: &mut Vec<T>,
 ) {
-    if !matches!(wipe_type, 0..=2) {
+    if under.is_empty() || (!with_low && matches!(wipe_type, 200 | 300 | 301)) {
         return;
     }
 
@@ -17538,7 +17530,7 @@ mod skip_state_parity_tests {
 
 #[cfg(test)]
 mod basic_wipe_scene_input_tests {
-    use super::compose_basic_wipe_scene_inputs;
+    use super::compose_wipe_scene_inputs;
 
     #[test]
     fn cross_fade_inputs_are_complete_front_and_next_scenes() {
@@ -17546,7 +17538,7 @@ mod basic_wipe_scene_input_tests {
         let mut front = vec![3];
         let mut next = vec![4];
 
-        compose_basic_wipe_scene_inputs(0, &mut under, &mut front, &mut next);
+        compose_wipe_scene_inputs(0, false, &mut under, &mut front, &mut next);
 
         assert!(under.is_empty());
         assert_eq!(front, vec![1, 2, 3]);
@@ -17554,16 +17546,16 @@ mod basic_wipe_scene_input_tests {
     }
 
     #[test]
-    fn processed_wipes_keep_their_separate_under_input() {
+    fn shimi_filters_the_background_with_the_target() {
         let mut under = vec![1, 2];
         let mut front = vec![3];
         let mut next = vec![4];
 
-        compose_basic_wipe_scene_inputs(50, &mut under, &mut front, &mut next);
+        compose_wipe_scene_inputs(50, false, &mut under, &mut front, &mut next);
 
-        assert_eq!(under, vec![1, 2]);
-        assert_eq!(front, vec![3]);
-        assert_eq!(next, vec![4]);
+        assert!(under.is_empty());
+        assert_eq!(front, vec![1, 2, 3]);
+        assert_eq!(next, vec![1, 2, 4]);
     }
 }
 

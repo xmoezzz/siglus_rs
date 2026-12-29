@@ -1,7 +1,7 @@
 // The wipe compositor (render/shaders/wipe.wgsl), ported one to one.
 //
 // wu[0]      wipe type, progress, logical width, height
-// wu[1..4]   the wipe's sixteen options (15: random seed)
+// wu[1..3]   script options, wu[4] per-draw constants from render_plan
 // Texture sizes are the logical screen's, as on the desktop (whose render
 // targets have the logical size).
 
@@ -95,10 +95,10 @@ float4 move_rect(int direction, int mode, float progress, bool incoming)
     float4 rect = float4(0.0, 0.0, 1.0, 1.0);
     if (direction <= 1) {
         rect.w = scale;
-        if (direction == 1) { rect.y = 1.0 - scale; }
+        if ((direction == 1) == incoming) { rect.y = 1.0 - scale; }
     } else {
         rect.z = scale;
-        if (direction == 3) { rect.x = 1.0 - scale; }
+        if ((direction == 3) == incoming) { rect.x = 1.0 - scale; }
     }
     return rect;
 }
@@ -160,30 +160,34 @@ float4 sample_uv_box(sampler2D t, float2 uv, float4 box, float alpha)
     return float4(c.rgb, c.a * alpha);
 }
 
-float4 sample_mosaic(sampler2D t, float2 uv, float size)
+float4 sample_mosaic(sampler2D t, float2 uv, float cut)
 {
-    float2 dims = wu[0].zw;
-    float2 cell = max(float2(1.0, 1.0), float2(size, size));
-    float2 px = floor(uv * dims / cell) * cell + 0.5 * cell;
-    return tex2D(t, clamp(px / dims, 0.0, 1.0));
+    float cell = cut * wu[0].z;
+    float2 grid = floor(uv * wu[0].zw / cell) * cell;
+    return tex2D(t, (floor(grid) + 0.5) / wu[0].zw);
 }
 
-float4 explosion(sampler2D t, float2 uv, float2 center, float power)
+float4 explosion(sampler2D t, float2 uv, float2 delta)
 {
-    float4 sum = float4(0.0, 0.0, 0.0, 0.0);
-    float2 delta = (center - uv) * power / 16.0;
-    for (int i = 0; i < 16; i++) {
-        sum += tex2D(t, clamp(uv + delta * (float)i, 0.0, 1.0));
-    }
-    return sum / 16.0;
+    return tex2D(t, uv) * 0.19
+        + tex2D(t, saturate(uv + delta)) * 0.17
+        + tex2D(t, saturate(uv + delta * 2.0)) * 0.15
+        + tex2D(t, saturate(uv + delta * 3.0)) * 0.13
+        + tex2D(t, saturate(uv + delta * 4.0)) * 0.11
+        + tex2D(t, saturate(uv + delta * 5.0)) * 0.09
+        + tex2D(t, saturate(uv + delta * 6.0)) * 0.07
+        + tex2D(t, saturate(uv + delta * 7.0)) * 0.05
+        + tex2D(t, saturate(uv + delta * 8.0)) * 0.03
+        + tex2D(t, saturate(uv + delta * 9.0)) * 0.01;
 }
 
-float2 raster_offset(float2 uv, bool vertical, float fraction, float wave, float power, float progress)
+float4 explosion_cross(sampler2D t, float2 uv, float2 delta)
 {
-    float axis = vertical ? uv.y : uv.x;
-    float phase = axis * max(fraction, 1.0) * 6.28318530718 + progress * wave * 6.28318530718;
-    float amp = sin(phase) * power;
-    return vertical ? float2(0.0, amp) : float2(amp, 0.0);
+    return tex2D(t, uv) * 0.40
+        + tex2D(t, saturate(uv + delta * 2.0)) * 0.24
+        + tex2D(t, saturate(uv + delta * 4.0)) * 0.16
+        + tex2D(t, saturate(uv + delta * 6.0)) * 0.14
+        + tex2D(t, saturate(uv + delta * 8.0)) * 0.06;
 }
 
 float4 wipe_shimi_source(float4 color, float fade, float progress, bool reverse)
@@ -194,20 +198,6 @@ float4 wipe_shimi_source(float4 color, float fade, float progress, bool reverse)
         color.a = color.a * max(fade * progress, 0.0);
     }
     return color;
-}
-
-float triangular_parameter(int kind, bool reverse, float progress)
-{
-    float value;
-    if (kind == 0) {
-        value = 1.0 - progress;
-    } else if (kind == 10) {
-        value = progress;
-    } else {
-        float threshold = clamp((float)kind / 10.0, 0.000001, 0.999999);
-        value = progress < threshold ? progress / threshold : (1.0 - progress) / (1.0 - threshold);
-    }
-    return clamp(reverse ? 1.0 - value : value, 0.0, 1.0);
 }
 
 float4 affected_color(float2 uv, sampler2D current_tex, sampler2D next_tex, sampler2D mask_tex)
@@ -225,15 +215,19 @@ float4 affected_color(float2 uv, sampler2D current_tex, sampler2D next_tex, samp
     if (kind == 1) { return current; }
     if (kind == 2) { return next; }
 
-    bool old_to_new_family =
-        (kind >= 5 && kind < 200) || kind == 900 || kind == 901 || kind == 220 || kind == 221;
-    if (old_to_new_family) {
-        if (p <= 0.0) { return next; }
-        if (p >= 1.0) { return current; }
-    } else {
-        if (p <= 0.0) { return current; }
-        if (p >= 1.0) { return next; }
+    if (kind >= 240 && kind <= 243) {
+        float2 delta = (wu[4].xy - uv) * wu[4].z;
+        float tr = wu[4].w;
+        if (kind == 240 || kind == 242) {
+            return lerp(explosion_cross(current_tex, uv, delta), explosion_cross(next_tex, uv, delta), tr);
+        }
+        if ((kind == 241 ? opt(7) : opt(5)) == 0.0) {
+            return alpha_over(current, float4(explosion(next_tex, uv, delta).rgb, tr));
+        }
+        return alpha_over(next, float4(explosion(current_tex, uv, delta).rgb, tr));
     }
+    if (p <= 0.0) { return next; }
+    if (p >= 1.0) { return current; }
     if (kind == 200) {
         // i32 `%` (truncated remainder); fragment programs have no
         // integer division.
@@ -241,8 +235,8 @@ float4 affected_color(float2 uv, sampler2D current_tex, sampler2D next_tex, samp
         int direction = (int)(whole - 4.0 * sign(whole) * floor(abs(whole) / 4.0));
         int cmode = (int)opt(1);
         int nmode = (int)opt(2);
-        float4 c = rect_sample(current_tex, uv, move_rect(direction, cmode, p, false), 1.0);
-        float4 n = rect_sample(next_tex, uv, move_rect(direction, nmode, p, true), 1.0);
+        float4 c = rect_sample(current_tex, uv, move_rect(direction, cmode, p, true), 1.0);
+        float4 n = rect_sample(next_tex, uv, move_rect(direction, nmode, p, false), 1.0);
         return cmode == 0 ? alpha_over(c, n) : alpha_over(n, c);
     }
     if (kind == 210 || kind == 211) {
@@ -251,22 +245,22 @@ float4 affected_color(float2 uv, sampler2D current_tex, sampler2D next_tex, samp
         float4 rect = scale_rect((int)opt(0), incoming ? p : 1.0 - p);
         bool fade = (int)opt(1) == 1;
         float alpha = incoming ? (fade ? p : 1.0) : (fade ? 1.0 - p : 1.0);
-        float4 moving = incoming ? rect_sample(next_tex, uv, rect, alpha) : rect_sample(current_tex, uv, rect, alpha);
+        float4 moving = incoming ? rect_sample(current_tex, uv, rect, alpha) : rect_sample(next_tex, uv, rect, alpha);
         return alpha_over(base, moving);
     }
     if (kind == 212) {
         if (p < 0.5) {
-            return sample_uv_box(current_tex, uv, scale_uv((int)opt(0), lerp(1.0, 0.001, p * 2.0)), 1.0);
+            return sample_uv_box(next_tex, uv, scale_uv((int)opt(0), lerp(1.0, 0.001, p * 2.0)), 1.0);
         }
-        return sample_uv_box(next_tex, uv, scale_uv((int)opt(0), lerp(0.001, 1.0, (p - 0.5) * 2.0)), 1.0);
+        return sample_uv_box(current_tex, uv, scale_uv((int)opt(0), lerp(0.001, 1.0, (p - 0.5) * 2.0)), 1.0);
     }
     if (kind == 213) {
-        float4 n = sample_uv_box(next_tex, uv, scale_uv((int)opt(0), lerp(0.333, 1.0, p)), p);
-        return alpha_over(current, n);
+        float4 n = sample_uv_box(current_tex, uv, scale_uv((int)opt(0), lerp(0.333, 1.0, p)), p);
+        return alpha_over(next, n);
     }
     if (kind == 214) {
-        float4 c = sample_uv_box(current_tex, uv, scale_uv((int)opt(0), lerp(1.0, 0.333, p)), 1.0 - p);
-        return alpha_over(next, c);
+        float4 c = sample_uv_box(next_tex, uv, scale_uv((int)opt(0), lerp(1.0, 0.333, p)), 1.0 - p);
+        return alpha_over(current, c);
     }
     if (kind == 215) {
         float sx = clamp(opt(2) / max(wu[0].z, 1.0), 0.0, 1.0);
@@ -279,107 +273,62 @@ float4 affected_color(float2 uv, sampler2D current_tex, sampler2D next_tex, samp
         float alpha = alpha_mode == 1 ? p : (alpha_mode == 2 ? 1.0 - p : 1.0);
         if ((int)opt(1) == 0) {
             float4 rect = lerp(specified, float4(0.0, 0.0, 1.0, 1.0), p);
-            return alpha_over(current, rect_sample(next_tex, uv, rect, alpha));
+            return alpha_over(next, rect_sample(current_tex, uv, rect, alpha));
         }
         float4 rect = lerp(float4(0.0, 0.0, 1.0, 1.0), specified, p);
-        return alpha_over(next, rect_sample(current_tex, uv, rect, alpha));
+        return alpha_over(current, rect_sample(next_tex, uv, rect, alpha));
     }
     if (kind == 220 || kind == 221) {
-        bool vertical = (int)opt(0) == 0;
-        float dim = vertical ? wu[0].w : wu[0].z;
-        float fraction = dim / max(opt(1), 1.0);
+        bool vertical = opt(0) == 0.0;
+        float axis = vertical ? uv.y : uv.x;
+        float count = (vertical ? wu[0].w : wu[0].z) / max(opt(1), 1.0);
+        float strip = (floor(axis * count) - count * 0.1) / count;
+        float shift = sin(strip * opt(2) * 3.14 + wu[4].x) * wu[4].y;
+        float2 warped = uv + (vertical ? float2(shift, 0.0) : float2(0.0, shift));
+        float4 old = sample_or_zero(next_tex, warped);
+        float4 front = sample_or_zero(current_tex, warped);
         if (kind == 220) {
-            float2 offset = raster_offset(uv, vertical, fraction, opt(2), opt(3) / max(dim, 1.0), p);
-            float4 old_scene = sample_or_zero(next_tex, uv - offset * p);
-            float4 new_scene = sample_or_zero(current_tex, uv + offset * (1.0 - p));
-            return lerp(old_scene, new_scene, p);
+            return old * wu[4].z + front * wu[4].w;
         }
-        bool reverse = (int)opt(4) != 0;
-        float t = reverse ? 1.0 - p : p;
-        float2 offset = raster_offset(uv, vertical, fraction, opt(2), opt(3) / max(dim, 1.0), t);
-        if (!reverse) {
-            float4 warped_new = sample_or_zero(current_tex, uv + offset * (1.0 - t));
-            return alpha_over(next, float4(warped_new.rgb, warped_new.a * t));
+        if (opt(4) == 0.0) {
+            return alpha_over(next, float4(front.rgb, front.a * wu[4].w));
         }
-        float4 warped_old = sample_or_zero(next_tex, uv + offset * (1.0 - t));
-        return alpha_over(current, float4(warped_old.rgb, warped_old.a * t));
+        return alpha_over(current, float4(old.rgb, old.a * wu[4].w));
     }
     if (kind == 230 || kind == 231) {
-        if (kind == 230) {
-            bool first = p < 0.5;
-            float local = first ? p * 2.0 : (p - 0.5) * 2.0;
-            float size = lerp(1.0, max(opt(0), 1.0), first ? local : 1.0 - local);
-            return first ? sample_mosaic(current_tex, uv, size) : sample_mosaic(next_tex, uv, size);
+        if (wu[4].y != 0.0) {
+            return alpha_over(current, float4(sample_mosaic(next_tex, uv, wu[4].x).rgb, wu[4].z));
         }
-        bool use_next = (int)opt(1) != 0;
-        float size = lerp(max(opt(0), 1.0), 1.0, p);
-        float4 src = use_next ? sample_mosaic(next_tex, uv, size) : sample_mosaic(current_tex, uv, size);
-        return float4(src.rgb, src.a * (use_next ? p : 1.0 - p));
-    }
-    if (kind >= 240 && kind <= 243) {
-        bool base_is_current = false;
-        if (kind == 241) { base_is_current = (int)opt(7) == 0; }
-        if (kind == 243) { base_is_current = (int)opt(5) == 0; }
-        bool processed_is_next = base_is_current;
-        float4 base = base_is_current ? current : next;
-        float4 processed = processed_is_next ? next : current;
-
-        bool first_pair = kind <= 241;
-        int alpha_type = (int)(first_pair ? opt(2) : opt(0));
-        bool alpha_reverse = (int)(first_pair ? opt(3) : opt(1)) != 0;
-        float visible_alpha = 1.0 - triangular_parameter(alpha_type, alpha_reverse, p);
-
-        int power_type = (int)(first_pair ? opt(4) : opt(2));
-        bool power_reverse = (int)(first_pair ? opt(5) : opt(3)) != 0;
-        float power = triangular_parameter(power_type, power_reverse, p);
-        float coefficient = max(first_pair ? opt(6) : opt(4), 0.0);
-
-        float2 center = float2(0.5, 0.5);
-        if (first_pair) {
-            center = float2(opt(0) / max(wu[0].z, 1.0), opt(1) / max(wu[0].w, 1.0));
-        } else {
-            float seed = opt(15);
-            center = frac(float2(sin(seed * 12.9898), sin(seed * 78.233)) * 43758.5453);
-        }
-        float4 blurred = processed_is_next
-            ? explosion(next_tex, uv, center, power * coefficient)
-            : explosion(current_tex, uv, center, power * coefficient);
-        float4 processed_color = float4(blurred.rgb, processed.a * visible_alpha);
-        return alpha_over(base, processed_color);
+        return alpha_over(next, float4(sample_mosaic(current_tex, uv, wu[4].x).rgb, wu[4].z));
     }
     if (kind == 50) {
         float4 processed = wipe_shimi_source(current, mask_fade((int)opt(0)), p, (int)opt(1) != 0);
         return alpha_over(next, processed);
     }
     if (kind == 901) {
-        float max_root = sqrt(max(opt(1) / 1000.0, 0.000001));
-        float root_now = (int)opt(0) != 0 ? max_root * (1.0 - p) : max_root * p;
-        float scale = max(root_now * root_now, 0.000001);
-        float angle = radians(360.0 * opt(2) * p);
-        float cs = cos(angle);
-        float sn = sin(angle);
-        float2 d = uv - float2(0.5, 0.5);
-        float2 muv = float2(cs * d.x + sn * d.y, -sn * d.x + cs * d.y) / scale + float2(0.5, 0.5);
-        float cells = clamp(opt(3), 0.0, 64.0);
-        float mask_value = 1.0;
-        if (cells > 0.0) {
-            muv = frac(muv * cells);
-            if ((int)opt(4) != 0 && (muv.x < 0.03 || muv.y < 0.03 || muv.x > 0.97 || muv.y > 0.97)) {
-                mask_value = 1.0;
-            } else {
-                mask_value = luminance(tex2D(mask_tex, muv));
-            }
-        } else if (inside(muv)) {
-            mask_value = luminance(tex2D(mask_tex, muv));
+        float cells = clamp(opt(3), 1.0, 64.0);
+        float2 tile = max(floor(wu[0].zw / cells), float2(1.0, 1.0));
+        float2 pixel = floor(uv * wu[0].zw);
+        float tile_row = floor(pixel.y / tile.y);
+        if (cells > 1.0 && opt(4) != 0.0 && frac(tile_row * 0.5) != 0.0) {
+            pixel.x += floor(tile.x * 0.5);
         }
-        return lerp(current, next, mask_value >= 0.5 ? 1.0 : 0.0);
+        float2 d = pixel - floor(pixel / tile) * tile - (floor(tile * 0.5) - 1.0);
+        float2 dims = wu[3].xy;
+        float cs = wu[4].x;
+        float sn = wu[4].y;
+        float scale = wu[4].z;
+        float2 src = float2(cs * d.x + sn * d.y, -sn * d.x + cs * d.y) / max(scale, 0.000001);
+        float2 muv = (floor(src + 0.5) + floor(dims * 0.5) - 0.5) / dims;
+        bool interior = scale > 0.0 && inside(muv) && luminance(tex2D(mask_tex, muv)) >= 0.5;
+        return (interior != (opt(0) != 0.0)) ? current : next;
     }
     if (kind == 900 || (kind >= 5 && kind < 200)) {
         float mask_value = luminance(tex2D(mask_tex, uv));
         float reveal = mask_reveal(p, 1.0 - mask_value, mask_fade((int)opt(0)));
         return lerp(next, current, reveal);
     }
-    return lerp(current, next, p);
+    return lerp(next, current, p);
 }
 
 float4 main(

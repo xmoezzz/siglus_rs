@@ -21,15 +21,14 @@ float4 sample_mosaic(sampler2D t, float2 uv, float cut_u, float tex_rate_for_squ
 
 float raster_amp(float progress)
 {
-    float rp = clamp(1.0 - progress, 1e-4, 1.0);
-    float lv = max((1.0 - rp) * 100.0, 1e-4);
-    return 1.0 - ((log(lv) / log(10.0)) + 1.0) / 3.0;
+    float lv = clamp(progress * 100.0, 0.1, 100.0);
+    return max(1.0 - ((log(lv) / log(10.0)) + 1.0) / 3.0, 0.0);
 }
 
 float raster_shift(float axis, float fraction_num, float wave_num, float power, float progress)
 {
     float fnn = max(fraction_num, 1.0);
-    float t = frac(axis * fnn);
+    float t = floor(axis * fnn);
     t = (t - fnn * 0.1) / fnn;
     return sin(3.14159265 * progress * power + t * 3.14159265 * wave_num) * raster_amp(progress);
 }
@@ -50,13 +49,7 @@ float4 sample_raster_v(sampler2D t, float2 uv, float fraction_num, float wave_nu
 // image), whatever size the Vita uploaded.
 float4 sample_explosion_blur(sampler2D t, float2 dims, float2 uv, float2 center_uv, float blur_power, float blur_coeff)
 {
-    float texel = 1.0 / max(max(dims.x, dims.y), 1.0);
-    float2 dir = center_uv - uv;
-    float len = length(dir);
-    if (len <= 1e-5 || blur_power <= 1e-5) {
-        return sample_safe(t, uv);
-    }
-    dir = normalize(dir) * texel * blur_power * len * max(blur_coeff, 0.0);
+    float2 dir = (center_uv - uv) * blur_power * blur_coeff / max(dims.x, 1.0);
     return sample_safe(t, uv) * 0.19
         + sample_safe(t, uv + dir * 1.0) * 0.17
         + sample_safe(t, uv + dir * 2.0) * 0.15
@@ -69,11 +62,21 @@ float4 sample_explosion_blur(sampler2D t, float2 dims, float2 uv, float2 center_
         + sample_safe(t, uv + dir * 9.0) * 0.01;
 }
 
+float4 sample_cross_explosion(sampler2D t, float2 dims, float2 uv, float2 center_uv, float power, float coeff)
+{
+    float2 delta = (center_uv - uv) * power * coeff / max(dims.x, 1.0);
+    return tex2D(t, uv) * 0.40
+        + tex2D(t, saturate(uv + delta * 2.0)) * 0.24
+        + tex2D(t, saturate(uv + delta * 4.0)) * 0.16
+        + tex2D(t, saturate(uv + delta * 6.0)) * 0.14
+        + tex2D(t, saturate(uv + delta * 8.0)) * 0.06;
+}
+
 float4 sample_shimi(sampler2D t, float2 uv, float fade_multiplier, float threshold, bool inverse)
 {
     float4 color = sample_safe(t, uv);
     float brightness = dot(color.rgb, LUMA);
-    if (inverse ? brightness >= threshold : brightness <= threshold) {
+    if (inverse ? brightness < threshold : brightness > threshold) {
         color.a = color.a * fade_multiplier;
     }
     return color;

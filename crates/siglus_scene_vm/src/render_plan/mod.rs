@@ -6,6 +6,7 @@
 //! every backend draws the same effects the same way.
 
 pub(crate) mod emote;
+mod wipe;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -2960,20 +2961,27 @@ pub(crate) fn wipe_uniform(wipe: &WipeRenderPlan, logical_w: f32, logical_h: f32
     for (dst, src) in values.iter_mut().zip(wipe.option.iter().copied()) {
         *dst = src as f32;
     }
-    // Types 242/243 choose their random explosion center at wipe start.
-    // The seed is stable for the wipe lifetime but changes on the next WIPE.
-    values[15] = wipe.random_seed as f32;
+    let progress = wipe.progress.clamp(0.0, 1.0);
+    // These effects use the last uniform vector for per-draw constants.
+    let size = [logical_w.max(1.0), logical_h.max(1.0)];
+    let effect = match wipe.wipe_type {
+        220 | 221 => wipe::raster(wipe.wipe_type, &values, progress),
+        230 | 231 => wipe::mosaic(wipe.wipe_type, &values, progress),
+        240..=243 => wipe::blur(wipe.wipe_type, &values, progress, size),
+        901 => {
+            let t = if values[0] == 0.0 { progress } else { 1.0 - progress };
+            let angle = (3600.0 * values[2] * progress).trunc() * 0.1;
+            let (sin, cos) = angle.to_radians().sin_cos();
+            [cos, sin, values[1] * 0.001 * t * t, 0.0]
+        }
+        _ => values[12..16].try_into().expect("four wipe options"),
+    };
     WipeUniform {
-        kind_progress: [
-            wipe.wipe_type as f32,
-            wipe.progress.clamp(0.0, 1.0),
-            logical_w,
-            logical_h,
-        ],
+        kind_progress: [wipe.wipe_type as f32, progress, logical_w, logical_h],
         option0: values[0..4].try_into().expect("four wipe options"),
         option1: values[4..8].try_into().expect("four wipe options"),
         option2: values[8..12].try_into().expect("four wipe options"),
-        option3: values[12..16].try_into().expect("four wipe options"),
+        option3: effect,
     }
 }
 
