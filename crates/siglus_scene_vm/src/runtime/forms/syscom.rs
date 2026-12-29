@@ -674,7 +674,6 @@ fn apply_toggle_set(
         SET_AUTO_MODE_ONOFF_FLAG => st.auto_mode.onoff = v,
         SET_AUTO_MODE_ENABLE_FLAG => st.auto_mode.enable = v,
         SET_AUTO_MODE_EXIST_FLAG => st.auto_mode.exist = v,
-        SET_HIDE_MWND_ONOFF_FLAG => st.hide_mwnd.onoff = v,
         SET_HIDE_MWND_ENABLE_FLAG => st.hide_mwnd.enable = v,
         SET_HIDE_MWND_EXIST_FLAG => st.hide_mwnd.exist = v,
         SET_MSG_BACK_ENABLE_FLAG => st.msg_back.enable = v,
@@ -1381,12 +1380,8 @@ pub fn config_state_for_save(
 pub fn init_config_defaults(ctx: &mut CommandContext) {
     ctx.globals.syscom.original_config = original_config_defaults(ctx);
     apply_original_config_to_runtime(ctx);
-    let play_silent = gameexe_bool_or(ctx, "CONFIG.PLAY_SILENT_SOUND.ONOFF", false);
-    cfg_set_int(
-        &mut ctx.globals.syscom,
-        GET_PLAY_SILENT_SOUND_ONOFF,
-        if play_silent { 1 } else { 0 },
-    );
+    // tnm_ini.cpp ignores PLAY_SILENT_SOUND.ONOFF and eng_config.cpp defaults it to false.
+    cfg_set_int(&mut ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0);
 }
 
 fn apply_original_config_to_runtime(ctx: &mut CommandContext) {
@@ -3420,7 +3415,7 @@ pub(crate) fn poll_fallback_dialog(ctx: &mut CommandContext) {
                 queue_fallback_pending_proc(ctx, SyscomPendingProcKind::MsgBack, false, 0);
             }
             4 => {
-                ctx.globals.syscom.hide_mwnd.onoff = !ctx.globals.syscom.hide_mwnd.onoff;
+                ctx.set_mwnd_hidden(!ctx.globals.syscom.hide_mwnd.onoff);
                 open_system_menu_fallback(ctx);
             }
             5 => queue_fallback_pending_proc(ctx, SyscomPendingProcKind::ReturnToMenu, true, 0),
@@ -4650,6 +4645,11 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
     }
 
     match op {
+        SET_HIDE_MWND_ONOFF_FLAG => {
+            ctx.set_mwnd_hidden(p_bool(params, 0));
+            ctx.push(Value::Int(0));
+            return Ok(true);
+        }
         CALL_EX => {
             // C++ routes SYSCOM.CALL_EX to tnm_command_proc_farcall_ex(..., FM_VOID).
             // That transfer is implemented in the VM before generic form dispatch,
@@ -6346,12 +6346,7 @@ pub fn dispatch(ctx: &mut CommandContext, form_id: u32, args: &[Value]) -> Resul
             if p_bool(params, 0) { 1 } else { 0 },
         ),
         SET_PLAY_SILENT_SOUND_ONOFF_DEFAULT => {
-            let value = gameexe_bool_or(ctx, "CONFIG.PLAY_SILENT_SOUND.ONOFF", false);
-            cfg_set_int(
-                &mut ctx.globals.syscom,
-                GET_PLAY_SILENT_SOUND_ONOFF,
-                if value { 1 } else { 0 },
-            );
+            cfg_set_int(&mut ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0);
         }
         GET_PLAY_SILENT_SOUND_ONOFF => {
             let v = cfg_get_int(&ctx.globals.syscom, GET_PLAY_SILENT_SOUND_ONOFF, 0);

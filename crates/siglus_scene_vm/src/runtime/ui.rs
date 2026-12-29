@@ -3284,7 +3284,7 @@ impl UiRuntime {
         script: &ScriptRuntimeState,
         syscom: &SyscomRuntimeState,
     ) -> bool {
-        if !self.mwnd.msg.waiting {
+        if !self.mwnd.msg.waiting || syscom.hide_mwnd.onoff {
             return false;
         }
         if script.msg_nowait {

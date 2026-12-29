@@ -1564,12 +1564,24 @@ impl CommandContext {
         }
     }
 
+    fn set_mwnd_hidden(&mut self, hidden: bool) {
+        if self.globals.syscom.hide_mwnd.onoff == hidden {
+            return;
+        }
+        self.globals.syscom.hide_mwnd.onoff = hidden;
+        self.hide_mwnd_dismiss_armed = None;
+        // eng_frame.cpp restarts the auto-mode counter when the window returns.
+        if !hidden && self.ui.mwnd.msg.waiting {
+            self.ui.mwnd.msg.wait_started_at = Some(crate::platform_time::Instant::now());
+        }
+    }
+
     /// Advance the current message wait.
     ///
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
     fn advance_message_wait(&mut self, allow: bool) -> bool {
-        if !allow || !self.ui.mwnd.msg.waiting {
+        if !allow || !self.ui.mwnd.msg.waiting || self.globals.syscom.hide_mwnd.onoff {
             return false;
         }
         if !self.ui.message_wait_text_fully_revealed() {
@@ -4041,8 +4053,7 @@ impl CommandContext {
                 input::VmKey::Enter | input::VmKey::Escape | input::VmKey::Space
             )
         {
-            self.globals.syscom.hide_mwnd.onoff = false;
-            self.hide_mwnd_dismiss_armed = None;
+            self.set_mwnd_hidden(false);
             self.input.use_current();
             self.script_input.use_current();
             return;
@@ -4423,8 +4434,7 @@ impl CommandContext {
             || (self.globals.syscom.hide_mwnd.onoff
                 && matches!(b, input::VmMouseButton::Left | input::VmMouseButton::Right))
         {
-            self.hide_mwnd_dismiss_armed = None;
-            self.globals.syscom.hide_mwnd.onoff = false;
+            self.set_mwnd_hidden(false);
             self.input.use_current();
             self.script_input.use_current();
             return;
@@ -5092,7 +5102,7 @@ impl CommandContext {
         if trace {
             eprintln!("[SG_CTX_TICK] after apply_syscom_skip_flags");
         }
-        if self.ui.mwnd.msg.wait_for_voice {
+        if self.ui.mwnd.msg.wait_for_voice && !self.globals.syscom.hide_mwnd.onoff {
             self.ui.update_voice_wait(self.koe.is_playing_any());
         }
         if self
@@ -10646,13 +10656,24 @@ fn hit_test_render_sprite(
     if !(0.0 <= local_x && local_x < w && 0.0 <= local_y && local_y < h) {
         return false;
     }
+    // SRC_CLIP cuts the local rectangle without moving the texture origin.
+    if sprite.src_clip.is_some() && sprite.fit == SpriteFit::PixelRect {
+        let Some((left, top, right, bottom)) =
+            crate::render_plan::tona_src_clip_local_rect(sprite, w, h)
+        else {
+            return false;
+        };
+        if local_x < left || local_x >= right || local_y < top || local_y >= bottom {
+            return false;
+        }
+    }
     if alpha_test {
-        let (sx, sy) = match sprite.src_clip {
-            Some(src) => (
+        let (sx, sy) = match (sprite.fit, sprite.src_clip) {
+            (SpriteFit::FullScreen, Some(src)) => (
                 src.left.saturating_add(local_x.floor() as i32),
                 src.top.saturating_add(local_y.floor() as i32),
             ),
-            None => (local_x.floor() as i32, local_y.floor() as i32),
+            _ => (local_x.floor() as i32, local_y.floor() as i32),
         };
         let opaque = if let Some(img) = img {
             CommandContext::alpha_test_image(img, sx, sy)
