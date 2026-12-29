@@ -1,4 +1,4 @@
-use crate::platform_time::Duration;
+use crate::platform_time::{Duration, Instant};
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(any(feature="nfs", feature="smb", feature = "host-storage"))]
 use game_network::fs;
@@ -8,7 +8,7 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     mpsc::{self, Receiver, TryRecvError},
 };
 use std::thread;
@@ -95,6 +95,16 @@ const WMV_STREAM_FRAME_KEEP: usize = 2;
 const WMV_STREAM_DECODE_LEAD_MS: usize = 750;
 #[cfg(target_os = "vita")]
 const WMV_STREAM_DECODE_LEAD_MS: usize = 150;
+#[cfg(not(target_os = "vita"))]
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 4;
+#[cfg(target_os = "vita")]
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 2;
+#[cfg(not(target_os = "vita"))]
+const PREVIEW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(target_os = "vita")]
+const PREVIEW_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const MOVIE_STREAM_IDLE_FRAMES: u32 = 120;
+const MOVIE_STREAM_IDLE_WALL_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Movie decoding runs below the game thread on PS Vita: with several
 /// 1080p OMV streams (GameData's title menu) the decoders took cores the
@@ -225,9 +235,10 @@ struct Mpeg2StreamState {
     audio: Option<MovieAudio>,
     decoded_any_this_poll: bool,
     request_frames: Arc<AtomicUsize>,
-    /// Engine frames since this stream was last polled (Vita eviction).
-    #[cfg(target_os = "vita")]
+    /// Engine frames since this stream was last polled.
     idle_frames: u32,
+    /// Monotonic timestamp when this stream was last polled.
+    last_polled_at: Instant,
 }
 
 impl Drop for Mpeg2StreamState {
@@ -287,9 +298,10 @@ struct WmvStreamState {
     audio: Option<MovieAudio>,
     decoded_any_this_poll: bool,
     request_ms: Arc<AtomicUsize>,
-    /// Engine frames since this stream was last polled (Vita eviction).
-    #[cfg(target_os = "vita")]
+    /// Engine frames since this stream was last polled.
     idle_frames: u32,
+    /// Monotonic timestamp when this stream was last polled.
+    last_polled_at: Instant,
 }
 
 impl Drop for WmvStreamState {
@@ -344,6 +356,7 @@ struct OmvStreamState {
     decoded_frames: usize,
     done: bool,
     request_frame: Arc<AtomicUsize>,
+    worker_wake: Arc<(Mutex<u64>, Condvar)>,
     /// Highest frame index this poll loop has served to the consumer. Requests
     /// are clamped to never go backward from here so timer jitter cannot force
     /// an indexed seek (which rewinds the stream and visibly flashes).
@@ -356,14 +369,26 @@ struct OmvStreamState {
     /// again; serving its fast-catch-up tail would flash stale dark head
     /// frames. Hold this frame until the stream catches back up.
     held_frame: Option<(usize, Arc<RgbaImage>)>,
-    /// Engine frames since this stream was last polled (Vita eviction).
-    #[cfg(target_os = "vita")]
+    /// Engine frames since this stream was last polled.
     idle_frames: u32,
+    /// Monotonic timestamp when this stream was last polled.
+    last_polled_at: Instant,
+}
+
+impl OmvStreamState {
+    fn notify_worker(&self) {
+        let (lock, cvar) = &*self.worker_wake;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_one();
+        }
+    }
 }
 
 impl Drop for OmvStreamState {
     fn drop(&mut self) {
         self.request_frame.store(usize::MAX, Ordering::Release);
+        self.notify_worker();
     }
 }
 
@@ -376,6 +401,8 @@ pub struct MovieManager {
     current: Option<MovieInfo>,
     cache: HashMap<PathBuf, MovieAsset>,
     preview_cache: HashMap<PathBuf, Arc<RgbaImage>>,
+    preview_cache_order: VecDeque<PathBuf>,
+    preview_cache_bytes: usize,
     decode_tasks: HashMap<PathBuf, Receiver<Result<MovieAsset, String>>>,
     mpeg2_audio_cache: HashMap<PathBuf, Option<MovieAudio>>,
     mpeg2_audio_tasks: HashMap<PathBuf, Mpeg2AudioTask>,
@@ -429,25 +456,34 @@ impl MovieManager {
     /// scene. Active streams update their timestamp on every presentation
     /// poll, so several simultaneous movies remain resident.
     ///
-    /// Idleness is counted in engine frames (this runs once per frame), not
-    /// wall time: a frame that stalls for seconds (card writes, the
-    /// emulator compiling code) must not evict the movie playing now, which
-    /// then restarts from a seek and on a slow decoder never catches up.
-    #[cfg(target_os = "vita")]
+    /// Eviction checks both engine frame count (120 frames = ~2s at 60 FPS)
+    /// and wall-clock idle time once at least two unpolled ticks have elapsed
+    /// (4s). Requiring `idle_frames >= 2` for wall-clock eviction guarantees a
+    /// single multi-second stall (card writes, shader compile) never evicts an
+    /// active movie, while still reclaiming idle streams when the host loop is
+    /// sleeping or running at a low idle frame rate.
     pub fn evict_idle_streams(&mut self) {
-        const IDLE_FRAMES: u32 = 120;
+        let now = Instant::now();
         let old_mpeg_count = self.mpeg2_streams.len();
         let old_wmv_count = self.wmv_streams.len();
-        let keep = |idle: &mut u32| {
+        let keep = |idle: &mut u32, last_polled_at: Instant| {
             *idle = idle.saturating_add(1);
-            *idle <= IDLE_FRAMES
+            if *idle > MOVIE_STREAM_IDLE_FRAMES {
+                return false;
+            }
+            if *idle >= 2
+                && now.saturating_duration_since(last_polled_at) >= MOVIE_STREAM_IDLE_WALL_TIMEOUT
+            {
+                return false;
+            }
+            true
         };
         self.mpeg2_streams
-            .retain(|_, state| keep(&mut state.idle_frames));
+            .retain(|_, state| keep(&mut state.idle_frames, state.last_polled_at));
         self.wmv_streams
-            .retain(|_, state| keep(&mut state.idle_frames));
+            .retain(|_, state| keep(&mut state.idle_frames, state.last_polled_at));
         self.omv_streams
-            .retain(|_, state| keep(&mut state.idle_frames));
+            .retain(|_, state| keep(&mut state.idle_frames, state.last_polled_at));
         if self.mpeg2_streams.len() != old_mpeg_count {
             self.mpeg2_audio_tasks
                 .retain(|path, _| self.mpeg2_streams.contains_key(path));
@@ -552,6 +588,8 @@ impl MovieManager {
             current: None,
             cache: HashMap::new(),
             preview_cache: HashMap::new(),
+            preview_cache_order: VecDeque::new(),
+            preview_cache_bytes: 0,
             decode_tasks: HashMap::new(),
             mpeg2_audio_cache: HashMap::new(),
             mpeg2_audio_tasks: HashMap::new(),
@@ -598,17 +636,13 @@ impl MovieManager {
         self.wmv_streams.clear();
         self.wmv_audio_tasks.clear();
         self.omv_streams.clear();
-        #[cfg(target_os = "vita")]
-        {
-            // The desktop cache favors replay latency. On Vita, retaining
-            // decoded frames and whole-track PCM after playback can exhaust
-            // user memory as the scenario visits more movies.
-            self.cache.clear();
-            self.preview_cache.clear();
-            self.decode_tasks.clear();
-            self.mpeg2_audio_cache.clear();
-            self.wmv_audio_cache.clear();
-        }
+        self.cache.clear();
+        self.preview_cache.clear();
+        self.preview_cache_order.clear();
+        self.preview_cache_bytes = 0;
+        self.decode_tasks.clear();
+        self.mpeg2_audio_cache.clear();
+        self.wmv_audio_cache.clear();
     }
 
     pub fn prepare(&mut self, file_name: &str) -> Result<MovieInfo> {
@@ -936,10 +970,8 @@ impl MovieManager {
             .mpeg2_streams
             .get_mut(&path)
             .expect("mpeg2 stream state exists");
-        #[cfg(target_os = "vita")]
-        {
-            state.idle_frames = 0;
-        }
+        state.idle_frames = 0;
+        state.last_polled_at = Instant::now();
         state.last_requested_timer_ms = timer_ms;
         let request_until = desired_frame_idx
             .unwrap_or(0)
@@ -1109,10 +1141,8 @@ impl MovieManager {
             .wmv_streams
             .get_mut(&path)
             .expect("wmv stream state exists");
-        #[cfg(target_os = "vita")]
-        {
-            state.idle_frames = 0;
-        }
+        state.idle_frames = 0;
+        state.last_polled_at = Instant::now();
         state.last_effective_timer_ms = effective_timer_ms;
         let request_ms = effective_timer_ms
             .saturating_add(WMV_STREAM_DECODE_LEAD_MS as u64)
@@ -1287,10 +1317,8 @@ impl MovieManager {
             .omv_streams
             .get_mut(&path)
             .expect("omv stream state exists");
-        #[cfg(target_os = "vita")]
-        {
-            state.idle_frames = 0;
-        }
+        state.idle_frames = 0;
+        state.last_polled_at = Instant::now();
         let timer_rewound = effective_timer_ms < state.last_effective_timer_ms.saturating_sub(200);
         state.last_effective_timer_ms = effective_timer_ms;
         let desired_before_drain = if timer_rewound {
@@ -1304,9 +1332,10 @@ impl MovieManager {
             desired_before_drain.map(|idx| idx.max(state.last_served_frame_idx))
         };
         let requested_frame = desired_before_drain.unwrap_or(0);
-        state
-            .request_frame
-            .store(requested_frame, Ordering::Release);
+        let prev_requested = state.request_frame.swap(requested_frame, Ordering::AcqRel);
+        if prev_requested != requested_frame {
+            state.notify_worker();
+        }
         drain_omv_stream_state(
             path.as_path(),
             state,
@@ -1412,9 +1441,38 @@ impl MovieManager {
         self.ensure_preview_frame_for_path(path)
     }
 
+    fn insert_preview_cache(&mut self, path: PathBuf, frame: Arc<RgbaImage>) {
+        if let Some(pos) = self.preview_cache_order.iter().position(|p| p == &path) {
+            self.preview_cache_order.remove(pos);
+        }
+        if let Some(old) = self.preview_cache.insert(path.clone(), frame.clone()) {
+            self.preview_cache_bytes = self.preview_cache_bytes.saturating_sub(old.rgba.len());
+        }
+        self.preview_cache_bytes = self.preview_cache_bytes.saturating_add(frame.rgba.len());
+        self.preview_cache_order.push_front(path);
+        while self.preview_cache_order.len() > PREVIEW_CACHE_MAX_ENTRIES
+            || (self.preview_cache_order.len() > 1
+                && self.preview_cache_bytes > PREVIEW_CACHE_MAX_BYTES)
+        {
+            let Some(evict_path) = self.preview_cache_order.pop_back() else {
+                break;
+            };
+            if let Some(evicted) = self.preview_cache.remove(&evict_path) {
+                self.preview_cache_bytes =
+                    self.preview_cache_bytes.saturating_sub(evicted.rgba.len());
+            }
+        }
+    }
+
     fn ensure_preview_frame_for_path(&mut self, path: PathBuf) -> Result<Arc<RgbaImage>> {
-        if let Some(frame) = self.preview_cache.get(&path) {
-            return Ok(frame.clone());
+        if let Some(frame) = self.preview_cache.get(&path).cloned() {
+            if let Some(pos) = self.preview_cache_order.iter().position(|p| p == &path)
+                && pos != 0
+            {
+                self.preview_cache_order.remove(pos);
+                self.preview_cache_order.push_front(path);
+            }
+            return Ok(frame);
         }
         let ext = path
             .extension()
@@ -1428,7 +1486,7 @@ impl MovieManager {
         } else {
             decode_mpeg2_preview_frame(&path)?
         };
-        self.preview_cache.insert(path, frame.clone());
+        self.insert_preview_cache(path, frame.clone());
         Ok(frame)
     }
     pub fn start_audio(
@@ -1704,8 +1762,8 @@ fn spawn_mpeg2_stream_state(
         audio,
         decoded_any_this_poll: false,
         request_frames,
-        #[cfg(target_os = "vita")]
         idle_frames: 0,
+        last_polled_at: Instant::now(),
     })
 }
 
@@ -2334,8 +2392,8 @@ fn spawn_wmv_stream_state(
         audio,
         decoded_any_this_poll: false,
         request_ms,
-        #[cfg(target_os = "vita")]
         idle_frames: 0,
+        last_polled_at: Instant::now(),
     })
 }
 
@@ -2586,10 +2644,17 @@ fn wmv_yuv_frame_to_rgba(frame: &wmv_decoder::YuvFrame) -> RgbaImage {
 fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
     let (tx, rx) = mpsc::sync_channel(OMV_STREAM_CHANNEL_CAPACITY);
     let request_frame = Arc::new(AtomicUsize::new(0));
+    let worker_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
     let worker_request_frame = request_frame.clone();
+    let worker_wake_clone = worker_wake.clone();
     thread::spawn(move || {
         lower_worker_thread_priority();
-        let result = stream_omv_video_worker(path.as_path(), tx.clone(), worker_request_frame);
+        let result = stream_omv_video_worker(
+            path.as_path(),
+            tx.clone(),
+            worker_request_frame,
+            worker_wake_clone,
+        );
         if let Err(err) = result {
             let _ = tx.send(Err(format!("{:#}", err)));
         }
@@ -2609,11 +2674,12 @@ fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
         decoded_frames: 0,
         done: false,
         request_frame,
+        worker_wake,
         last_served_frame_idx: 0,
         last_effective_timer_ms: 0,
         held_frame: None,
-        #[cfg(target_os = "vita")]
         idle_frames: 0,
+        last_polled_at: Instant::now(),
     })
 }
 
@@ -2621,6 +2687,7 @@ fn stream_omv_video_worker(
     path: &Path,
     tx: mpsc::SyncSender<Result<OmvStreamEvent, String>>,
     request_frame: Arc<AtomicUsize>,
+    worker_wake: Arc<(Mutex<u64>, Condvar)>,
 ) -> Result<()> {
     let omv = siglus_assets::omv::OmvFile::open(path)
         .with_context(|| format!("open OMV index: {}", path.display()))?;
@@ -2813,7 +2880,16 @@ fn stream_omv_video_worker(
         }
 
         if !did_work {
-            thread::sleep(Duration::from_millis(1));
+            pool.release_unused(usize::from(!eof_reported));
+            let (lock, cvar) = &*worker_wake;
+            if let Ok(guard) = lock.lock() {
+                let _guard = cvar.wait_while(guard, |_| {
+                    let cur = request_frame.load(Ordering::Acquire);
+                    cur != usize::MAX && cur == requested
+                });
+            } else {
+                thread::sleep(Duration::from_millis(16));
+            }
         }
     }
 }
@@ -2937,6 +3013,24 @@ impl OmvFramePool {
         if self.sent.len() > Self::MAX_TRACKED {
             self.sent.pop_front();
         }
+    }
+
+    /// Release uniquely-owned buffers while the decoder thread is idle,
+    /// keeping at most `keep_reusable` buffers for immediate reuse on resume.
+    fn release_unused(&mut self, keep_reusable: usize) {
+        let mut kept = 0usize;
+        self.sent.retain(|frame| {
+            let unique = Arc::strong_count(frame) == 1 && Arc::weak_count(frame) == 0;
+            if !unique {
+                return true;
+            }
+            if kept < keep_reusable {
+                kept += 1;
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
@@ -5870,6 +5964,8 @@ mod mpeg_video_pts_tests {
             audio: None,
             decoded_any_this_poll: false,
             request_frames: Arc::new(AtomicUsize::new(0)),
+            idle_frames: 0,
+            last_polled_at: super::Instant::now(),
         }
     }
 
@@ -6098,9 +6194,12 @@ mod omv_loop_rewind_tests {
             decoded_frames: 102,
             done: true,
             request_frame: Arc::new(AtomicUsize::new(0)),
+            worker_wake: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
             last_served_frame_idx: 100,
             last_effective_timer_ms: 0,
             held_frame: None,
+            idle_frames: 0,
+            last_polled_at: super::Instant::now(),
         }
     }
 
@@ -6266,5 +6365,98 @@ mod wmv_movie_adapter_tests {
         };
         let rgba = wmv_yuv_frame_to_rgba(&yuv);
         assert_eq!(rgba.rgba, [0, 0, 0, 255].repeat(4));
+    }
+}
+
+#[cfg(test)]
+mod eviction_and_cache_tests {
+    use super::*;
+
+    fn dummy_image(tag: u8, bytes: usize) -> Arc<RgbaImage> {
+        Arc::new(RgbaImage {
+            width: 4,
+            height: 4,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![tag; bytes],
+        })
+    }
+
+    #[test]
+    fn preview_cache_evicts_least_recently_used_and_clears_on_stop() {
+        let mut manager = MovieManager::new(PathBuf::from("."));
+        for i in 0..(PREVIEW_CACHE_MAX_ENTRIES + 2) {
+            manager.insert_preview_cache(
+                PathBuf::from(format!("clip_{i}.omv")),
+                dummy_image(i as u8, 64),
+            );
+        }
+        assert_eq!(manager.preview_cache.len(), PREVIEW_CACHE_MAX_ENTRIES);
+        assert!(!manager.preview_cache.contains_key(Path::new("clip_0.omv")));
+        assert!(!manager.preview_cache.contains_key(Path::new("clip_1.omv")));
+        assert!(manager.preview_cache.contains_key(Path::new(&format!(
+            "clip_{}.omv",
+            PREVIEW_CACHE_MAX_ENTRIES + 1
+        ))));
+
+        manager.stop();
+        assert!(manager.preview_cache.is_empty());
+        assert!(manager.preview_cache_order.is_empty());
+        assert_eq!(manager.preview_cache_bytes, 0);
+    }
+
+    #[test]
+    fn evict_idle_streams_reclaims_unpolled_omv_streams_after_frame_limit() {
+        let mut manager = MovieManager::new(PathBuf::from("."));
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let path = PathBuf::from("ef_idle.omv");
+        manager.omv_streams.insert(
+            path.clone(),
+            OmvStreamState {
+                rx,
+                frames: VecDeque::new(),
+                loop_head_frames: VecDeque::new(),
+                loop_head_bytes: 0,
+                width: Some(16),
+                height: Some(16),
+                fps: Some(30.0),
+                frame_time_ms: Some(33.3),
+                total_frames_hint: Some(10),
+                total_ms_hint: Some(333),
+                frame_times: None,
+                decoded_frames: 0,
+                done: false,
+                request_frame: Arc::new(AtomicUsize::new(0)),
+                worker_wake: Arc::new((Mutex::new(0), Condvar::new())),
+                last_served_frame_idx: 0,
+                last_effective_timer_ms: 0,
+                held_frame: None,
+                idle_frames: 0,
+                last_polled_at: Instant::now(),
+            },
+        );
+
+        for _ in 0..MOVIE_STREAM_IDLE_FRAMES {
+            manager.evict_idle_streams();
+            assert!(manager.omv_streams.contains_key(&path));
+        }
+        manager.evict_idle_streams();
+        assert!(!manager.omv_streams.contains_key(&path));
+    }
+
+    #[test]
+    fn omv_frame_pool_release_unused_drops_excess_idle_buffers() {
+        let mut pool = OmvFramePool::default();
+        let kept_external = dummy_image(1, 16);
+        pool.track(&kept_external);
+        for tag in 2..=6 {
+            let unique_only = dummy_image(tag, 16);
+            pool.track(&unique_only);
+        }
+        assert_eq!(pool.sent.len(), 6);
+        pool.release_unused(1);
+        assert_eq!(pool.sent.len(), 2);
+        pool.release_unused(0);
+        assert_eq!(pool.sent.len(), 1);
     }
 }
