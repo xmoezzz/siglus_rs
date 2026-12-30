@@ -3866,17 +3866,15 @@ fn mwnd_waku_number(requested: Option<i64>, fallback: i64) -> i64 {
 }
 
 fn reinit_mwnd_waku(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
-    // C_elm_mwnd_waku::reinit runs before the template lookup, even for
-    // a frameless window. Each fixed list keeps its slots and loses its children.
-    for list in [&mut m.button_list, &mut m.face_list, &mut m.object_list] {
-        for (idx, obj) in list.iter_mut().enumerate() {
-            let slot = obj.runtime_slot_or(idx);
-            object_reinit_finish_free_like_cpp(ctx, obj, stage_idx, slot);
-            obj.used = false;
-        }
+    // Only template-owned WAKU buttons are rebuilt when changing WAKU.
+    // Script-managed embedded objects (m.object_list, e.g. Rewrite's hint bar
+    // and bottom-left compass) and face portraits (m.face_list) persist across
+    // SET_WAKU calls.
+    for (idx, obj) in m.button_list.iter_mut().enumerate() {
+        let slot = obj.runtime_slot_or(idx);
+        object_reinit_finish_free_like_cpp(ctx, obj, stage_idx, slot);
+        obj.used = false;
     }
-    m.face_file.clear();
-    m.face_no = 0;
     clear_mwnd_waku_template_fields(m);
 }
 
@@ -16739,6 +16737,49 @@ mod mwnd_waku_button_switch_tests {
             assert!(m.button_list[14].used);
             assert!(m.button_list[14].button.enabled);
             assert_eq!(m.waku_button_layout[14], (0, 1820, 130));
+        }
+    }
+
+    #[test]
+    fn set_waku_preserves_embedded_mwnd_objects_and_faces() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let mut waku0 = WakuTemplate::default();
+        waku0.object_cnt = 3;
+        waku0.face_pos = vec![(10, 10)];
+        let mut waku1 = WakuTemplate::default();
+        waku1.object_cnt = 3;
+        waku1.face_pos = vec![(20, 20)];
+        ctx.tables.waku_templates = vec![waku0, waku1];
+
+        let mut st = StageFormState::default();
+        ensure_mwnd(&mut ctx, &mut st, 1, 0);
+        apply_mwnd_waku_from_gameexe(&mut ctx, &mut st, 1, 0, Some(0));
+
+        // Populate script-owned embedded objects (like Rewrite's compass in mwnd.object[1]).
+        {
+            let m = &mut st.mwnd_lists.get_mut(&1).unwrap()[0];
+            let mut compass_child = ObjectState::default();
+            compass_child.used = true;
+            compass_child.object_type = 2;
+            compass_child.file_name = Some("mn_mh_circle00".to_string());
+            m.object_list[1].base.disp = 1;
+            m.object_list[1].base.layer = 1000;
+            m.object_list[1].runtime.child_objects.push(compass_child);
+            m.face_list[0].used = true;
+            m.face_list[0].file_name = Some("face_00".to_string());
+        }
+
+        // Switching WAKU must not wipe script-owned embedded objects or faces.
+        apply_mwnd_waku_from_gameexe(&mut ctx, &mut st, 1, 0, Some(1));
+        {
+            let m = &st.mwnd_lists[&1][0];
+            assert_eq!(m.object_list[1].base.layer, 1000);
+            assert_eq!(m.object_list[1].runtime.child_objects.len(), 1);
+            assert_eq!(
+                m.object_list[1].runtime.child_objects[0].file_name.as_deref(),
+                Some("mn_mh_circle00")
+            );
+            assert_eq!(m.face_list[0].file_name.as_deref(), Some("face_00"));
         }
     }
 }
