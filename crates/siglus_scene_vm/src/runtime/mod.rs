@@ -1354,6 +1354,13 @@ impl CommandContext {
         false
     }
 
+    fn reveal_message_by_input(&mut self) {
+        // C_elm_mwnd::jump_to_msg_wait_by_nowait finishes the opening fade
+        // before displaying the remaining text, without releasing the key wait.
+        self.ui.finish_mwnd_open_animation();
+        self.ui.reveal_message_now();
+    }
+
     /// eng_frame.cpp script-trigger promotion for a DECIDE source. Returns true
     /// iff this input edge was consumed by the trigger logic.
     fn process_script_skip_trigger_decide(&mut self, vk: u8) -> bool {
@@ -1366,7 +1373,7 @@ impl CommandContext {
                 return false;
             }
             self.msg_wait_skip_by_click = true;
-            self.ui.reveal_message_now();
+            self.reveal_message_by_input();
             return true;
         }
 
@@ -1391,7 +1398,7 @@ impl CommandContext {
                 return false;
             }
             self.msg_wait_skip_by_click = true;
-            self.ui.reveal_message_now();
+            self.reveal_message_by_input();
             return true;
         }
         self.skip_because_skip_trigger = true;
@@ -1591,12 +1598,16 @@ impl CommandContext {
     ///
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
-    fn advance_message_wait(&mut self, allow: bool) -> bool {
-        if !allow || !self.ui.mwnd.msg.waiting || self.globals.syscom.hide_mwnd.onoff {
+    fn advance_message_wait(&mut self, by_input: bool) -> bool {
+        if !self.ui.mwnd.msg.waiting || self.globals.syscom.hide_mwnd.onoff {
             return false;
         }
         if !self.ui.message_wait_text_fully_revealed() {
-            self.ui.reveal_message_now();
+            if by_input {
+                self.reveal_message_by_input();
+            } else {
+                self.ui.reveal_message_now();
+            }
             return true;
         }
         // MESSAGE_WAIT completing is not itself a click/key wait. PP/R/PAGE
@@ -4786,7 +4797,7 @@ impl CommandContext {
             self.globals.script.skip_trigger = false;
             if self.runtime_is_skipping_msg() {
                 let was_waiting = self.wait.message_key_waiting();
-                let _ = self.advance_message_wait(true);
+                let _ = self.advance_message_wait(false);
                 let advanced = was_waiting && !self.wait.message_key_waiting();
                 if advanced && self.should_draw_after_message_key_wait_advance() {
                     // `tnm_message_key_wait_proc()` returns false here. In the
@@ -5131,7 +5142,7 @@ impl CommandContext {
         if self
             .ui
             .auto_advance_due(&self.globals.script, &self.globals.syscom)
-            && !self.advance_message_wait(true)
+            && !self.advance_message_wait(false)
         {
             self.notify_wait_key();
         }
@@ -7775,26 +7786,27 @@ impl CommandContext {
         }
     }
 
-    fn clear_selbtn_items_from_front_stage(&mut self) {
-        let old_items = self
-            .globals
-            .stage_forms
-            .get(&self.ids.form_global_stage)
-            .and_then(|st| st.btnselitem_lists.get(&TNM_STAGE_FRONT_I64))
-            .cloned()
-            .unwrap_or_default();
-        for item in &old_items {
-            for obj in item.generated_objects.iter().chain(item.object_list.iter()) {
-                self.hide_selbtn_object_backing(obj);
-            }
+    fn reset_selbtn_layer(&mut self, stage_idx: i64) {
+        // Only generated choices own these slots. Stage objects may share other layers.
+        if let Some(&id) = self.selbtn_layers.get(&stage_idx) {
+            self.layers.reset_layer(id);
         }
-        if let Some(st) = self
+    }
+
+    fn clear_selbtn_items_from_front_stage(&mut self) {
+        if let Some(items) = self
             .globals
             .stage_forms
             .get_mut(&self.ids.form_global_stage)
+            .and_then(|st| st.btnselitem_lists.remove(&TNM_STAGE_FRONT_I64))
         {
-            st.btnselitem_lists.remove(&TNM_STAGE_FRONT_I64);
+            for item in items {
+                for obj in item.generated_objects.iter().chain(item.object_list.iter()) {
+                    self.hide_selbtn_object_backing(obj);
+                }
+            }
         }
+        self.reset_selbtn_layer(TNM_STAGE_FRONT_I64);
     }
 
     fn handle_selbtn_key(&mut self, k: input::VmKey) -> bool {

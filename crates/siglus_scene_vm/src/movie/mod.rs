@@ -460,24 +460,39 @@ impl MovieManager {
     /// and wall-clock idle time once at least two unpolled ticks have elapsed
     /// (4s). Requiring `idle_frames >= 2` for wall-clock eviction guarantees a
     /// single multi-second stall (card writes, shader compile) never evicts an
-    /// active movie, while still reclaiming idle streams when the host loop is
-    /// sleeping or running at a low idle frame rate.
+    /// active movie.
     pub fn evict_idle_streams(&mut self) {
         let now = Instant::now();
+        self.retain_streams(|idle, last_polled_at| {
+            *idle = idle.saturating_add(1);
+            *idle <= MOVIE_STREAM_IDLE_FRAMES
+                && (*idle < 2
+                    || now.saturating_duration_since(last_polled_at)
+                        < MOVIE_STREAM_IDLE_WALL_TIMEOUT)
+        });
+    }
+
+    /// Called only when playback and all other frame work have stopped.
+    /// Return the delay until the next cleanup without counting idle wakeups as frames.
+    #[cfg(feature = "desktop")]
+    pub fn maintain_sleeping_streams(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut next: Option<Duration> = None;
+        self.retain_streams(|_, last_polled_at| {
+            let delay = MOVIE_STREAM_IDLE_WALL_TIMEOUT
+                .saturating_sub(now.saturating_duration_since(last_polled_at));
+            if delay.is_zero() {
+                return false;
+            }
+            next = Some(next.map_or(delay, |prev| prev.min(delay)));
+            true
+        });
+        next
+    }
+
+    fn retain_streams(&mut self, mut keep: impl FnMut(&mut u32, Instant) -> bool) {
         let old_mpeg_count = self.mpeg2_streams.len();
         let old_wmv_count = self.wmv_streams.len();
-        let keep = |idle: &mut u32, last_polled_at: Instant| {
-            *idle = idle.saturating_add(1);
-            if *idle > MOVIE_STREAM_IDLE_FRAMES {
-                return false;
-            }
-            if *idle >= 2
-                && now.saturating_duration_since(last_polled_at) >= MOVIE_STREAM_IDLE_WALL_TIMEOUT
-            {
-                return false;
-            }
-            true
-        };
         self.mpeg2_streams
             .retain(|_, state| keep(&mut state.idle_frames, state.last_polled_at));
         self.wmv_streams

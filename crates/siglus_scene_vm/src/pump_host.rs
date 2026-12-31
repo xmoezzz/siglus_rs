@@ -452,7 +452,7 @@ impl ApplicationHandler for PumpApp {
             elwt.exit();
             return;
         }
-        let (Some(window), Some(host)) = (self.window.as_ref(), self.host.as_ref()) else {
+        let (Some(window), Some(host)) = (self.window.as_ref(), self.host.as_mut()) else {
             elwt.set_control_flow(ControlFlow::Wait);
             return;
         };
@@ -468,21 +468,27 @@ impl ApplicationHandler for PumpApp {
             self.next_gamepad_poll_at = None;
             window.request_redraw();
             elwt.set_control_flow(ControlFlow::Wait);
-        } else if self.gamepad.has_connected_gamepad() {
-            let now = std::time::Instant::now();
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.gamepad.is_available() {
+            // gilrs also reports the first connection through next_event().
+            // Check its queue while idle without driving the VM or GPU on empty polls.
             let due = self.next_gamepad_poll_at.unwrap_or(now);
             if now >= due {
-                window.request_redraw();
-                let next = now + IDLE_GAMEPAD_POLL_PERIOD;
-                self.next_gamepad_poll_at = Some(next);
-                elwt.set_control_flow(ControlFlow::WaitUntil(next));
-            } else {
-                elwt.set_control_flow(ControlFlow::WaitUntil(due));
+                self.next_gamepad_poll_at = Some(now + IDLE_GAMEPAD_POLL_PERIOD);
+                if self.gamepad.poll(host, window.has_focus()) {
+                    window.request_redraw();
+                    elwt.set_control_flow(ControlFlow::Wait);
+                    return;
+                }
             }
         } else {
             self.next_gamepad_poll_at = None;
-            elwt.set_control_flow(ControlFlow::Wait);
         }
+        let movie_due = host.idle_movie_cleanup_delay().map(|delay| now + delay);
+        let next = self.next_gamepad_poll_at.into_iter().chain(movie_due).min();
+        elwt.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 

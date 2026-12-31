@@ -400,6 +400,14 @@ impl SiglusHost {
             || self.vm.ctx.needs_continuous_frame()
     }
 
+    #[cfg(all(feature = "desktop", feature = "ffi"))]
+    pub(crate) fn idle_movie_cleanup_delay(&mut self) -> Option<std::time::Duration> {
+        if self.pending_exit || self.native_messagebox_pending() {
+            return None;
+        }
+        self.vm.ctx.movie.maintain_sleeping_streams()
+    }
+
     pub fn logical_size(&self) -> (u32, u32) {
         (self.vm.ctx.screen_w.max(1), self.vm.ctx.screen_h.max(1))
     }

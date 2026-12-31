@@ -505,20 +505,20 @@ fn hide_selbtn_object_backing(
 }
 
 fn clear_existing_stage_btnselitems(ctx: &mut CommandContext, stage_idx: i64) {
-    let old_items = {
-        let Some(st) = ctx.globals.stage_forms.get(&normal_stage_form_id(ctx)) else {
-            return;
-        };
-        st.btnselitem_lists
-            .get(&stage_idx)
-            .cloned()
-            .unwrap_or_default()
-    };
-    for item in &old_items {
-        for obj in item.generated_objects.iter().chain(item.object_list.iter()) {
-            hide_selbtn_object_backing(ctx, obj);
+    let form_id = normal_stage_form_id(ctx);
+    if let Some(items) = ctx
+        .globals
+        .stage_forms
+        .get_mut(&form_id)
+        .and_then(|st| st.btnselitem_lists.remove(&stage_idx))
+    {
+        for item in items {
+            for obj in item.generated_objects.iter().chain(item.object_list.iter()) {
+                hide_selbtn_object_backing(ctx, obj);
+            }
         }
     }
+    ctx.reset_selbtn_layer(stage_idx);
 }
 
 fn ensure_selbtn_layer(ctx: &mut CommandContext, stage_idx: i64) -> crate::layer::LayerId {
