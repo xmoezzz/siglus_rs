@@ -4795,9 +4795,7 @@ fn object_clear_backend(
     stage_idx: i64,
     obj_idx: usize,
 ) {
-    if let Some(id) = obj.movie.audio_id.take() {
-        ctx.movie.stop_audio(id);
-    }
+    obj.movie.release_playback(&mut ctx.movie);
     if matches!(obj.backend, ObjectBackend::Gfx) {
         let runtime_slot = obj.runtime_slot_or(obj_idx);
         let (gfx, images, layers) = (&mut ctx.gfx, &mut ctx.images, &mut ctx.layers);
@@ -4927,11 +4925,7 @@ fn object_free_type_self_like_cpp(
     obj.movie.total_ms = None;
     obj.movie.playing = false;
     obj.movie.last_tick = None;
-    obj.movie.last_frame_idx = None;
-    obj.movie.audio_id = None;
-    obj.movie.audio_started_once = false;
-    obj.movie.frame_image_ids = [None, None];
-    obj.movie.frame_image_cursor = 0;
+    obj.movie.detach_playback(None);
     obj.movie.just_finished = false;
     obj.movie.just_looped = false;
     obj.movie.seeked = false;
@@ -6500,6 +6494,139 @@ fn assign_copy_runtime_slots(
     );
 }
 
+#[cfg(test)]
+mod movie_copy_tests {
+    use super::*;
+    use crate::assets::RgbaImage;
+
+    fn frame(tag: u8) -> RgbaImage {
+        RgbaImage {
+            width: 2,
+            height: 2,
+            center_x: 0,
+            center_y: 0,
+            rgba: vec![tag; 16],
+        }
+    }
+
+    fn playing_object(ctx: &mut CommandContext, state: &mut StageFormState) -> ObjectState {
+        let mut obj = ObjectState {
+            object_type: 9,
+            file_name: Some("synthetic.omv".into()),
+            ..ObjectState::default()
+        };
+        obj.movie.start(Some(10_000), true, false, true, false);
+        obj.movie.timer_ms = 1200;
+        obj.movie.last_frame_idx = Some(30);
+        obj.movie.ensure_stream_id();
+        let layer_id = ensure_rect_layer(ctx, state, 1);
+        let layer = ctx.layers.layer_mut(layer_id).unwrap();
+        let sprite_id = layer.create_sprite();
+        let image = ctx.images.insert_image(frame(30));
+        layer.sprite_mut(sprite_id).unwrap().image_id = Some(image.clone());
+        obj.movie.frame_image_ids[0] = Some(image.clone());
+        obj.backend = ObjectBackend::Movie {
+            layer_id,
+            sprite_id,
+            image_id: Some(image),
+            width: 2,
+            height: 2,
+        };
+        obj
+    }
+
+    #[test]
+    fn paused_movie_copy_keeps_its_own_snapshot_when_source_advances() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let mut state = StageFormState::default();
+        let mut src = playing_object(&mut ctx, &mut state);
+        src.movie.pause_flag = true;
+        src.movie.audio_id = Some(42);
+        let mut copy = src.clone();
+        duplicate_object_tree_backends_for_copy(&mut ctx, &mut state, false, 1, &mut copy, 1);
+        assert_ne!(src.movie.ensure_stream_id(), copy.movie.ensure_stream_id());
+        assert_eq!(copy.movie.audio_id, None);
+        assert!(copy.movie.pause_flag);
+        let ObjectBackend::Movie {
+            layer_id,
+            sprite_id,
+            image_id: Some(image),
+            ..
+        } = &copy.backend
+        else {
+            panic!("missing movie backend")
+        };
+        let source = src.movie.frame_image_ids[0].as_ref().unwrap();
+        assert_ne!(image, source);
+        assert_eq!(copy.movie.frame_image_ids[0].as_ref(), Some(image));
+        let sprite = ctx
+            .layers
+            .layer(*layer_id)
+            .unwrap()
+            .sprite(*sprite_id)
+            .unwrap();
+        assert_eq!(sprite.image_id.as_ref(), Some(image));
+        assert!(std::sync::Arc::ptr_eq(
+            &ctx.images.get(source).unwrap(),
+            &ctx.images.get(image).unwrap()
+        ));
+        ctx.images.replace_image(source, frame(31)).unwrap();
+        assert_eq!(ctx.images.get(image).unwrap().rgba[0], 30);
+    }
+
+    #[test]
+    fn child_assignment_rebuilds_movie_playback_without_emote() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let mut state = StageFormState::default();
+        let mut src = playing_object(&mut ctx, &mut state);
+        let mut parent = ObjectState::default();
+        let mut stage = ObjectDispatchStage {
+            backend_slot_base: 0,
+            group_lists: &mut state.group_lists,
+            rect_layers: &mut state.rect_layers,
+            next_nested_object_slot: &mut state.next_nested_object_slot,
+            embedded_tree: false,
+        };
+        assert!(dispatch_object_state_op(
+            &mut ctx,
+            &mut stage,
+            1,
+            0,
+            &mut parent,
+            super::super::codes::elm_value::OBJECT_CHILD,
+            &[-1, 0],
+            &[],
+            Some(10),
+            None,
+            Some(1),
+            &mut Some(src.clone()),
+        ));
+        let child = &mut parent.runtime.child_objects[0];
+        assert_ne!(child.movie.ensure_stream_id(), src.movie.ensure_stream_id());
+        assert_ne!(child.movie.frame_image_ids[0], src.movie.frame_image_ids[0]);
+        assert_eq!(child.movie.timer_ms, 1200);
+    }
+
+    #[test]
+    fn copied_and_seeked_movies_wait_at_the_requested_position() {
+        let mut ctx = CommandContext::new(std::env::temp_dir());
+        let mut state = StageFormState::default();
+        let src = playing_object(&mut ctx, &mut state);
+        copy_root_object_for_stage_wipe(&mut ctx, &mut state, 2, 0, &src);
+        let copy = &mut state.object_lists.get_mut(&2).unwrap()[0].movie;
+        for ms in [1200, 1160] {
+            if ms != 1200 {
+                copy.seek(ms);
+            }
+            copy.tick(50, 50);
+            assert_eq!(copy.timer_ms, ms);
+            copy.last_frame_idx = Some((ms / 40) as usize);
+            copy.tick(50, 50);
+            assert_eq!(copy.timer_ms, ms + 50);
+        }
+    }
+}
+
 fn duplicate_object_tree_backends_for_copy_with_layers(
     ctx: &mut CommandContext,
     rect_layers: &mut HashMap<i64, LayerId>,
@@ -6566,6 +6693,34 @@ fn duplicate_object_tree_backends_for_copy_with_layers(
         }
         other => duplicate_object_backend_for_copy_with_layers(ctx, rect_layers, stage_idx, &other),
     };
+
+    if obj.object_type == 9 {
+        // Share immutable pixels, but give the new sprite its own mutable
+        // image slot immediately. A paused copy may never poll its decoder.
+        let snapshot = if let ObjectBackend::Movie {
+            layer_id,
+            sprite_id,
+            image_id,
+            ..
+        } = &mut obj.backend
+        {
+            *image_id = image_id
+                .as_ref()
+                .and_then(|id| ctx.images.get(id))
+                .map(|pixels| ctx.images.insert_image_arc(pixels));
+            if let Some(sprite) = ctx
+                .layers
+                .layer_mut(*layer_id)
+                .and_then(|layer| layer.sprite_mut(*sprite_id))
+            {
+                sprite.image_id = image_id.clone();
+            }
+            image_id.clone()
+        } else {
+            None
+        };
+        obj.movie.detach_playback(snapshot);
+    }
 
     if obj.object_type == 12 {
         // The generic Rect backend duplication copies the source Sprite, whose
@@ -6938,10 +7093,7 @@ fn restore_object_backend_after_load(
     obj: &mut ObjectState,
 ) {
     obj.backend = ObjectBackend::None;
-    obj.movie.audio_id = None;
-    obj.movie.frame_image_ids = [None, None];
-    obj.movie.frame_image_cursor = 0;
-    obj.movie.last_frame_idx = None;
+    obj.movie.detach_playback(None);
 
     // C_elm_object::load discards a one-shot, auto-free movie that was actively
     // playing at the save point. Such a movie must not restart after load.
@@ -8477,16 +8629,18 @@ fn dispatch_object_state_op(
 
             if al_id == Some(1) {
                 if let Some(mut copied) = source_snapshot.take() {
-                    if copied.contains_emote_in_object_tree() {
-                        // Emote resources cannot alias the source tree. Mirror the
-                        // recursive C_elm_object::copy Clone()+fresh-RT behavior
-                        // when an assigned CHILD tree contains Emote nodes.
+                    let rebuild = copied.requires_independent_playback();
+                    if rebuild
+                        || obj.runtime.child_objects[child_idx].requires_independent_playback()
+                    {
                         object_clear_backend_recursive(
                             ctx,
                             &mut obj.runtime.child_objects[child_idx],
                             stage_idx,
                             slot,
                         );
+                    }
+                    if rebuild {
                         copied.clone_emote_players_for_object_tree();
                         assign_copy_runtime_slots_with_state(
                             stage.backend_slot_base,
@@ -10807,10 +10961,9 @@ fn dispatch_object_state_op(
             .and_then(|v| v.as_i64())
             .unwrap_or(0)
             .max(0) as u64;
+        // Explicit seeks must also bypass the decoder's jitter clamp.
+        obj.movie.release_playback(&mut ctx.movie);
         obj.movie.seek(t);
-        if let Some(id) = obj.movie.audio_id.take() {
-            ctx.movie.stop_audio(id);
-        }
         push_ok(ctx, ret_form);
         return true;
     }

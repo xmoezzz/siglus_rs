@@ -3,6 +3,7 @@
 /// was about a tenth of the VM's frame time on consoles.
 pub type HashMap<K, V> = std::collections::HashMap<K, V, rustc_hash::FxBuildHasher>;
 pub type HashSet<K> = std::collections::HashSet<K, rustc_hash::FxBuildHasher>;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -3838,8 +3839,19 @@ impl ObjectWeatherWorkState {
     }
 }
 
+fn next_object_movie_stream_id() -> NonZeroU64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+    loop {
+        if let Some(id) = NonZeroU64::new(NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed)) {
+            return id;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ObjectMovieState {
+    stream_id: Option<NonZeroU64>,
     pub loop_flag: bool,
     pub auto_free_flag: bool,
     pub real_time_flag: bool,
@@ -3874,6 +3886,7 @@ pub struct ObjectMovieState {
 impl Default for ObjectMovieState {
     fn default() -> Self {
         Self {
+            stream_id: None,
             loop_flag: false,
             auto_free_flag: true,
             real_time_flag: true,
@@ -3909,6 +3922,7 @@ impl ObjectMovieState {
         real_time_flag: bool,
         ready_only: bool,
     ) {
+        self.stream_id = None;
         self.total_ms = total_ms;
         self.loop_flag = loop_flag;
         self.auto_free_flag = auto_free_flag;
@@ -3934,6 +3948,11 @@ impl ObjectMovieState {
             // The audio device is the master clock while a movie soundtrack is
             // active. Advancing a second wall/game clock here causes drift and
             // lets video reach EOS before the sound handle does.
+            return;
+        }
+        // Wait at the requested position until the first frame is installed.
+        // Only a fresh CREATE starts at zero. Copies and seeks can start anywhere.
+        if self.last_frame_idx.is_none() {
             return;
         }
         let add = if self.real_time_flag {
@@ -3976,6 +3995,32 @@ impl ObjectMovieState {
             return self.timer_ms % total;
         }
         0
+    }
+
+    pub fn ensure_stream_id(&mut self) -> NonZeroU64 {
+        *self
+            .stream_id
+            .get_or_insert_with(next_object_movie_stream_id)
+    }
+
+    pub fn release_playback(&mut self, manager: &mut crate::movie::MovieManager) {
+        if let Some(id) = self.audio_id.take() {
+            manager.stop_audio(id);
+        }
+        if let Some(id) = self.stream_id.take() {
+            manager.stop_stream(id);
+        }
+    }
+
+    /// A copied or restored object inherits script state, never ownership of
+    /// the source's live playback. A paused copy may keep a snapshot texture.
+    pub fn detach_playback(&mut self, image: Option<ImageHandle>) {
+        self.stream_id = None;
+        self.audio_id = None;
+        self.audio_started_once = false;
+        self.frame_image_ids = [image, None];
+        self.frame_image_cursor = 0;
+        self.last_frame_idx = None;
     }
 
     pub fn check_movie(&self) -> bool {
@@ -4844,13 +4889,13 @@ impl ObjectState {
         }
     }
 
-    pub fn contains_emote_in_object_tree(&self) -> bool {
-        self.object_type == 12
+    pub fn requires_independent_playback(&self) -> bool {
+        matches!(self.object_type, 9 | 12)
             || self
                 .runtime
                 .child_objects
                 .iter()
-                .any(ObjectState::contains_emote_in_object_tree)
+                .any(ObjectState::requires_independent_playback)
     }
 
     fn sync_event_backed_prop_value(

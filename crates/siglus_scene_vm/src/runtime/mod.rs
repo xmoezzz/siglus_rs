@@ -4477,13 +4477,10 @@ impl CommandContext {
 
             // Key skip triggers C_elm_object::init_type(true) on the actual object that owns
             // the movie, including nested CHILD objects addressed by runtime slot.
-            let audio_id = obj.movie.audio_id.take();
+            obj.movie.release_playback(&mut self.movie);
             let backend = obj.backend.clone();
             obj.init_type_like();
 
-            if let Some(id) = audio_id {
-                self.movie.stop_audio(id);
-            }
             if let globals::ObjectBackend::Movie {
                 layer_id,
                 sprite_id,
@@ -8376,7 +8373,7 @@ impl CommandContext {
             self.movie.stop_audio(id);
         }
         if was_active {
-            self.movie.stop();
+            self.movie.stop_global();
         }
         if let (Some(layer_id), Some(sprite_id)) =
             (self.globals.mov.layer_id, self.globals.mov.sprite_id)
@@ -12678,6 +12675,7 @@ fn sync_movie_object_recursive(
                 // C_elm_object::update_movie calls init_type(true) at EOS when
                 // auto-free is enabled, regardless of whether a visible frame was
                 // installed. Decoder failure must not leave a dead movie object.
+                obj.movie.release_playback(movie_mgr);
                 if let globals::ObjectBackend::Movie {
                     layer_id,
                     sprite_id,
@@ -12868,17 +12866,15 @@ fn sync_movie_object_recursive(
                     stage_idx, obj_idx, file
                 );
             }
-            let polled = match movie_mgr.poll_global_movie_frame_with_loop(
+            let stream_id = obj.movie.ensure_stream_id();
+            let polled = match movie_mgr.poll_object_movie_frame_with_loop(
+                stream_id,
                 file,
                 obj.movie.timer_ms,
                 obj.movie.loop_flag,
             ) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => {
-                    if obj.movie.last_frame_idx.is_none() {
-                        obj.movie.timer_ms = 0;
-                        obj.movie.last_tick = Some(crate::platform_time::Instant::now());
-                    }
                     for (child_idx, child) in obj.runtime.child_objects.iter_mut().enumerate() {
                         sync_movie_object_recursive(
                             ids,
