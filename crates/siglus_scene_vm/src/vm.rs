@@ -455,6 +455,12 @@ pub struct SceneVm<'a> {
     scene_name_resolve_cache: std::collections::HashMap<String, Option<usize>>,
     user_cmd_resolve_cache:
         std::collections::HashMap<usize, std::collections::HashMap<String, ResolvedUserCommand>>,
+    /// Immutable `(form, size)` scene user-property declarations per scene_no
+    /// for the active `scene_pck_cache`. Cleared whenever the pack changes.
+    scene_prop_decls_cache: std::cell::RefCell<std::collections::HashMap<usize, Vec<(i32, usize)>>>,
+    /// Last `S_tid` minted by `build_local_save_snapshot` so consecutive
+    /// savepoints generated within the same millisecond stay unique.
+    last_local_save_id: Option<[u16; 7]>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1009,6 +1015,8 @@ impl<'a> SceneVm<'a> {
             scene_stream_cache: BTreeMap::new(),
             scene_name_resolve_cache: std::collections::HashMap::new(),
             user_cmd_resolve_cache: std::collections::HashMap::new(),
+            scene_prop_decls_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            last_local_save_id: None,
         }
     }
 
@@ -1070,6 +1078,8 @@ impl<'a> SceneVm<'a> {
             scene_stream_cache: BTreeMap::new(),
             scene_name_resolve_cache: std::collections::HashMap::new(),
             user_cmd_resolve_cache: std::collections::HashMap::new(),
+            scene_prop_decls_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            last_local_save_id: None,
         }
     }
 
@@ -2011,6 +2021,10 @@ impl<'a> SceneVm<'a> {
     pub fn install_initial_scene_pck(&mut self, pack: ScenePck, append_dir: String) {
         self.scene_pck_cache = Some(pack);
         self.scene_pck_append_dir = Some(append_dir);
+        self.scene_stream_cache.clear();
+        self.scene_name_resolve_cache.clear();
+        self.user_cmd_resolve_cache.clear();
+        self.scene_prop_decls_cache.borrow_mut().clear();
     }
 
     fn ensure_scene_pck_cache(&mut self) -> Result<()> {
@@ -2031,6 +2045,7 @@ impl<'a> SceneVm<'a> {
         self.scene_stream_cache.clear();
         self.scene_name_resolve_cache.clear();
         self.user_cmd_resolve_cache.clear();
+        self.scene_prop_decls_cache.borrow_mut().clear();
 
         let scene_pck_path =
             crate::resource::find_scene_pck_path_for_append(&self.ctx.project_dir, &active_append)?;
@@ -3843,6 +3858,15 @@ impl<'a> SceneVm<'a> {
                 }
             }
         }
+        fn object_has_frame_action_recursive(obj: &crate::runtime::globals::ObjectState) -> bool {
+            !obj.frame_action.cmd_name.is_empty()
+                || obj.frame_action_ch.iter().any(|fa| !fa.cmd_name.is_empty())
+                || obj
+                    .runtime
+                    .child_objects
+                    .iter()
+                    .any(object_has_frame_action_recursive)
+        }
         let mut stage_form_ids: Vec<u32> = self.ctx.globals.stage_forms.keys().copied().collect();
         stage_form_ids.sort_unstable();
         for form_id in stage_form_ids {
@@ -3858,6 +3882,7 @@ impl<'a> SceneVm<'a> {
                 for (obj_idx, obj) in objs.iter().enumerate() {
                     if st.is_embedded_object_slot(stage_idx, obj_idx)
                         || !st.object_slot_is_used(stage_idx, obj_idx)
+                        || !object_has_frame_action_recursive(obj)
                     {
                         continue;
                     }
@@ -3887,6 +3912,9 @@ impl<'a> SceneVm<'a> {
                 };
                 for (mwnd_idx, mwnd) in mwnds.iter().enumerate() {
                     for (obj_idx, obj) in mwnd.button_list.iter().enumerate() {
+                        if !object_has_frame_action_recursive(obj) {
+                            continue;
+                        }
                         let mut object_chain = vec![
                             form_id as i32,
                             self.ctx.ids.elm_array,
@@ -3907,6 +3935,9 @@ impl<'a> SceneVm<'a> {
                         );
                     }
                     for (obj_idx, obj) in mwnd.face_list.iter().enumerate() {
+                        if !object_has_frame_action_recursive(obj) {
+                            continue;
+                        }
                         let mut object_chain = vec![
                             form_id as i32,
                             self.ctx.ids.elm_array,
@@ -3927,6 +3958,9 @@ impl<'a> SceneVm<'a> {
                         );
                     }
                     for (obj_idx, obj) in mwnd.object_list.iter().enumerate() {
+                        if !object_has_frame_action_recursive(obj) {
+                            continue;
+                        }
                         let mut object_chain = vec![
                             form_id as i32,
                             self.ctx.ids.elm_array,
@@ -9146,15 +9180,31 @@ impl<'a> SceneVm<'a> {
                 let Some(name) = pck.find_scene_name(scene_no) else {
                     continue;
                 };
-                let Ok((owner, range)) = pck.scn_data_shared(scene_no) else {
-                    continue;
-                };
-                let Ok(stream) =
-                    SceneStream::new_shared_range_with_string_codec(owner, range, pck.string_codec)
-                else {
-                    continue;
-                };
-                let props = records(cells, &declarations(&stream));
+                let decls =
+                    if let Some(cached) = self.scene_prop_decls_cache.borrow().get(&scene_no) {
+                        cached.clone()
+                    } else {
+                        let parsed = if let Some(stream) = self.scene_stream_cache.get(&scene_no) {
+                            declarations(stream)
+                        } else {
+                            let Ok((owner, range)) = pck.scn_data_shared(scene_no) else {
+                                continue;
+                            };
+                            let Ok(stream) = SceneStream::new_shared_range_with_string_codec(
+                                owner,
+                                range,
+                                pck.string_codec,
+                            ) else {
+                                continue;
+                            };
+                            declarations(&stream)
+                        };
+                        self.scene_prop_decls_cache
+                            .borrow_mut()
+                            .insert(scene_no, parsed.clone());
+                        parsed
+                    };
+                let props = records(cells, &decls);
                 if !props.is_empty() {
                     scenes.push((name.to_owned(), props));
                 }
@@ -12324,6 +12374,12 @@ impl<'a> SceneVm<'a> {
         ]
     }
 
+    fn next_local_save_id(&mut self) -> [u16; 7] {
+        let id = next_monotonic_save_id(self.current_local_save_id(), self.last_local_save_id);
+        self.last_local_save_id = Some(id);
+        id
+    }
+
     /// Mirror of C++ `C_tnm_eng::save_local()`. Captures the engine snapshot into
     /// `ctx.local_save_snapshot` so subsequent SAVE / QUICK_SAVE / END_SAVE invocations
     /// write the savepoint-time state, not whatever transient menu state happens to be
@@ -12331,8 +12387,9 @@ impl<'a> SceneVm<'a> {
     fn build_local_save_snapshot(&mut self) {
         let local_stream = self.build_original_local_stream();
         let local_ex_stream = self.build_original_local_ex_stream();
+        let save_id = self.next_local_save_id();
         let snapshot = crate::runtime::LocalSaveSnapshot {
-            save_id: self.current_local_save_id(),
+            save_id,
             append_dir: self.ctx.globals.append_dir.clone(),
             append_name: self.ctx.globals.append_name.clone(),
             save_scene_title: self.ctx.globals.syscom.current_save_scene_title.clone(),
@@ -17503,5 +17560,153 @@ mod call_frame_save_metadata_tests {
         assert!(!restored.window_appear);
         assert_eq!(restored.name_text, "Hidden speaker");
         assert!(!restored.name_appear);
+    }
+
+    #[test]
+    fn monotonic_save_id_avoids_same_millisecond_collisions_and_carries_calendar_fields() {
+        let base = [2026, 12, 29, 12, 34, 56, 500];
+        assert_eq!(next_monotonic_save_id(base, None), base);
+        assert_eq!(
+            next_monotonic_save_id(base, Some(base)),
+            [2026, 12, 29, 12, 34, 56, 501]
+        );
+        assert_eq!(
+            next_monotonic_save_id(base, Some([2026, 12, 29, 12, 34, 56, 999])),
+            [2026, 12, 29, 12, 34, 57, 0]
+        );
+        assert_eq!(
+            next_monotonic_save_id(base, Some([2026, 12, 31, 23, 59, 59, 999])),
+            [2027, 1, 1, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            next_monotonic_save_id(
+                [2024, 2, 28, 23, 59, 59, 999],
+                Some([2024, 2, 28, 23, 59, 59, 999]),
+            ),
+            [2024, 2, 29, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            next_monotonic_save_id(
+                [2025, 2, 28, 23, 59, 59, 999],
+                Some([2025, 2, 28, 23, 59, 59, 999]),
+            ),
+            [2025, 3, 1, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn rapid_consecutive_savepoints_produce_unique_backlog_entries() {
+        let mut vm = super::command_dispatch_tests::test_vm();
+        vm.ctx.tables.gameexe = Some(crate::formats::gameexe::GameexeConfig::from_text(
+            "#MESSAGE_BACK_SAVE.CNT=16\n#MESSAGE_BACK_SAVE.INTERVAL=1",
+        ));
+        let form = vm.ctx.ids.form_global_msgbk;
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..10 {
+            vm.current_line_no = i + 1;
+            let history = vm.ctx.globals.msgbk_forms.entry(form).or_default();
+            if i > 0 {
+                history.next();
+            }
+            vm.build_local_save_snapshot();
+            vm.ctx.globals.msgbk_forms.entry(form).or_default().add_msg(
+                &format!("line {i}"),
+                "",
+                0,
+                i as i64 + 1,
+            );
+            vm.ctx.mark_backlog_message();
+            vm.materialize_pending_backlog_save();
+            let tid = vm.ctx.local_save_snapshot.as_ref().unwrap().save_id;
+            assert!(seen.insert(tid), "duplicate save_id generated: {tid:?}");
+        }
+        assert_eq!(vm.ctx.backlog_saves.len(), 10);
+    }
+
+    #[test]
+    fn cross_scene_prop_decl_cache_matches_uncached_bytes_and_invalidates_on_pack_replace() {
+        use crate::scene_fixture::{Code, scene_chunk, scene_pack};
+        let mut vm = super::command_dispatch_tests::test_vm();
+        let bytes = scene_pack(&[
+            ("s0", scene_chunk(&Code::default().eof(), &[])),
+            ("s1", scene_chunk(&Code::default().eof(), &[])),
+        ]);
+        let pack = ScenePck::load_lazy_from_bytes(bytes.clone(), &ScenePckDecodeOptions::default())
+            .unwrap();
+        vm.install_initial_scene_pck(pack, String::new());
+        vm.current_scene_no = Some(0);
+        vm.current_scene_name = Some("s0".into());
+        let prop_id = vm.shared_user_prop_count() as u16;
+        let mut cell = vm.default_user_prop_cell_with_decl(prop_id, vm.cfg.fm_int, 0);
+        cell.int_value = 42;
+        vm.scene_user_props
+            .insert(1, BTreeMap::from([(prop_id, cell)]));
+
+        let first = vm.build_original_local_stream();
+        assert!(vm.scene_prop_decls_cache.borrow().contains_key(&1));
+        let second = vm.build_original_local_stream();
+        assert_eq!(first, second);
+
+        let pack2 =
+            ScenePck::load_lazy_from_bytes(bytes, &ScenePckDecodeOptions::default()).unwrap();
+        vm.install_initial_scene_pck(pack2, String::new());
+        assert!(vm.scene_prop_decls_cache.borrow().is_empty());
+        assert_eq!(vm.build_original_local_stream(), first);
+    }
+}
+
+fn days_in_calendar_month(year: u16, month: u16) -> u16 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if leap { 29 } else { 28 }
+        }
+        _ => 31,
+    }
+}
+
+fn advance_save_id_one_ms(mut id: [u16; 7]) -> [u16; 7] {
+    id[6] += 1;
+    if id[6] < 1000 {
+        return id;
+    }
+    id[6] = 0;
+    id[5] += 1;
+    if id[5] < 60 {
+        return id;
+    }
+    id[5] = 0;
+    id[4] += 1;
+    if id[4] < 60 {
+        return id;
+    }
+    id[4] = 0;
+    id[3] += 1;
+    if id[3] < 24 {
+        return id;
+    }
+    id[3] = 0;
+    id[2] += 1;
+    let dim = days_in_calendar_month(id[0], id[1]);
+    if id[2] <= dim {
+        return id;
+    }
+    id[2] = 1;
+    id[1] += 1;
+    if id[1] <= 12 {
+        return id;
+    }
+    id[1] = 1;
+    id[0] = id[0].saturating_add(1);
+    id
+}
+
+fn next_monotonic_save_id(now: [u16; 7], prev: Option<[u16; 7]>) -> [u16; 7] {
+    match prev {
+        Some(prev_id) if now <= prev_id => advance_save_id_one_ms(prev_id),
+        _ => now,
     }
 }

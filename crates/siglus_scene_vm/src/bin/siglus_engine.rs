@@ -4958,6 +4958,12 @@ impl ApplicationHandler for App {
             }
             self.frame_dirty = false;
             elwt.set_control_flow(ControlFlow::Wait);
+        } else if let Some(delay) = self
+            .vm
+            .as_mut()
+            .and_then(|vm| vm.ctx.movie.maintain_sleeping_streams())
+        {
+            elwt.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
         } else {
             elwt.set_control_flow(ControlFlow::Wait);
         }

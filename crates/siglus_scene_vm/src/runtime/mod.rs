@@ -610,6 +610,9 @@ pub struct CommandContext {
     msg_back_pressed: Option<ui::MsgBackHitAction>,
     stage_button_focus: Option<button_navigation::StageButton>,
     suppress_next_right_syscom_open: bool,
+    /// Reusable per-stage layer for SELBTN choice sprites so repeated choices
+    /// do not leak fresh Layer instances on every prompt.
+    pub(crate) selbtn_layers: std::collections::HashMap<i64, crate::layer::LayerId>,
     hide_mwnd_dismiss_armed: Option<input::VmMouseButton>,
     swallow_next_key_up: Option<input::VmKey>,
     swallow_next_mouse_up: Option<input::VmMouseButton>,
@@ -878,7 +881,10 @@ impl CommandContext {
         // through to the restored scene. Without this, a stage that the live save menu
         // populated but the snapshot omits would survive across the load.
         self.backlog_wipe = None;
-        self.layers.clear_all();
+        self.layers.reset_all();
+        self.selbtn_layers.clear();
+        self.globals.mov.layer_id = None;
+        self.globals.mov.sprite_id = None;
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
         self.wait = wait::VmWait::default();
@@ -1015,7 +1021,12 @@ impl CommandContext {
         {
             return true;
         }
-        if self.globals.mov.playing || self.globals.wipe.is_some() {
+        if self.globals.mov.playing
+            || self.globals.wipe.is_some()
+            || self.backlog_wipe.is_some()
+            || self.runtime_is_skipping()
+            || self.runtime_is_skipping_msg()
+        {
             return true;
         }
         if self.custom_mouse_cursor_needs_tick() {
@@ -1343,6 +1354,13 @@ impl CommandContext {
         false
     }
 
+    fn reveal_message_by_input(&mut self) {
+        // C_elm_mwnd::jump_to_msg_wait_by_nowait finishes the opening fade
+        // before displaying the remaining text, without releasing the key wait.
+        self.ui.finish_mwnd_open_animation();
+        self.ui.reveal_message_now();
+    }
+
     /// eng_frame.cpp script-trigger promotion for a DECIDE source. Returns true
     /// iff this input edge was consumed by the trigger logic.
     fn process_script_skip_trigger_decide(&mut self, vk: u8) -> bool {
@@ -1355,7 +1373,7 @@ impl CommandContext {
                 return false;
             }
             self.msg_wait_skip_by_click = true;
-            self.ui.reveal_message_now();
+            self.reveal_message_by_input();
             return true;
         }
 
@@ -1380,7 +1398,7 @@ impl CommandContext {
                 return false;
             }
             self.msg_wait_skip_by_click = true;
-            self.ui.reveal_message_now();
+            self.reveal_message_by_input();
             return true;
         }
         self.skip_because_skip_trigger = true;
@@ -1580,12 +1598,16 @@ impl CommandContext {
     ///
     /// Returns true when the input was consumed only to reveal the rest of the
     /// typewriter text. In that case the VM key wait must stay blocked.
-    fn advance_message_wait(&mut self, allow: bool) -> bool {
-        if !allow || !self.ui.mwnd.msg.waiting || self.globals.syscom.hide_mwnd.onoff {
+    fn advance_message_wait(&mut self, by_input: bool) -> bool {
+        if !self.ui.mwnd.msg.waiting || self.globals.syscom.hide_mwnd.onoff {
             return false;
         }
         if !self.ui.message_wait_text_fully_revealed() {
-            self.ui.reveal_message_now();
+            if by_input {
+                self.reveal_message_by_input();
+            } else {
+                self.ui.reveal_message_now();
+            }
             return true;
         }
         // MESSAGE_WAIT completing is not itself a click/key wait. PP/R/PAGE
@@ -1773,6 +1795,7 @@ impl CommandContext {
             msg_back_pressed: None,
             stage_button_focus: None,
             suppress_next_right_syscom_open: false,
+            selbtn_layers: Default::default(),
             hide_mwnd_dismiss_armed: None,
             swallow_next_key_up: None,
             swallow_next_mouse_up: None,
@@ -2511,7 +2534,10 @@ impl CommandContext {
             self.controller_cursor_image = None;
         }
         self.solid_white = self.images.solid_rgba((255, 255, 255, 255));
-        self.layers.clear_all();
+        self.layers.reset_all();
+        self.selbtn_layers.clear();
+        self.globals.mov.layer_id = None;
+        self.globals.mov.sprite_id = None;
         self.gfx = graphics::GfxRuntime::default();
         self.ui = ui::UiRuntime::with_layout_profile(self.font_cache.layout_profile());
         self.font_cache = FontCache::with_layout_profile(self.font_cache.layout_profile());
@@ -4735,7 +4761,16 @@ impl CommandContext {
 
         // flow_proc.cpp::tnm_message_wait_proc(): click/message-skip first
         // forces every pending glyph visible, then MESSAGE_WAIT can pop.
+        // During message skip, the original force-display path also ends any
+        // active MWND open animation (such as AUTO_MESSAGE_OPEN without an
+        // explicit OPEN_WAIT) so skipped lines render at full opacity even
+        // when text is already revealed (msg_nowait / key-wait).
         let skipping_msg_before_reveal = self.runtime_is_skipping_msg();
+        if skipping_msg_before_reveal
+            && (self.wait.message_reveal_waiting() || self.wait.message_key_waiting())
+        {
+            self.ui.finish_mwnd_open_animation();
+        }
         if self.wait.message_reveal_waiting()
             && (self.msg_wait_skip_by_click || skipping_msg_before_reveal)
             && !self.ui.message_wait_text_fully_revealed()
@@ -4762,7 +4797,7 @@ impl CommandContext {
             self.globals.script.skip_trigger = false;
             if self.runtime_is_skipping_msg() {
                 let was_waiting = self.wait.message_key_waiting();
-                let _ = self.advance_message_wait(true);
+                let _ = self.advance_message_wait(false);
                 let advanced = was_waiting && !self.wait.message_key_waiting();
                 if advanced && self.should_draw_after_message_key_wait_advance() {
                     // `tnm_message_key_wait_proc()` returns false here. In the
@@ -5001,7 +5036,6 @@ impl CommandContext {
     }
 
     pub fn tick_frame(&mut self) {
-        #[cfg(target_os = "vita")]
         self.movie.evict_idle_streams();
         let now = crate::platform_time::Instant::now();
         let last = self.frame_clock_last.replace(now);
@@ -5108,7 +5142,7 @@ impl CommandContext {
         if self
             .ui
             .auto_advance_due(&self.globals.script, &self.globals.syscom)
-            && !self.advance_message_wait(true)
+            && !self.advance_message_wait(false)
         {
             self.notify_wait_key();
         }
@@ -7752,26 +7786,27 @@ impl CommandContext {
         }
     }
 
-    fn clear_selbtn_items_from_front_stage(&mut self) {
-        let old_items = self
-            .globals
-            .stage_forms
-            .get(&self.ids.form_global_stage)
-            .and_then(|st| st.btnselitem_lists.get(&TNM_STAGE_FRONT_I64))
-            .cloned()
-            .unwrap_or_default();
-        for item in &old_items {
-            for obj in item.generated_objects.iter().chain(item.object_list.iter()) {
-                self.hide_selbtn_object_backing(obj);
-            }
+    fn reset_selbtn_layer(&mut self, stage_idx: i64) {
+        // Only generated choices own these slots. Stage objects may share other layers.
+        if let Some(&id) = self.selbtn_layers.get(&stage_idx) {
+            self.layers.reset_layer(id);
         }
-        if let Some(st) = self
+    }
+
+    fn clear_selbtn_items_from_front_stage(&mut self) {
+        if let Some(items) = self
             .globals
             .stage_forms
             .get_mut(&self.ids.form_global_stage)
+            .and_then(|st| st.btnselitem_lists.remove(&TNM_STAGE_FRONT_I64))
         {
-            st.btnselitem_lists.remove(&TNM_STAGE_FRONT_I64);
+            for item in items {
+                for obj in item.generated_objects.iter().chain(item.object_list.iter()) {
+                    self.hide_selbtn_object_backing(obj);
+                }
+            }
         }
+        self.reset_selbtn_layer(TNM_STAGE_FRONT_I64);
     }
 
     fn handle_selbtn_key(&mut self, k: input::VmKey) -> bool {
@@ -17551,6 +17586,25 @@ mod skip_state_parity_tests {
     }
 
     #[test]
+    fn static_message_wait_can_sleep_until_auto_or_skip_is_active() {
+        let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
+        ctx.ui.set_message("Static line".to_string());
+        ctx.ui.reveal_message_now();
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_message_reveal_then_key();
+        assert!(ctx.wait.finish_message_reveal());
+        assert!(!ctx.needs_continuous_frame());
+
+        ctx.globals.syscom.auto_mode.onoff = true;
+        assert!(ctx.needs_continuous_frame());
+        ctx.globals.syscom.auto_mode.onoff = false;
+        assert!(!ctx.needs_continuous_frame());
+
+        ctx.input.on_key_down(input::VmKey::Control);
+        assert!(ctx.needs_continuous_frame());
+    }
+
+    #[test]
     fn active_read_skip_releases_message_key_wait_without_another_click() {
         let mut ctx = CommandContext::new(std::path::PathBuf::from("."));
         ctx.ui.begin_wait_message();
@@ -19202,6 +19256,54 @@ mod load_message_window_tests {
         ctx.begin_runtime_load_apply();
         assert!(!ctx.globals.syscom.hide_mwnd.onoff);
         assert!(!ctx.globals.syscom.hide_mwnd.enable);
+    }
+
+    #[test]
+    fn message_skip_finishes_auto_open_animation_for_revealing_and_instant_text() {
+        // Case 1: unrevealed text in MESSAGE_WAIT while AUTO_MESSAGE_OPEN fade is running.
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-skip-open-anim-1"));
+        ctx.ui.begin_mwnd_open(1, 250);
+        assert!(ctx.ui.mwnd.anim.started_at.is_some());
+        ctx.ui.set_message("Hello world".to_string());
+        ctx.ui.mwnd.msg.visible_chars = 0;
+        ctx.ui.begin_wait_message();
+        ctx.wait.wait_message_reveal_then_key();
+        ctx.input.on_key_down(input::VmKey::Control);
+
+        let _ = ctx.wait_poll();
+        assert!(ctx.ui.mwnd.anim.started_at.is_none());
+        assert_eq!(ctx.ui.mwnd.anim.progress, 1.0);
+        assert!(ctx.ui.mwnd.anim.visible);
+
+        // Case 2: already-revealed text (e.g. instant text / key-wait) while open fade is running.
+        let mut ctx2 = CommandContext::new(std::env::temp_dir().join("siglus-skip-open-anim-2"));
+        ctx2.ui.begin_mwnd_open(1, 250);
+        ctx2.ui.set_message("Instant line".to_string());
+        ctx2.ui.reveal_message_now();
+        ctx2.ui.begin_wait_message();
+        ctx2.wait.wait_message_reveal_then_key();
+        assert!(ctx2.wait.finish_message_reveal());
+        assert!(ctx2.wait.message_key_waiting());
+        ctx2.input.on_key_down(input::VmKey::Control);
+
+        let _ = ctx2.wait_poll();
+        assert!(ctx2.ui.mwnd.anim.started_at.is_none());
+        assert_eq!(ctx2.ui.mwnd.anim.progress, 1.0);
+        assert!(ctx2.ui.mwnd.anim.visible);
+    }
+
+    #[test]
+    fn finish_mwnd_open_animation_does_not_disturb_close_animation() {
+        let mut ctx = CommandContext::new(std::env::temp_dir().join("siglus-skip-close-guard"));
+        ctx.ui.show_message_bg(true);
+        ctx.ui.set_message("Closing".to_string());
+        ctx.ui.begin_mwnd_close(1, 250);
+        assert!(!ctx.ui.mwnd.anim.target_visible);
+        assert!(ctx.ui.mwnd.anim.started_at.is_some());
+
+        ctx.ui.finish_mwnd_open_animation();
+        assert!(ctx.ui.mwnd.anim.started_at.is_some());
+        assert!(!ctx.ui.mwnd.anim.target_visible);
     }
 
     #[test]

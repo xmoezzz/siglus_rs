@@ -2722,6 +2722,14 @@ impl UiRuntime {
         }
     }
 
+    /// Snap an in-progress message window open transition to fully visible
+    /// without disturbing close animations or already-hidden windows.
+    pub fn finish_mwnd_open_animation(&mut self) {
+        if self.mwnd.anim.target_visible && self.mwnd.anim.started_at.is_some() {
+            self.finish_mwnd_animation();
+        }
+    }
+
     pub fn set_message_filter(&mut self, img: Option<ImageHandle>) {
         self.mwnd.waku.filter_image = img;
     }
@@ -3199,8 +3207,15 @@ impl UiRuntime {
         if self.mwnd.msg.reveal_start.is_some() && message_speed_ms(script, syscom).is_some() {
             return true;
         }
-        if self.mwnd.msg.waiting && !self.message_fully_revealed() {
-            return true;
+        if self.mwnd.msg.waiting {
+            let auto_mode = script.auto_mode_flag || syscom.auto_mode.onoff;
+            if !self.message_fully_revealed()
+                || script.msg_nowait
+                || auto_mode
+                || (self.mwnd.msg.wait_for_voice && syscom.original_config.koe_mode == 2)
+            {
+                return true;
+            }
         }
         if self.mwnd.key_icon.appear {
             let pat_cnt = if self.mwnd.key_icon.mode == 1 {
