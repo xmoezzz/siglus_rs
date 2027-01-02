@@ -156,6 +156,10 @@ public final class SiglusGameActivity extends AppCompatActivity
     private boolean wheelUsed = false;
     private double pendingTouchX = 0.0;
     private double pendingTouchY = 0.0;
+    private boolean pendingSyntheticUp = false;
+    private int pendingSyntheticUpButton = NativeSiglus.BUTTON_LEFT;
+    private double pendingSyntheticUpX = 0.0;
+    private double pendingSyntheticUpY = 0.0;
     private float wheelAnchorY = 0f;
     private float wheelAccum = 0f;
     private final Runnable sendLeftPress = () -> {
@@ -243,6 +247,7 @@ public final class SiglusGameActivity extends AppCompatActivity
     protected void onPause() {
         touchHandler.removeCallbacks(sendLeftPress);
         leftPressPending = false;
+        flushPendingSyntheticUp();
         stopFrameLoop();
         super.onPause();
     }
@@ -394,7 +399,23 @@ public final class SiglusGameActivity extends AppCompatActivity
             return;
         }
 
+        // Release any queued synthetic click after at least one step() frame
+        // has observed the pressed state.
+        flushPendingSyntheticUp();
+
         Choreographer.getInstance().postFrameCallback(this);
+    }
+
+    private void flushPendingSyntheticUp() {
+        if (!pendingSyntheticUp || handle == 0) {
+            return;
+        }
+        pendingSyntheticUp = false;
+        if (pendingSyntheticUpButton == NativeSiglus.BUTTON_LEFT) {
+            NativeSiglus.touch(handle, 2, pendingSyntheticUpX, pendingSyntheticUpY);
+        } else {
+            NativeSiglus.mouseButton(handle, pendingSyntheticUpButton, false, pendingSyntheticUpX, pendingSyntheticUpY);
+        }
     }
 
     // ---- Touch ----
@@ -407,6 +428,7 @@ public final class SiglusGameActivity extends AppCompatActivity
 
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN: {
+                flushPendingSyntheticUp();
                 multiTouch = false;
                 wheelUsed = false;
                 leftPressed = false;
@@ -466,16 +488,24 @@ public final class SiglusGameActivity extends AppCompatActivity
                     }
                     if (!wheelUsed) {
                         NativeSiglus.mouseButton(handle, NativeSiglus.BUTTON_RIGHT, true, x, y);
-                        NativeSiglus.mouseButton(handle, NativeSiglus.BUTTON_RIGHT, false, x, y);
+                        pendingSyntheticUp = true;
+                        pendingSyntheticUpButton = NativeSiglus.BUTTON_RIGHT;
+                        pendingSyntheticUpX = x;
+                        pendingSyntheticUpY = y;
                     }
                 } else {
                     if (leftPressPending) {
                         touchHandler.removeCallbacks(sendLeftPress);
                         leftPressPending = false;
                         NativeSiglus.touch(handle, 0, x, y);
+                        pendingSyntheticUp = true;
+                        pendingSyntheticUpButton = NativeSiglus.BUTTON_LEFT;
+                        pendingSyntheticUpX = x;
+                        pendingSyntheticUpY = y;
+                    } else {
+                        leftPressed = false;
+                        NativeSiglus.touch(handle, 2, x, y);
                     }
-                    leftPressed = false;
-                    NativeSiglus.touch(handle, 2, x, y);
                 }
                 multiTouch = false;
                 wheelUsed = false;

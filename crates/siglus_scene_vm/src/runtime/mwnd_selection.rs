@@ -96,9 +96,13 @@ impl CommandContext {
             }
             VmKey::Enter => {
                 let cursor = sel.cursor as i64;
+                self.swallow_next_key_up = Some(key);
                 self.decide_mwnd_choice(cursor);
             }
-            VmKey::Escape => self.decide_mwnd_choice(globals::TNM_GROUP_CANCELED),
+            VmKey::Escape => {
+                self.swallow_next_key_up = Some(key);
+                self.decide_mwnd_choice(globals::TNM_GROUP_CANCELED);
+            }
             _ => return false,
         }
         true

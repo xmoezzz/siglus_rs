@@ -102,17 +102,24 @@ impl PollingPads {
         }
     }
 
-    pub(crate) fn poll(&mut self, host: &mut crate::host::SiglusHost, active: bool) {
+    pub(crate) fn is_available(&self) -> bool {
+        self.source.is_some()
+    }
+
+    pub(crate) fn poll(&mut self, host: &mut crate::host::SiglusHost, active: bool) -> bool {
         let Some(source) = self.source.as_mut() else {
-            return;
+            return false;
         };
+        let mut delivered = false;
         while let Some(event) = source.next_event() {
             for (raw, down) in self.state.update(event.id.into(), event.event) {
                 if active || !down {
                     host.controller_button(raw, down, false);
+                    delivered = true;
                 }
             }
         }
+        delivered
     }
 }
 

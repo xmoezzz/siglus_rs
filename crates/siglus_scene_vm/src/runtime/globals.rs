@@ -720,6 +720,13 @@ pub struct SyscomRuntimeState {
 }
 
 impl SyscomRuntimeState {
+    pub fn message_speed_nowait(&self) -> bool {
+        self.config_int
+            .get(&super::forms::codes::syscom_op::GET_MESSAGE_NOWAIT)
+            .map(|v| *v != 0)
+            .unwrap_or(self.original_config.message_speed_nowait)
+    }
+
     pub fn auto_mode_moji_wait(&self) -> i64 {
         self.config_int
             .get(&super::forms::codes::syscom_op::GET_AUTO_MODE_MOJI_WAIT)

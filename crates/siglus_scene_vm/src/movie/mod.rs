@@ -510,19 +510,42 @@ impl MovieManager {
     /// and wall-clock idle time once at least two unpolled ticks have elapsed
     /// (4s). Requiring `idle_frames >= 2` for wall-clock eviction guarantees a
     /// single multi-second stall (card writes, shader compile) never evicts an
-    /// active movie, while still reclaiming idle streams when the host loop is
-    /// sleeping or running at a low idle frame rate.
+    /// active movie.
     pub fn evict_idle_streams(&mut self) {
         let now = Instant::now();
+        self.retain_streams(|idle, last_polled_at| {
+            *idle = idle.saturating_add(1);
+            *idle <= MOVIE_STREAM_IDLE_FRAMES
+                && (*idle < 2
+                    || now.saturating_duration_since(last_polled_at)
+                        < MOVIE_STREAM_IDLE_WALL_TIMEOUT)
+        });
+    }
+
+    /// Called only when playback and all other frame work have stopped.
+    /// Return the delay until the next cleanup without counting idle wakeups as frames.
+    #[cfg(feature = "desktop")]
+    pub fn maintain_sleeping_streams(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut next: Option<Duration> = None;
+        self.retain_streams(|_, last_polled_at| {
+            let delay = MOVIE_STREAM_IDLE_WALL_TIMEOUT
+                .saturating_sub(now.saturating_duration_since(last_polled_at));
+            if delay.is_zero() {
+                return false;
+            }
+            next = Some(next.map_or(delay, |prev| prev.min(delay)));
+            true
+        });
+        next
+    }
+
+    fn retain_streams(&mut self, mut keep: impl FnMut(&mut u32, Instant) -> bool) {
         let mut removed_audio_stream = false;
         self.streams.retain(|_, stream| {
-            stream.idle_frames = stream.idle_frames.saturating_add(1);
-            let expired = stream.idle_frames > MOVIE_STREAM_IDLE_FRAMES
-                || (stream.idle_frames >= 2
-                    && now.saturating_duration_since(stream.last_polled_at)
-                        >= MOVIE_STREAM_IDLE_WALL_TIMEOUT);
-            removed_audio_stream |= expired && !matches!(stream.decoder, MovieDecoder::Omv(_));
-            !expired
+            let retain = keep(&mut stream.idle_frames, stream.last_polled_at);
+            removed_audio_stream |= !retain && !matches!(stream.decoder, MovieDecoder::Omv(_));
+            retain
         });
         if removed_audio_stream {
             self.prune_stream_audio();

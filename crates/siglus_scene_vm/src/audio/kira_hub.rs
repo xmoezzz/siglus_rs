@@ -333,12 +333,20 @@ impl AudioHub {
     }
 
     pub fn set_track_volume_raw(&mut self, kind: TrackKind, volume_raw: u8) {
-        *self.track_base_mut(kind) = volume_raw;
+        let slot = self.track_base_mut(kind);
+        if *slot == volume_raw {
+            return;
+        }
+        *slot = volume_raw;
         self.apply_track_volume(kind);
     }
 
     pub fn set_track_master_volume_raw(&mut self, kind: TrackKind, volume_raw: u8) {
-        *self.track_master_mut(kind) = volume_raw;
+        let slot = self.track_master_mut(kind);
+        if *slot == volume_raw {
+            return;
+        }
+        *slot = volume_raw;
         self.apply_track_volume(kind);
     }
 
