@@ -3961,7 +3961,7 @@ impl UiRuntime {
         }
     }
 
-    fn sync_editbox_overlay(
+    pub(super) fn sync_editbox_overlay(
         &mut self,
         layers: &mut crate::layer::LayerManager,
         images: &mut crate::image_manager::ImageManager,

@@ -6546,6 +6546,22 @@ impl CommandContext {
             let _ = self.pcm.stop_all(None);
         }
         if black_out {
+            self.set_focused_editbox(None);
+            for list in self.globals.editbox_lists.values_mut() {
+                for editbox in &mut list.boxes {
+                    editbox.destroy_like();
+                }
+            }
+            // Wipe ticks skip the normal UI update. Hide existing sprites before
+            // the first fade frame, including any active text composition.
+            if self.ui.editbox.layer.is_some() {
+                self.ui.sync_editbox_overlay(
+                    &mut self.layers,
+                    &mut self.images,
+                    &self.globals.editbox_lists,
+                    None,
+                );
+            }
             self.system_black_out = true;
         } else if direction == BacklogWipe::In {
             self.system_black_out = false;
