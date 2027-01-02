@@ -1066,8 +1066,7 @@ impl SiglusHost {
                 if proc.warning {
                     self.begin_syscom_warning(proc);
                 } else {
-                    self.flow
-                        .push_return(ProcType::ReturnToSel, 0, proc.fade_out);
+                    self.queue_return_to_sel_proc(proc);
                 }
                 Ok(true)
             }
@@ -1388,6 +1387,14 @@ impl SiglusHost {
         }
     }
 
+    fn queue_return_to_sel_proc(&mut self, proc: SyscomPendingProc) {
+        let vm = &mut self.vm;
+        if vm.ctx.accept_return_to_sel(&proc) {
+            self.flow
+                .push_return(ProcType::ReturnToSel, 0, proc.fade_out);
+        }
+    }
+
     fn queue_return_to_menu_proc(&mut self, proc: SyscomPendingProc) {
         // Original tnm_syscom_return_to_menu() persists global data only after
         // the warning (if any) has been accepted, and before fade/scene return.
@@ -1646,8 +1653,7 @@ impl SiglusHost {
                                     self.queue_return_to_menu_proc(proc);
                                 }
                                 SyscomPendingProcKind::ReturnToSel => {
-                                    self.flow
-                                        .push_return(ProcType::ReturnToSel, 0, proc.fade_out);
+                                    self.queue_return_to_sel_proc(proc);
                                 }
                                 SyscomPendingProcKind::RestartScene => {
                                     self.perform_restart_from_scene()?;
@@ -1731,7 +1737,7 @@ impl SiglusHost {
                             continue;
                         }
                         let _ = vm.take_runtime_load_completed();
-                    } else if !vm.restore_last_sel_point() {
+                    } else if !vm.return_to_selection()? {
                         // Release the blackout if the selection disappeared during the prompt.
                         self.flow.push(ProcType::BacklogWipe(BacklogWipe::In), 0);
                         continue;

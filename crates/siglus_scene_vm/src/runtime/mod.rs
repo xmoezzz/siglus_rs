@@ -6515,16 +6515,29 @@ impl CommandContext {
         let tid = proc.save_tid.filter(|&id| self.has_backlog_save(id))?;
         self.close_msg_back_proc();
         self.input.use_current();
+        self.play_syscom_se(proc, 5); // TNM_SE_TYPE_LOAD
+        Some(tid)
+    }
+
+    pub fn accept_return_to_sel(&mut self, proc: &globals::SyscomPendingProc) -> bool {
+        // The snapshot may have disappeared while the confirmation was open.
+        if !self.has_selection_snapshot {
+            return false;
+        }
+        self.play_syscom_se(proc, 7); // TNM_SE_TYPE_PREV_SEL
+        true
+    }
+
+    fn play_syscom_se(&mut self, proc: &globals::SyscomPendingProc, se_no: usize) {
         if proc.se_play
             && self
                 .tables
                 .se_file_names
-                .get(5)
+                .get(se_no)
                 .is_some_and(Option::is_some)
         {
-            self.play_button_se_no(5); // TNM_SE_TYPE_LOAD
+            self.play_button_se_no(se_no as i64);
         }
-        Some(tid)
     }
 
     fn poll_system_wipe(&mut self, direction: BacklogWipe, black_out: bool) -> bool {
