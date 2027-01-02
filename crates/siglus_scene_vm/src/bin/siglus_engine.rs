@@ -44,7 +44,6 @@ use siglus_scene_vm::render::{Renderer, RendererDebugTexture};
 use siglus_scene_vm::runtime::forms::syscom;
 use siglus_scene_vm::runtime::globals::{
     SyscomPendingProc, SyscomPendingProcKind, SystemMessageBoxButton, SystemMessageBoxModalState,
-    WipeState,
 };
 use siglus_scene_vm::runtime::input::{VmKey, VmMouseButton};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -2498,28 +2497,6 @@ impl App {
         .unwrap_or_else(|| "タイトルに戻ってもよろしいですか？".to_string())
     }
 
-    fn load_wipe_params(vm: &SceneVm<'static>) -> (i32, i32) {
-        fn parse_pair(raw: &str) -> Option<(i32, i32)> {
-            let nums: Vec<i32> = raw
-                .split(|c: char| !(c == '-' || c.is_ascii_digit()))
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| s.parse::<i32>().ok())
-                .collect();
-            if nums.len() >= 2 {
-                Some((nums[0], nums[1]))
-            } else {
-                None
-            }
-        }
-        let cfg = vm.ctx.tables.gameexe.as_ref();
-        for key in ["LOAD.WIPE", "LOAD . WIPE", "#LOAD.WIPE", "#LOAD . WIPE"] {
-            if let Some(pair) = cfg.and_then(|c| c.get_value(key)).and_then(parse_pair) {
-                return pair;
-            }
-        }
-        (0, 1000)
-    }
-
     fn queue_backlog_load(&mut self, proc: SyscomPendingProc) {
         let Some(vm) = self.vm.as_mut() else { return };
         let Some(tid) = vm.ctx.accept_backlog_load(&proc) else {
@@ -2561,38 +2538,6 @@ impl App {
             self.flow.push(ProcType::GameEndWipe, 0);
             self.flow.push(ProcType::Disp, 0);
         }
-    }
-
-    fn start_game_end_wipe(&mut self) {
-        let Some(vm) = self.vm.as_mut() else {
-            return;
-        };
-        let (wipe_type, wipe_time) = Self::load_wipe_params(vm);
-        if vm.ctx.globals.wipe.is_some() {
-            vm.ctx.finish_wipe_runtime();
-        }
-        let stage_form_id = if vm.ctx.ids.form_global_stage != 0 {
-            vm.ctx.ids.form_global_stage
-        } else {
-            siglus_scene_vm::runtime::forms::codes::FORM_GLOBAL_STAGE
-        };
-        vm.ctx.globals.start_wipe(WipeState::new(
-            stage_form_id,
-            None,
-            None,
-            wipe_type,
-            wipe_time,
-            0,
-            0,
-            Vec::new(),
-            i32::MIN,
-            i32::MAX,
-            i32::MIN,
-            i32::MAX,
-            false,
-            0,
-            0,
-        ));
     }
 
     /// Called when `vm.take_runtime_load_completed()` returned true: the VM just
@@ -3152,24 +3097,8 @@ impl App {
                     break;
                 }
                 ProcType::GameEndWipe => {
-                    let mut start = false;
-                    if let Some(top) = self.flow.top_mut()
-                        && top.option == 0
-                    {
-                        top.option = 1;
-                        start = true;
-                    }
-                    if start {
-                        self.start_game_end_wipe();
-                        self.script_resume_after_redraw = true;
-                        break;
-                    }
-                    let wipe_done = self
-                        .vm
-                        .as_ref()
-                        .map(|vm| vm.ctx.globals.wipe_done())
-                        .unwrap_or(true);
-                    if wipe_done {
+                    let Some(vm) = self.vm.as_mut() else { break };
+                    if vm.ctx.poll_game_end_wipe() {
                         self.flow.pop();
                         continue;
                     }
