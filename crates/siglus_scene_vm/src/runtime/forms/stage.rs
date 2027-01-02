@@ -3437,7 +3437,6 @@ fn ensure_mwnd(ctx: &mut CommandContext, st: &mut StageFormState, stage_idx: i64
             && let Some(m) = list.get_mut(mwnd_idx)
         {
             m.order = ctx.tables.mwnd_render.order;
-            m.vertical_writing = ctx.tables.mwnd_render.vertical_writing;
             m.novel_mode = t.novel_mode;
             m.mwnd_extend_type = t.extend_type;
             m.window_pos = Some(t.window_pos);
@@ -3464,40 +3463,6 @@ fn ensure_mwnd(ctx: &mut CommandContext, st: &mut StageFormState, stage_idx: i64
             m.name_window_align = t.name_window_align;
             m.overflow_check_size = t.overflow_check_size;
             m.face_hide_name = t.face_hide_name;
-            m.default_moji_size = t.moji_size.max(1);
-            // C_elm_mwnd::reinit resolves negative per-window colors against
-            // the global MWND colors before initializing each message page.
-            // Passing -1 through to glyphs turns shadows/outlines white.
-            m.default_moji_color = if t.moji_color >= 0 {
-                t.moji_color
-            } else {
-                ctx.tables.mwnd_render.moji_color
-            };
-            m.default_shadow_color = if t.shadow_color >= 0 {
-                t.shadow_color
-            } else {
-                ctx.tables.mwnd_render.shadow_color
-            };
-            m.default_fuchi_color = if t.fuchi_color >= 0 {
-                t.fuchi_color
-            } else {
-                ctx.tables.mwnd_render.fuchi_color
-            };
-            m.default_name_moji_color = if t.name_moji_color >= 0 {
-                t.name_moji_color
-            } else {
-                ctx.tables.mwnd_render.moji_color
-            };
-            m.default_name_shadow_color = if t.name_shadow_color >= 0 {
-                t.name_shadow_color
-            } else {
-                ctx.tables.mwnd_render.shadow_color
-            };
-            m.default_name_fuchi_color = if t.name_fuchi_color >= 0 {
-                t.name_fuchi_color
-            } else {
-                ctx.tables.mwnd_render.fuchi_color
-            };
             m.ruby_size = t.ruby_size.max(1);
             m.ruby_space = t.ruby_space;
             m.moji_size = None;
@@ -3531,43 +3496,34 @@ fn ensure_mwnd(ctx: &mut CommandContext, st: &mut StageFormState, stage_idx: i64
     if let Some(list) = st.mwnd_lists.get_mut(&stage_idx)
         && let Some(m) = list.get_mut(mwnd_idx)
     {
-        m.initialized_from_gameexe = true;
-        // Original saves carry message-window glyph records. Older Rust
-        // saves only carried the flat text; rebuild deterministic default
-        // glyph records so loaded text still uses the original layout path.
-        if m.glyphs.is_empty() && !m.msg_text.is_empty() {
-            let saved_text = m.msg_text.clone();
-            m.cursor_pos = (0, 0);
-            m.line_head = true;
-            let _ = mwnd_append_styled_text(ctx, m, &saved_text);
-        }
+        finish_mwnd_init(ctx, m, mwnd_idx);
     }
 }
 
-fn apply_mwnd_waku_template_fields(
-    m: &mut crate::runtime::globals::MwndState,
-    waku_no: i64,
-    waku: &crate::runtime::tables::WakuTemplate,
-) {
-    m.msg_waku_no = Some(waku_no);
-    m.waku_file = waku.waku_file.clone();
-    m.filter_file = waku.filter_file.clone();
-    m.filter_margin = Some(waku.filter_margin);
-    m.filter_color = Some(waku.filter_color);
-    m.filter_config_color = waku.filter_config_color;
-    m.filter_config_tr = waku.filter_config_tr;
-    m.waku_extend_type = waku.extend_type;
-    m.icon_no = waku.icon_no;
-    m.page_icon_no = waku.page_icon_no;
-    m.icon_pos_type = waku.icon_pos_type;
-    m.icon_pos_base = waku.icon_pos_base;
-    m.icon_pos = Some(waku.icon_pos);
-    m.waku_button_layout = waku
-        .buttons
-        .iter()
-        .map(|b| (b.pos_base, b.pos.0, b.pos.1))
-        .collect();
-    m.waku_face_pos = waku.face_pos.clone();
+fn finish_mwnd_init(ctx: &CommandContext, m: &mut MwndState, mwnd_idx: usize) {
+    if let Some(t) = ctx.tables.mwnd_templates.get(mwnd_idx) {
+        let render = &ctx.tables.mwnd_render;
+        m.vertical_writing = render.vertical_writing;
+        m.default_moji_size = t.moji_size.max(1);
+        // Negative per-window colors inherit the global MWND defaults.
+        let color = |value: i64, global| if value < 0 { global } else { value };
+        m.default_moji_color = color(t.moji_color, render.moji_color);
+        m.default_shadow_color = color(t.shadow_color, render.shadow_color);
+        m.default_fuchi_color = color(t.fuchi_color, render.fuchi_color);
+        m.default_name_moji_color = color(t.name_moji_color, render.moji_color);
+        m.default_name_shadow_color = color(t.name_shadow_color, render.shadow_color);
+        m.default_name_fuchi_color = color(t.name_fuchi_color, render.fuchi_color);
+    }
+    m.initialized_from_gameexe = true;
+    // Original saves carry message-window glyph records. Older Rust
+    // saves only carried the flat text; rebuild deterministic default
+    // glyph records so loaded text still uses the original layout path.
+    if m.glyphs.is_empty() && !m.msg_text.is_empty() {
+        let saved_text = m.msg_text.clone();
+        m.cursor_pos = (0, 0);
+        m.line_head = true;
+        let _ = mwnd_append_styled_text(ctx, m, &saved_text);
+    }
 }
 
 fn apply_mwnd_name_waku_template_fields(
@@ -3866,15 +3822,17 @@ fn mwnd_waku_number(requested: Option<i64>, fallback: i64) -> i64 {
 }
 
 fn reinit_mwnd_waku(ctx: &mut CommandContext, stage_idx: i64, m: &mut MwndState) {
-    // Only template-owned WAKU buttons are rebuilt when changing WAKU.
-    // Script-managed embedded objects (m.object_list, e.g. Rewrite's hint bar
-    // and bottom-left compass) and face portraits (m.face_list) persist across
-    // SET_WAKU calls.
-    for (idx, obj) in m.button_list.iter_mut().enumerate() {
-        let slot = obj.runtime_slot_or(idx);
-        object_reinit_finish_free_like_cpp(ctx, obj, stage_idx, slot);
-        obj.used = false;
+    // C_elm_mwnd_waku::reinit runs before the template lookup, even for
+    // a frameless window. Each fixed list keeps its slots and loses its children.
+    for list in [&mut m.button_list, &mut m.face_list, &mut m.object_list] {
+        for (idx, obj) in list.iter_mut().enumerate() {
+            let slot = obj.runtime_slot_or(idx);
+            object_reinit_finish_free_like_cpp(ctx, obj, stage_idx, slot);
+            obj.used = false;
+        }
     }
+    m.face_file.clear();
+    m.face_no = 0;
     clear_mwnd_waku_template_fields(m);
 }
 
@@ -3908,7 +3866,38 @@ fn apply_mwnd_waku_from_gameexe(
         return;
     };
 
-    apply_mwnd_waku_template_fields(m, waku_no, &waku);
+    m.msg_waku_no = Some(waku_no);
+    m.waku_file = waku.waku_file.clone();
+    m.filter_file = waku.filter_file.clone();
+    m.filter_margin = Some(waku.filter_margin);
+    m.filter_color = Some(waku.filter_color);
+    m.filter_config_color = waku.filter_config_color;
+    m.filter_config_tr = waku.filter_config_tr;
+    rebuild_mwnd_waku_template(ctx, st, stage_idx, mwnd_idx, &waku);
+}
+
+// C_elm_mwnd_waku::load rebuilds buttons and layout from the saved template.
+// Frame files, filters, faces and embedded objects belong to the save.
+fn rebuild_mwnd_waku_template(
+    ctx: &mut CommandContext,
+    st: &mut StageFormState,
+    stage_idx: i64,
+    mwnd_idx: usize,
+    waku: &crate::runtime::tables::WakuTemplate,
+) {
+    let m = &mut st.mwnd_lists.get_mut(&stage_idx).unwrap()[mwnd_idx];
+    m.waku_extend_type = waku.extend_type;
+    m.icon_no = waku.icon_no;
+    m.page_icon_no = waku.page_icon_no;
+    m.icon_pos_type = waku.icon_pos_type;
+    m.icon_pos_base = waku.icon_pos_base;
+    m.icon_pos = Some(waku.icon_pos);
+    m.waku_button_layout = waku
+        .buttons
+        .iter()
+        .map(|b| (b.pos_base, b.pos.0, b.pos.1))
+        .collect();
+    m.waku_face_pos = waku.face_pos.clone();
     if m.button_list.len() < waku.buttons.len() {
         m.button_list
             .resize_with(waku.buttons.len(), ObjectState::default);
@@ -7400,6 +7389,44 @@ pub(crate) fn restore_stage_form_backends_after_load(
         st.next_nested_object_slot.insert(stage_idx, next_nested);
         st.next_embedded_object_slot
             .insert(stage_idx, next_embedded);
+
+        // Allocate template buttons only after reserving all saved object slots.
+        let count = st.mwnd_lists.get(&stage_idx).map_or(0, Vec::len);
+        for mwnd_idx in 0..count {
+            let m = &mut st.mwnd_lists.get_mut(&stage_idx).unwrap()[mwnd_idx];
+            if m.initialized_from_gameexe {
+                continue;
+            }
+            let Some(waku_no) = m.msg_waku_no else {
+                continue;
+            };
+            // Rust saves also contain unused, zero-filled MWND slots. Leave
+            // those lazy so their first use still picks the Gameexe template.
+            if waku_no == 0
+                && m.window_size == Some((0, 0))
+                && m.window_moji_cnt == Some((0, 0))
+                && m.name_window_rect == (0, 0, 0, 0)
+                && m.waku_file.is_empty()
+                && m.filter_file.is_empty()
+                && m.face_list.is_empty()
+                && m.object_list.is_empty()
+                && m.msg_text.is_empty()
+                && !m.open
+            {
+                continue;
+            }
+            finish_mwnd_init(ctx, m, mwnd_idx);
+            if let Some(waku) = usize::try_from(waku_no)
+                .ok()
+                .and_then(|idx| ctx.tables.waku_templates.get(idx))
+                .cloned()
+            {
+                rebuild_mwnd_waku_template(ctx, st, stage_idx, mwnd_idx, &waku);
+            } else {
+                m.icon_no = -1;
+                m.page_icon_no = -1;
+            }
+        }
     }
 }
 
@@ -16741,45 +16768,63 @@ mod mwnd_waku_button_switch_tests {
     }
 
     #[test]
-    fn set_waku_preserves_embedded_mwnd_objects_and_faces() {
+    fn loaded_waku_preserves_embedded_objects_until_explicit_set_waku() {
         let mut ctx = CommandContext::new(std::env::temp_dir());
-        let mut waku0 = WakuTemplate::default();
-        waku0.object_cnt = 3;
-        waku0.face_pos = vec![(10, 10)];
-        let mut waku1 = WakuTemplate::default();
-        waku1.object_cnt = 3;
-        waku1.face_pos = vec![(20, 20)];
-        ctx.tables.waku_templates = vec![waku0, waku1];
+        let mut template = crate::runtime::tables::MwndTemplate::default();
+        template.waku_no = 0;
+        template.moji_color = 7;
+        ctx.tables.mwnd_templates = vec![template];
+        let mut waku = WakuTemplate::default();
+        waku.face_pos = vec![(20, 20)];
+        waku.buttons = vec![WakuButtonTemplate {
+            file_name: "_mw_save_btn".into(),
+            pos: (625, 64),
+            ..Default::default()
+        }];
+        ctx.tables.waku_templates = vec![WakuTemplate::default(), waku];
 
+        let mut m = MwndState::default();
+        m.msg_waku_no = Some(1);
+        m.waku_file = "custom".into();
+        m.key_icon_mode = 2;
+        m.moji_color = Some(9);
+        m.object_list.resize_with(2, ObjectState::default);
+        m.object_list[1].base.layer = 1000;
+        m.object_list[1]
+            .runtime
+            .child_objects
+            .push(ObjectState::default());
+        m.face_list.push(ObjectState {
+            used: true,
+            file_name: Some("face_00".into()),
+            ..Default::default()
+        });
         let mut st = StageFormState::default();
+        st.mwnd_lists.insert(1, vec![m]);
+
+        restore_stage_form_backends_after_load(&mut ctx, &mut st);
+        assert!(st.mwnd_lists[&1][0].initialized_from_gameexe);
         ensure_mwnd(&mut ctx, &mut st, 1, 0);
+        let m = &st.mwnd_lists[&1][0];
+        assert_eq!(m.msg_waku_no, Some(1));
+        assert_eq!(m.waku_file, "custom");
+        assert_eq!(m.key_icon_mode, 2);
+        assert_eq!(m.default_moji_color, 7);
+        assert_eq!(m.moji_color, Some(9));
+        assert_eq!(m.waku_button_layout, [(0, 625, 64)]);
+        assert!(m.button_list[0].button.enabled);
+        assert_ne!(
+            m.button_list[0].nested_runtime_slot,
+            m.face_list[0].nested_runtime_slot
+        );
+        assert_eq!(m.object_list[1].base.layer, 1000);
+        assert_eq!(m.object_list[1].runtime.child_objects.len(), 1);
+        assert_eq!(m.face_list[0].file_name.as_deref(), Some("face_00"));
+
         apply_mwnd_waku_from_gameexe(&mut ctx, &mut st, 1, 0, Some(0));
-
-        // Populate script-owned embedded objects (like Rewrite's compass in mwnd.object[1]).
-        {
-            let m = &mut st.mwnd_lists.get_mut(&1).unwrap()[0];
-            let mut compass_child = ObjectState::default();
-            compass_child.used = true;
-            compass_child.object_type = 2;
-            compass_child.file_name = Some("mn_mh_circle00".to_string());
-            m.object_list[1].base.disp = 1;
-            m.object_list[1].base.layer = 1000;
-            m.object_list[1].runtime.child_objects.push(compass_child);
-            m.face_list[0].used = true;
-            m.face_list[0].file_name = Some("face_00".to_string());
-        }
-
-        // Switching WAKU must not wipe script-owned embedded objects or faces.
-        apply_mwnd_waku_from_gameexe(&mut ctx, &mut st, 1, 0, Some(1));
-        {
-            let m = &st.mwnd_lists[&1][0];
-            assert_eq!(m.object_list[1].base.layer, 1000);
-            assert_eq!(m.object_list[1].runtime.child_objects.len(), 1);
-            assert_eq!(
-                m.object_list[1].runtime.child_objects[0].file_name.as_deref(),
-                Some("mn_mh_circle00")
-            );
-            assert_eq!(m.face_list[0].file_name.as_deref(), Some("face_00"));
-        }
+        let m = &st.mwnd_lists[&1][0];
+        assert!(m.object_list[1].runtime.child_objects.is_empty());
+        assert!(!m.face_list[0].used);
+        assert!(!m.button_list[0].used);
     }
 }
