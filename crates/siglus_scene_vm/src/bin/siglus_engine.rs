@@ -120,6 +120,7 @@ enum ProcType {
     BacklogLoad([u16; 7]),
     BacklogWipe(BacklogWipe),
     ReturnToMenu,
+    ReturnToSel,
     GameEndWipe,
     Disp,
     EndGame,
@@ -148,6 +149,14 @@ impl ProcFlow {
             option,
             deadline_frame: None,
         });
+    }
+
+    fn push_return(&mut self, target: ProcType, option: i32, fade_out: bool) {
+        self.push(target, option);
+        if fade_out {
+            self.push(ProcType::GameEndWipe, 0);
+            self.push(ProcType::Disp, 0);
+        }
     }
 
     fn pop(&mut self) {
@@ -2171,17 +2180,18 @@ impl App {
                 let Some(vm) = self.vm.as_mut() else {
                     return Ok(false);
                 };
-                if vm.restore_last_sel_point() {
-                    self.flow.stack.clear();
-                    self.flow.push(ProcType::GameTimerStart, 0);
-                    self.flow.push(ProcType::Script, 0);
-                    Ok(true)
-                } else {
+                if !vm.has_sel_point() {
                     vm.ctx.unknown.record_note(
                         "SYSCOM.RETURN_TO_SEL requested without an in-memory SELPOINT snapshot",
                     );
-                    Ok(false)
+                    return Ok(false);
                 }
+                if proc.warning {
+                    self.begin_syscom_warning(proc);
+                } else {
+                    self.queue_return_to_sel_proc(proc);
+                }
+                Ok(true)
             }
             SyscomPendingProcKind::BacklogLoadCall => {
                 let Some(tid) = proc.save_tid else {
@@ -2525,6 +2535,14 @@ impl App {
         }
     }
 
+    fn queue_return_to_sel_proc(&mut self, proc: SyscomPendingProc) {
+        let Some(vm) = self.vm.as_mut() else { return };
+        if vm.ctx.accept_return_to_sel(&proc) {
+            self.flow
+                .push_return(ProcType::ReturnToSel, 0, proc.fade_out);
+        }
+    }
+
     fn queue_return_to_menu_proc(&mut self, proc: SyscomPendingProc) {
         // Original tnm_syscom_return_to_menu() persists global data only after
         // the warning (if any) has been accepted, and before fade/scene return.
@@ -2533,11 +2551,8 @@ impl App {
         }
         let option = if proc.leave_msgbk { 1 } else { 0 };
         self.flow.pending_syscom_proc = Some(proc.clone());
-        self.flow.push(ProcType::ReturnToMenu, option);
-        if proc.fade_out {
-            self.flow.push(ProcType::GameEndWipe, 0);
-            self.flow.push(ProcType::Disp, 0);
-        }
+        self.flow
+            .push_return(ProcType::ReturnToMenu, option, proc.fade_out);
     }
 
     /// Called when `vm.take_runtime_load_completed()` returned true: the VM just
@@ -2987,6 +3002,9 @@ impl App {
                                 SyscomPendingProcKind::ReturnToMenu => {
                                     self.queue_return_to_menu_proc(proc);
                                 }
+                                SyscomPendingProcKind::ReturnToSel => {
+                                    self.queue_return_to_sel_proc(proc);
+                                }
                                 SyscomPendingProcKind::RestartScene => {
                                     self.perform_restart_from_scene()?;
                                 }
@@ -3081,15 +3099,21 @@ impl App {
                     self.script_resume_after_redraw = true;
                     break;
                 }
-                ProcType::BacklogLoad(tid) => {
+                ProcType::BacklogLoad(_) | ProcType::ReturnToSel => {
                     self.flow.pop();
                     let Some(vm) = self.vm.as_mut() else { break };
-                    if !vm.restore_backlog_snapshot(tid)? {
+                    if let ProcType::BacklogLoad(tid) = proc.ty {
+                        if !vm.restore_backlog_snapshot(tid)? {
+                            continue;
+                        }
+                        let _ = vm.take_runtime_load_completed();
+                    } else if !vm.return_to_selection()? {
+                        // Release the blackout if the selection disappeared during the prompt.
+                        self.flow.push(ProcType::BacklogWipe(BacklogWipe::In), 0);
                         continue;
                     }
-                    let _ = vm.take_runtime_load_completed();
                     self.finish_runtime_load();
-                    // tnm_backlog_load_proc runs one frame before fading in.
+                    // Both restore paths run one frame before GAME_START_WIPE.
                     self.flow.push(ProcType::BacklogWipe(BacklogWipe::In), 0);
                     self.script_needs_pump = false;
                     self.script_resume_after_redraw = true;
@@ -3700,6 +3724,7 @@ impl App {
                         | ProcType::GameEndWipe
                         | ProcType::BacklogWipe(_)
                         | ProcType::BacklogLoad(_)
+                        | ProcType::ReturnToSel
                 )
             })
             .unwrap_or(false)

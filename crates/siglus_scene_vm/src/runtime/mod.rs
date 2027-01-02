@@ -6512,16 +6512,29 @@ impl CommandContext {
         let tid = proc.save_tid.filter(|&id| self.has_backlog_save(id))?;
         self.close_msg_back_proc();
         self.input.use_current();
+        self.play_syscom_se(proc, 5); // TNM_SE_TYPE_LOAD
+        Some(tid)
+    }
+
+    pub fn accept_return_to_sel(&mut self, proc: &globals::SyscomPendingProc) -> bool {
+        // The snapshot may have disappeared while the confirmation was open.
+        if !self.has_selection_snapshot {
+            return false;
+        }
+        self.play_syscom_se(proc, 7); // TNM_SE_TYPE_PREV_SEL
+        true
+    }
+
+    fn play_syscom_se(&mut self, proc: &globals::SyscomPendingProc, se_no: usize) {
         if proc.se_play
             && self
                 .tables
                 .se_file_names
-                .get(5)
+                .get(se_no)
                 .is_some_and(Option::is_some)
         {
-            self.play_button_se_no(5); // TNM_SE_TYPE_LOAD
+            self.play_button_se_no(se_no as i64);
         }
-        Some(tid)
     }
 
     fn poll_system_wipe(&mut self, direction: BacklogWipe, black_out: bool) -> bool {
@@ -6543,6 +6556,22 @@ impl CommandContext {
             let _ = self.pcm.stop_all(None);
         }
         if black_out {
+            self.set_focused_editbox(None);
+            for list in self.globals.editbox_lists.values_mut() {
+                for editbox in &mut list.boxes {
+                    editbox.destroy_like();
+                }
+            }
+            // Wipe ticks skip the normal UI update. Hide existing sprites before
+            // the first fade frame, including any active text composition.
+            if self.ui.editbox.layer.is_some() {
+                self.ui.sync_editbox_overlay(
+                    &mut self.layers,
+                    &mut self.images,
+                    &self.globals.editbox_lists,
+                    None,
+                );
+            }
             self.system_black_out = true;
         } else if direction == BacklogWipe::In {
             self.system_black_out = false;

@@ -4167,6 +4167,16 @@ impl<'a> SceneVm<'a> {
         true
     }
 
+    /// Complete RETURN_TO_SEL before the first restored frame and GAME_START_WIPE.
+    pub fn return_to_selection(&mut self) -> Result<bool> {
+        if !self.restore_last_sel_point() {
+            return Ok(false);
+        }
+        self.prune_backlog_saves(self.backlog_save_settings().0);
+        self.run_load_after_call()?;
+        Ok(true)
+    }
+
     pub fn step(&mut self) -> Result<bool> {
         match self.step_inner(true) {
             Ok(running) => Ok(running),
@@ -12491,7 +12501,7 @@ impl<'a> SceneVm<'a> {
         }
     }
 
-    fn run_backlog_load_after_call(&mut self) -> Result<()> {
+    fn run_load_after_call(&mut self) -> Result<()> {
         let Some(entry) = self
             .ctx
             .tables
@@ -12580,7 +12590,7 @@ impl<'a> SceneVm<'a> {
         self.delayed_ret_form = None;
         self.restore_runtime_bindings_after_load();
         self.prune_backlog_saves(self.backlog_save_settings().0);
-        self.run_backlog_load_after_call()?;
+        self.run_load_after_call()?;
         self.ctx.mark_runtime_load_completed();
         Ok(true)
     }
