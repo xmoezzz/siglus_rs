@@ -143,3 +143,53 @@ fn indexed_seek_discards_back_page_packets_and_matches_sequential_decode() -> Re
     }
     Ok(())
 }
+
+/// Use a local indexed OMV with at least 33 distinct frames.
+#[test]
+#[ignore = "set SIGLUS_OMV_STREAM_TEST_FILE to an absolute path, e.g. mov/ef_wind_dust02.omv"]
+fn same_file_objects_start_at_independent_frames_and_stop_separately() -> Result<()> {
+    use siglus_scene_vm::movie::MovieManager;
+    use std::num::NonZeroU64;
+    use std::time::{Duration, Instant};
+
+    let path = PathBuf::from(std::env::var("SIGLUS_OMV_STREAM_TEST_FILE")?).canonicalize()?;
+    let omv = siglus_assets::omv::OmvFile::open(&path)?;
+    let mut manager = MovieManager::new(path.parent().unwrap().to_owned());
+    let name = path.to_str().context("non-UTF-8 OMV path")?;
+    let a = NonZeroU64::new(1).unwrap();
+    let b = NonZeroU64::new(2).unwrap();
+    let poll = |manager: &mut MovieManager, id, index: usize| -> Result<Option<usize>> {
+        let packet = omv.packets.get(index).context("OMV too short")?;
+        let ms = (packet.frame_time_start as u64 + packet.frame_time_end as u64) / 2;
+        Ok(manager
+            .poll_object_movie_frame_with_loop(id, name, ms, true)?
+            .map(|frame| frame.frame_idx))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let late = poll(&mut manager, b, 30)?;
+        let early = poll(&mut manager, a, 1)?;
+        if let Some(index) = late {
+            assert_eq!(index, 30, "late object briefly displayed the wrong frame");
+        }
+        if let Some(index) = early {
+            assert_eq!(index, 1);
+        }
+        if late.is_some() && early.is_some() {
+            break;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "decoder startup timeout");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(manager.debug_memory_stats().active_streams, 2);
+    manager.stop_stream(a);
+    manager.stop_global();
+    assert_eq!(manager.debug_memory_stats().active_streams, 1);
+    while poll(&mut manager, b, 31)? != Some(31) {
+        anyhow::ensure!(Instant::now() < deadline, "remaining decoder stalled");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    manager.stop_stream(b);
+    assert_eq!(manager.debug_memory_stats().active_streams, 0);
+    Ok(())
+}

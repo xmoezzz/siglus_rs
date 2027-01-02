@@ -5,6 +5,7 @@ use game_network::fs;
 #[cfg(not(any(feature="nfs", feature="smb", feature = "host-storage")))]
 use std::fs;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{
@@ -25,6 +26,7 @@ use kira::sound::streaming::{
 
 use crate::assets::RgbaImage;
 use crate::audio::{AudioHub, TrackKind};
+use crate::resource::MovieType;
 
 const MPEG2_HEADER_PROBE_BYTES: usize = 256 * 1024;
 const MPEG2_STREAM_CHUNK_BYTES: usize = 256 * 1024;
@@ -235,10 +237,6 @@ struct Mpeg2StreamState {
     audio: Option<MovieAudio>,
     decoded_any_this_poll: bool,
     request_frames: Arc<AtomicUsize>,
-    /// Engine frames since this stream was last polled.
-    idle_frames: u32,
-    /// Monotonic timestamp when this stream was last polled.
-    last_polled_at: Instant,
 }
 
 impl Drop for Mpeg2StreamState {
@@ -298,10 +296,6 @@ struct WmvStreamState {
     audio: Option<MovieAudio>,
     decoded_any_this_poll: bool,
     request_ms: Arc<AtomicUsize>,
-    /// Engine frames since this stream was last polled.
-    idle_frames: u32,
-    /// Monotonic timestamp when this stream was last polled.
-    last_polled_at: Instant,
 }
 
 impl Drop for WmvStreamState {
@@ -369,13 +363,36 @@ struct OmvStreamState {
     /// again; serving its fast-catch-up tail would flash stale dark head
     /// frames. Hold this frame until the stream catches back up.
     held_frame: Option<(usize, Arc<RgbaImage>)>,
-    /// Engine frames since this stream was last polled.
-    idle_frames: u32,
-    /// Monotonic timestamp when this stream was last polled.
-    last_polled_at: Instant,
 }
 
 impl OmvStreamState {
+    fn new(rx: Receiver<Result<OmvStreamEvent, String>>) -> Self {
+        Self {
+            rx,
+            frames: VecDeque::new(),
+            loop_head_frames: VecDeque::new(),
+            loop_head_bytes: 0,
+            width: None,
+            height: None,
+            fps: None,
+            frame_time_ms: None,
+            total_frames_hint: None,
+            total_ms_hint: None,
+            frame_times: None,
+            decoded_frames: 0,
+            done: false,
+            request_frame: Arc::new(AtomicUsize::new(0)),
+            worker_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            last_served_frame_idx: 0,
+            last_effective_timer_ms: 0,
+            held_frame: None,
+        }
+    }
+
+    fn has_timing(&self) -> bool {
+        self.frame_times.is_some() || self.frame_time_ms.is_some() || self.fps.is_some()
+    }
+
     fn notify_worker(&self) {
         let (lock, cvar) = &*self.worker_wake;
         if let Ok(mut seq) = lock.lock() {
@@ -389,6 +406,43 @@ impl Drop for OmvStreamState {
     fn drop(&mut self) {
         self.request_frame.store(usize::MAX, Ordering::Release);
         self.notify_worker();
+    }
+}
+
+/// A decoder follows one playback clock, even if another owner opens the same file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MovieOwner {
+    Global,
+    Object(NonZeroU64),
+}
+
+#[derive(Clone)]
+struct ResolvedMovie {
+    path: Arc<Path>,
+    kind: MovieType,
+}
+
+enum MovieDecoder {
+    Omv(OmvStreamState),
+    Mpeg2(Mpeg2StreamState),
+    Wmv(WmvStreamState),
+}
+
+struct MovieStream {
+    path: Arc<Path>,
+    decoder: MovieDecoder,
+    idle_frames: u32,
+    last_polled_at: Instant,
+}
+
+impl MovieStream {
+    fn new(path: impl Into<Arc<Path>>, decoder: MovieDecoder) -> Self {
+        Self {
+            path: path.into(),
+            decoder,
+            idle_frames: 0,
+            last_polled_at: Instant::now(),
+        }
     }
 }
 
@@ -406,17 +460,15 @@ pub struct MovieManager {
     decode_tasks: HashMap<PathBuf, Receiver<Result<MovieAsset, String>>>,
     mpeg2_audio_cache: HashMap<PathBuf, Option<MovieAudio>>,
     mpeg2_audio_tasks: HashMap<PathBuf, Mpeg2AudioTask>,
-    mpeg2_streams: HashMap<PathBuf, Mpeg2StreamState>,
     wmv_audio_cache: HashMap<PathBuf, Option<MovieAudio>>,
     wmv_audio_tasks: HashMap<PathBuf, WmvAudioTask>,
-    wmv_streams: HashMap<PathBuf, WmvStreamState>,
-    omv_streams: HashMap<PathBuf, OmvStreamState>,
+    streams: HashMap<MovieOwner, MovieStream>,
     playbacks: HashMap<u64, MoviePlayback>,
     next_playback_id: u64,
-    /// Resolved movie paths keyed by (append_dir, file_name). The per-frame
-    /// movie poll re-resolves the path on every frame, and on Android this
-    /// translates into slow FUSE directory scans.
-    path_cache: HashMap<(String, String), PathBuf>,
+    // Keep the two file search orders separate. A hit needs no per-frame
+    // path allocation or directory scan (especially costly on Android FUSE).
+    global_paths: HashMap<String, ResolvedMovie>,
+    object_paths: HashMap<String, ResolvedMovie>,
 }
 
 impl std::fmt::Debug for MovieManager {
@@ -430,11 +482,9 @@ impl std::fmt::Debug for MovieManager {
             .field("decode_tasks_len", &self.decode_tasks.len())
             .field("mpeg2_audio_cache_len", &self.mpeg2_audio_cache.len())
             .field("mpeg2_audio_tasks_len", &self.mpeg2_audio_tasks.len())
-            .field("mpeg2_streams_len", &self.mpeg2_streams.len())
             .field("wmv_audio_cache_len", &self.wmv_audio_cache.len())
             .field("wmv_audio_tasks_len", &self.wmv_audio_tasks.len())
-            .field("wmv_streams_len", &self.wmv_streams.len())
-            .field("omv_streams_len", &self.omv_streams.len())
+            .field("streams_len", &self.streams.len())
             .field("playbacks_len", &self.playbacks.len())
             .finish()
     }
@@ -491,25 +541,50 @@ impl MovieManager {
     }
 
     fn retain_streams(&mut self, mut keep: impl FnMut(&mut u32, Instant) -> bool) {
-        let old_mpeg_count = self.mpeg2_streams.len();
-        let old_wmv_count = self.wmv_streams.len();
-        self.mpeg2_streams
-            .retain(|_, state| keep(&mut state.idle_frames, state.last_polled_at));
-        self.wmv_streams
-            .retain(|_, state| keep(&mut state.idle_frames, state.last_polled_at));
-        self.omv_streams
-            .retain(|_, state| keep(&mut state.idle_frames, state.last_polled_at));
-        if self.mpeg2_streams.len() != old_mpeg_count {
-            self.mpeg2_audio_tasks
-                .retain(|path, _| self.mpeg2_streams.contains_key(path));
-            self.mpeg2_audio_cache
-                .retain(|path, _| self.mpeg2_streams.contains_key(path));
+        let mut removed_audio_stream = false;
+        self.streams.retain(|_, stream| {
+            let retain = keep(&mut stream.idle_frames, stream.last_polled_at);
+            removed_audio_stream |= !retain && !matches!(stream.decoder, MovieDecoder::Omv(_));
+            retain
+        });
+        if removed_audio_stream {
+            self.prune_stream_audio();
         }
-        if self.wmv_streams.len() != old_wmv_count {
-            self.wmv_audio_tasks
-                .retain(|path, _| self.wmv_streams.contains_key(path));
-            self.wmv_audio_cache
-                .retain(|path, _| self.wmv_streams.contains_key(path));
+    }
+
+    // Audio probes and immutable PCM are shared by path until the last owner leaves.
+    fn prune_stream_audio(&mut self) {
+        let live: HashSet<&Path> = self.streams.values().map(|s| s.path.as_ref()).collect();
+        self.mpeg2_audio_tasks
+            .retain(|path, _| live.contains(path.as_path()));
+        self.mpeg2_audio_cache
+            .retain(|path, _| live.contains(path.as_path()));
+        self.wmv_audio_tasks
+            .retain(|path, _| live.contains(path.as_path()));
+        self.wmv_audio_cache
+            .retain(|path, _| live.contains(path.as_path()));
+    }
+
+    fn remove_stream(&mut self, owner: MovieOwner) {
+        if let Some(stream) = self.streams.remove(&owner)
+            && !matches!(stream.decoder, MovieDecoder::Omv(_))
+        {
+            self.prune_stream_audio();
+        }
+    }
+
+    pub fn stop_stream(&mut self, id: NonZeroU64) {
+        self.remove_stream(MovieOwner::Object(id));
+    }
+
+    pub fn stop_global(&mut self) {
+        self.current = None;
+        self.remove_stream(MovieOwner::Global);
+        // Browser playback keeps a fully decoded asset until MOV is closed.
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.cache.clear();
+            self.decode_tasks.clear();
         }
     }
 
@@ -519,9 +594,7 @@ impl MovieManager {
         let mut stats = MovieMemoryStats {
             asset_cache_entries: self.cache.len(),
             preview_cache_entries: self.preview_cache.len(),
-            active_streams: self.mpeg2_streams.len()
-                + self.wmv_streams.len()
-                + self.omv_streams.len(),
+            active_streams: self.streams.len(),
             ..MovieMemoryStats::default()
         };
         fn add_frame(
@@ -560,31 +633,35 @@ impl MovieManager {
         for frame in self.preview_cache.values() {
             add_frame(&mut seen_frames, &mut stats, frame);
         }
-        for state in self.mpeg2_streams.values() {
-            for frame in &state.frames {
-                add_frame(&mut seen_frames, &mut stats, &frame.frame);
-            }
-            if let Some(audio) = state.audio.as_ref() {
-                add_audio(&mut seen_audio, &mut stats, audio);
-            }
-        }
-        for state in self.wmv_streams.values() {
-            for frame in &state.frames {
-                add_frame(&mut seen_frames, &mut stats, &frame.frame);
-            }
-            if let Some(audio) = state.audio.as_ref() {
-                add_audio(&mut seen_audio, &mut stats, audio);
-            }
-        }
-        for state in self.omv_streams.values() {
-            for (_, frame) in &state.frames {
-                add_frame(&mut seen_frames, &mut stats, frame);
-            }
-            for (_, frame) in &state.loop_head_frames {
-                add_frame(&mut seen_frames, &mut stats, frame);
-            }
-            if let Some((_, frame)) = state.held_frame.as_ref() {
-                add_frame(&mut seen_frames, &mut stats, frame);
+        for stream in self.streams.values() {
+            match &stream.decoder {
+                MovieDecoder::Mpeg2(state) => {
+                    for frame in &state.frames {
+                        add_frame(&mut seen_frames, &mut stats, &frame.frame);
+                    }
+                    if let Some(audio) = state.audio.as_ref() {
+                        add_audio(&mut seen_audio, &mut stats, audio);
+                    }
+                }
+                MovieDecoder::Wmv(state) => {
+                    for frame in &state.frames {
+                        add_frame(&mut seen_frames, &mut stats, &frame.frame);
+                    }
+                    if let Some(audio) = state.audio.as_ref() {
+                        add_audio(&mut seen_audio, &mut stats, audio);
+                    }
+                }
+                MovieDecoder::Omv(state) => {
+                    for (_, frame) in &state.frames {
+                        add_frame(&mut seen_frames, &mut stats, frame);
+                    }
+                    for (_, frame) in &state.loop_head_frames {
+                        add_frame(&mut seen_frames, &mut stats, frame);
+                    }
+                    if let Some((_, frame)) = state.held_frame.as_ref() {
+                        add_frame(&mut seen_frames, &mut stats, frame);
+                    }
+                }
             }
         }
         for audio in self.mpeg2_audio_cache.values().flatten() {
@@ -608,14 +685,13 @@ impl MovieManager {
             decode_tasks: HashMap::new(),
             mpeg2_audio_cache: HashMap::new(),
             mpeg2_audio_tasks: HashMap::new(),
-            mpeg2_streams: HashMap::new(),
             wmv_audio_cache: HashMap::new(),
             wmv_audio_tasks: HashMap::new(),
-            wmv_streams: HashMap::new(),
-            omv_streams: HashMap::new(),
+            streams: HashMap::new(),
             playbacks: HashMap::new(),
             next_playback_id: 1,
-            path_cache: HashMap::new(),
+            global_paths: HashMap::new(),
+            object_paths: HashMap::new(),
         }
     }
 
@@ -631,26 +707,27 @@ impl MovieManager {
     }
 
     pub fn set_current_append_dir(&mut self, append_dir: impl Into<String>) {
-        let append_dir = append_dir.into();
-        if self.current_append_dir != append_dir {
-            self.current_append_dir = append_dir;
-        }
+        self.set_current_append_dir_ref(&append_dir.into());
     }
 
     pub fn set_current_append_dir_ref(&mut self, append_dir: &str) {
         if self.current_append_dir != append_dir {
             self.current_append_dir.clear();
             self.current_append_dir.push_str(append_dir);
+            self.global_paths.clear();
+            self.object_paths.clear();
         }
     }
 
+    /// Full reset on load. Global MOV operations use stop_global instead.
     pub fn stop(&mut self) {
         self.current = None;
-        self.mpeg2_streams.clear();
+        for (_, mut playback) in self.playbacks.drain() {
+            playback.stop();
+        }
+        self.streams.clear();
         self.mpeg2_audio_tasks.clear();
-        self.wmv_streams.clear();
         self.wmv_audio_tasks.clear();
-        self.omv_streams.clear();
         self.cache.clear();
         self.preview_cache.clear();
         self.preview_cache_order.clear();
@@ -860,33 +937,134 @@ impl MovieManager {
         timer_ms: u64,
         loop_flag: bool,
     ) -> Result<Option<MovieStreamFrame>> {
-        let path = self.resolve_mov_path_cached(file_name)?;
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        {
-            return self.poll_cached_movie_frame_for_path_with_loop(path, timer_ms, loop_flag);
-        }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if ext == "omv" {
-            return self.poll_omv_stream_frame_for_path(path, timer_ms, loop_flag);
-        }
-        if is_wmv_extension(&ext) {
-            return self.poll_wmv_stream_frame_for_path(path, timer_ms, loop_flag);
-        }
-        self.poll_mpeg2_stream_frame_for_path(path, timer_ms)
+        self.poll_movie_frame_for_stream_with_loop(
+            MovieOwner::Global,
+            file_name,
+            timer_ms,
+            loop_flag,
+        )
     }
 
-    fn resolve_mov_path_cached(&mut self, file_name: &str) -> Result<PathBuf> {
-        let key = (self.current_append_dir.clone(), file_name.to_string());
-        if let Some(path) = self.path_cache.get(&key) {
-            return Ok(path.clone());
+    pub fn poll_object_movie_frame_with_loop(
+        &mut self,
+        stream_id: NonZeroU64,
+        file_name: &str,
+        timer_ms: u64,
+        loop_flag: bool,
+    ) -> Result<Option<MovieStreamFrame>> {
+        self.poll_movie_frame_for_stream_with_loop(
+            MovieOwner::Object(stream_id),
+            file_name,
+            timer_ms,
+            loop_flag,
+        )
+    }
+
+    fn poll_movie_frame_for_stream_with_loop(
+        &mut self,
+        owner: MovieOwner,
+        file_name: &str,
+        timer_ms: u64,
+        loop_flag: bool,
+    ) -> Result<Option<MovieStreamFrame>> {
+        let asset = self.resolve_mov_path_cached(owner, file_name)?;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        return self.poll_cached_movie_frame_for_path_with_loop(
+            asset.path.to_path_buf(),
+            timer_ms,
+            loop_flag,
+        );
+
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        self.poll_stream_for_path(owner, asset, timer_ms, loop_flag)
+    }
+
+    fn resolve_mov_path_cached(
+        &mut self,
+        owner: MovieOwner,
+        file_name: &str,
+    ) -> Result<ResolvedMovie> {
+        let cache = match owner {
+            MovieOwner::Object(_) => &mut self.object_paths,
+            MovieOwner::Global => &mut self.global_paths,
+        };
+        if let Some(asset) = cache.get(file_name) {
+            return Ok(asset.clone());
         }
-        let path = resolve_mov_path(&self.project_dir, &self.current_append_dir, file_name)?;
-        self.path_cache.insert(key, path.clone());
-        Ok(path)
+        let resolve = || {
+            crate::resource::find_mov_path_with_append_dir(
+                &self.project_dir,
+                &self.current_append_dir,
+                file_name,
+            )
+        };
+        // Match OBJECT metadata and preview resolution even if a same-named
+        // WMV exists. Keep the port's fallback for other movie formats.
+        let (path, kind) = match owner {
+            MovieOwner::Object(_) => crate::resource::find_omv_path_with_append_dir(
+                &self.project_dir,
+                &self.current_append_dir,
+                file_name,
+            )
+            .map(|path| (path, MovieType::Omv))
+            .or_else(|_| resolve())?,
+            MovieOwner::Global => resolve()?,
+        };
+        let asset = ResolvedMovie {
+            path: path.into(),
+            kind,
+        };
+        cache.insert(file_name.to_owned(), asset.clone());
+        Ok(asset)
+    }
+
+    fn poll_stream_for_path(
+        &mut self,
+        owner: MovieOwner,
+        asset: ResolvedMovie,
+        timer_ms: u64,
+        loop_flag: bool,
+    ) -> Result<Option<MovieStreamFrame>> {
+        let ResolvedMovie { path, kind } = asset;
+        if self.streams.get(&owner).is_some_and(|s| s.path != path) {
+            self.remove_stream(owner);
+        }
+        let (audio, ready) = match kind {
+            MovieType::Omv => (None, true),
+            MovieType::Wmv => self.poll_wmv_audio_for_path(&path),
+            MovieType::Mpg | MovieType::Avi => self.poll_mpeg2_audio_for_path(&path),
+        };
+        let stream = match self.streams.entry(owner) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let decoder = match kind {
+                    MovieType::Omv => {
+                        MovieDecoder::Omv(spawn_omv_stream_state(path.to_path_buf())?)
+                    }
+                    MovieType::Wmv => MovieDecoder::Wmv(spawn_wmv_stream_state(
+                        path.to_path_buf(),
+                        audio.clone(),
+                        timer_ms,
+                    )?),
+                    MovieType::Mpg | MovieType::Avi => MovieDecoder::Mpeg2(
+                        spawn_mpeg2_stream_state(path.to_path_buf(), audio.clone(), timer_ms)?,
+                    ),
+                };
+                entry.insert(MovieStream::new(path, decoder))
+            }
+        };
+        stream.idle_frames = 0;
+        stream.last_polled_at = Instant::now();
+        let path = stream.path.as_ref();
+        match &mut stream.decoder {
+            MovieDecoder::Omv(state) => Self::poll_omv_stream(state, path, timer_ms, loop_flag),
+            MovieDecoder::Mpeg2(state) => {
+                Self::poll_mpeg2_stream(state, path, timer_ms, audio, ready)
+            }
+            MovieDecoder::Wmv(state) => {
+                Self::poll_wmv_stream(state, path, timer_ms, loop_flag, audio, ready)
+            }
+        }
     }
 
     fn poll_cached_movie_frame_for_path(
@@ -951,48 +1129,30 @@ impl MovieManager {
         }))
     }
 
-    fn poll_mpeg2_stream_frame_for_path(
-        &mut self,
-        path: PathBuf,
+    fn poll_mpeg2_stream(
+        state: &mut Mpeg2StreamState,
+        path: &Path,
         timer_ms: u64,
+        audio: Option<MovieAudio>,
+        audio_ready: bool,
     ) -> Result<Option<MovieStreamFrame>> {
-        let (audio, audio_ready) = self.poll_mpeg2_audio_for_path(path.as_path());
-        if !self.mpeg2_streams.contains_key(&path) {
-            let state = spawn_mpeg2_stream_state(path.clone(), audio.clone(), timer_ms)?;
-            self.mpeg2_streams.insert(path.clone(), state);
-        } else if audio_ready && let Some(state) = self.mpeg2_streams.get_mut(&path) {
+        if audio_ready {
             state.audio = audio.clone();
             reindex_mpeg_stream_frames(state);
         }
-
-        let desired_frame_idx = self.mpeg2_streams.get(&path).and_then(|state| {
-            state
-                .fps
-                .filter(|f| *f > 0.0)
-                .map(|fps| ((timer_ms as f64) * (fps as f64) / 1000.0).floor() as usize)
-        });
-        let restart_stream = self
-            .mpeg2_streams
-            .get(&path)
-            .is_some_and(|state| mpeg_stream_needs_restart(state, timer_ms));
-        if restart_stream {
-            self.mpeg2_streams.remove(&path);
-            let state = spawn_mpeg2_stream_state(path.clone(), audio.clone(), timer_ms)?;
-            self.mpeg2_streams.insert(path.clone(), state);
+        let desired_frame_idx = state
+            .fps
+            .filter(|f| *f > 0.0)
+            .map(|fps| ((timer_ms as f64) * (fps as f64) / 1000.0).floor() as usize);
+        if mpeg_stream_needs_restart(state, timer_ms) {
+            *state = spawn_mpeg2_stream_state(path.to_owned(), audio, timer_ms)?;
         }
-
-        let state = self
-            .mpeg2_streams
-            .get_mut(&path)
-            .expect("mpeg2 stream state exists");
-        state.idle_frames = 0;
-        state.last_polled_at = Instant::now();
         state.last_requested_timer_ms = timer_ms;
         let request_until = desired_frame_idx
             .unwrap_or(0)
             .saturating_add(MPEG2_STREAM_DECODE_LEAD_FRAMES);
         state.request_frames.store(request_until, Ordering::Release);
-        drain_mpeg2_stream_state(path.as_path(), state, desired_frame_idx, timer_ms)?;
+        drain_mpeg2_stream_state(path, state, desired_frame_idx, timer_ms)?;
 
         if state.frames.is_empty() {
             if state.done {
@@ -1095,21 +1255,18 @@ impl MovieManager {
         (audio, true)
     }
 
-    fn poll_wmv_stream_frame_for_path(
-        &mut self,
-        path: PathBuf,
+    fn poll_wmv_stream(
+        state: &mut WmvStreamState,
+        path: &Path,
         timer_ms: u64,
         loop_flag: bool,
+        audio: Option<MovieAudio>,
+        audio_ready: bool,
     ) -> Result<Option<MovieStreamFrame>> {
-        let (audio, audio_ready) = self.poll_wmv_audio_for_path(path.as_path());
-        if !self.wmv_streams.contains_key(&path) {
-            let state = spawn_wmv_stream_state(path.clone(), audio.clone(), timer_ms)?;
-            self.wmv_streams.insert(path.clone(), state);
-        } else if audio_ready && let Some(state) = self.wmv_streams.get_mut(&path) {
+        if audio_ready {
             state.audio = audio.clone();
         }
-
-        let duration_hint = self.wmv_streams.get(&path).and_then(|state| {
+        let duration_hint = {
             let video_total = state.total_ms_hint.or_else(|| {
                 if state.done {
                     match (state.timeline_origin_ms, state.last_video_source_pts_ms) {
@@ -1125,7 +1282,7 @@ impl MovieManager {
             });
             let audio_total = state.audio.as_ref().map(MovieAudio::end_ms);
             stream_duration_ms(video_total, audio_total, state.done)
-        });
+        };
 
         // Video presentation is always driven by the movie clock. Audio probing/decoding
         // is asynchronous and must never clamp the WMV timeline to zero: doing so freezes
@@ -1141,29 +1298,15 @@ impl MovieManager {
             timer_ms
         };
 
-        let restart_stream = self
-            .wmv_streams
-            .get(&path)
-            .map(|state| effective_timer_ms.saturating_add(100) < state.last_effective_timer_ms)
-            .unwrap_or(false);
-        if restart_stream {
-            self.wmv_streams.remove(&path);
-            let state = spawn_wmv_stream_state(path.clone(), audio.clone(), effective_timer_ms)?;
-            self.wmv_streams.insert(path.clone(), state);
+        if effective_timer_ms.saturating_add(100) < state.last_effective_timer_ms {
+            *state = spawn_wmv_stream_state(path.to_owned(), audio, effective_timer_ms)?;
         }
-
-        let state = self
-            .wmv_streams
-            .get_mut(&path)
-            .expect("wmv stream state exists");
-        state.idle_frames = 0;
-        state.last_polled_at = Instant::now();
         state.last_effective_timer_ms = effective_timer_ms;
         let request_ms = effective_timer_ms
             .saturating_add(WMV_STREAM_DECODE_LEAD_MS as u64)
             .min(usize::MAX as u64) as usize;
         state.request_ms.store(request_ms, Ordering::Release);
-        drain_wmv_stream_state(path.as_path(), state, effective_timer_ms)?;
+        drain_wmv_stream_state(path, state, effective_timer_ms)?;
 
         // Match wmv-player-wgpu: the decode thread must never choose the movie
         // clock origin. WMV3 B pictures are emitted in coded order, so first
@@ -1277,63 +1420,49 @@ impl MovieManager {
         (audio, true)
     }
 
-    fn poll_omv_stream_frame_for_path(
-        &mut self,
-        path: PathBuf,
+    fn poll_omv_stream(
+        state: &mut OmvStreamState,
+        path: &Path,
         timer_ms: u64,
         loop_flag: bool,
     ) -> Result<Option<MovieStreamFrame>> {
-        if !self.omv_streams.contains_key(&path) {
-            let state = spawn_omv_stream_state(path.clone())?;
-            self.omv_streams.insert(path.clone(), state);
-        }
-        #[cfg(feature = "virtual-clock")]
-        if let Some(state) = self.omv_streams.get_mut(&path) {
-            settle_omv_stream(&path, state, None, |state| {
-                state.fps.is_some() || state.frame_times.is_some()
-            })?;
-        }
-
-        let effective_timer_ms = self
-            .omv_streams
-            .get(&path)
-            .and_then(|state| {
-                if !loop_flag {
-                    return None;
-                }
-                state
-                    .total_ms_hint
-                    .or_else(|| {
-                        state.total_frames_hint.and_then(|frames| {
-                            state
-                                .frame_time_ms
-                                .filter(|ms| *ms > 0.0)
-                                .map(|ms| ((frames as f64) * ms).round() as u64)
-                        })
-                    })
-                    .filter(|duration| *duration > 0)
-            })
-            .map(|duration| timer_ms % duration)
-            .unwrap_or(timer_ms);
-        let desired_before_drain = self.omv_streams.get(&path).and_then(|state| {
-            if let Some(frame_times) = state.frame_times.as_deref() {
-                return omv_frame_for_time(frame_times, effective_timer_ms);
+        // The worker sends timing metadata before pixels. Consume it before
+        // computing a nonzero first request (copy, seek or idle reactivation).
+        if !state.has_timing() {
+            drain_omv_stream_state(path, state, None, false, !cfg!(target_os = "vita"))?;
+            #[cfg(feature = "virtual-clock")]
+            settle_omv_stream(path, state, None, OmvStreamState::has_timing)?;
+            if !state.has_timing() && !state.done {
+                return Ok(None);
             }
-            if let Some(ms) = state.frame_time_ms.filter(|v| *v > 0.0) {
-                Some(((effective_timer_ms as f64) / ms).floor() as usize)
-            } else {
-                state.fps.filter(|f| *f > 0.0).map(|fps| {
-                    ((effective_timer_ms as f64) * (fps as f64) / 1000.0).floor() as usize
-                })
-            }
+        }
+        let duration = state.total_ms_hint.or_else(|| {
+            let frames = state.total_frames_hint?;
+            state
+                .frame_time_ms
+                .filter(|ms| *ms > 0.0)
+                .map(|ms| (frames as f64 * ms).round() as u64)
         });
-
-        let state = self
-            .omv_streams
-            .get_mut(&path)
-            .expect("omv stream state exists");
-        state.idle_frames = 0;
-        state.last_polled_at = Instant::now();
+        let effective_timer_ms = duration
+            .filter(|ms| loop_flag && *ms > 0)
+            .map(|ms| timer_ms % ms)
+            .unwrap_or(timer_ms);
+        let desired_before_drain = state
+            .frame_times
+            .as_deref()
+            .and_then(|times| omv_frame_for_time(times, effective_timer_ms))
+            .or_else(|| {
+                state
+                    .frame_time_ms
+                    .filter(|ms| *ms > 0.0)
+                    .map(|ms| (effective_timer_ms as f64 / ms).floor() as usize)
+            })
+            .or_else(|| {
+                state
+                    .fps
+                    .filter(|fps| *fps > 0.0)
+                    .map(|fps| (effective_timer_ms as f64 * fps as f64 / 1000.0).floor() as usize)
+            });
         let timer_rewound = effective_timer_ms < state.last_effective_timer_ms.saturating_sub(200);
         state.last_effective_timer_ms = effective_timer_ms;
         let desired_before_drain = if timer_rewound {
@@ -1352,7 +1481,7 @@ impl MovieManager {
             state.notify_worker();
         }
         drain_omv_stream_state(
-            path.as_path(),
+            path,
             state,
             desired_before_drain,
             false,
@@ -1360,11 +1489,16 @@ impl MovieManager {
         )?;
         #[cfg(feature = "virtual-clock")]
         if let Some(desired) = desired_before_drain {
-            settle_omv_stream(&path, state, desired_before_drain, |state| {
+            settle_omv_stream(path, state, desired_before_drain, |state| {
                 state.frames.back().is_some_and(|(idx, _)| *idx >= desired)
             })?;
         }
 
+        // Keep the previously displayed texture while a fresh decoder is still
+        // reading the head of a movie at a nonzero start position.
+        if state.held_frame.is_none() && !state.done && state.decoded_frames <= requested_frame {
+            return Ok(None);
+        }
         let has_loop_head = loop_flag && !state.loop_head_frames.is_empty();
         if state.frames.is_empty() && !has_loop_head {
             if state.done && state.decoded_frames == 0 {
@@ -1777,8 +1911,6 @@ fn spawn_mpeg2_stream_state(
         audio,
         decoded_any_this_poll: false,
         request_frames,
-        idle_frames: 0,
-        last_polled_at: Instant::now(),
     })
 }
 
@@ -2407,8 +2539,6 @@ fn spawn_wmv_stream_state(
         audio,
         decoded_any_this_poll: false,
         request_ms,
-        idle_frames: 0,
-        last_polled_at: Instant::now(),
     })
 }
 
@@ -2658,10 +2788,9 @@ fn wmv_yuv_frame_to_rgba(frame: &wmv_decoder::YuvFrame) -> RgbaImage {
 
 fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
     let (tx, rx) = mpsc::sync_channel(OMV_STREAM_CHANNEL_CAPACITY);
-    let request_frame = Arc::new(AtomicUsize::new(0));
-    let worker_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
-    let worker_request_frame = request_frame.clone();
-    let worker_wake_clone = worker_wake.clone();
+    let state = OmvStreamState::new(rx);
+    let worker_request_frame = state.request_frame.clone();
+    let worker_wake_clone = state.worker_wake.clone();
     thread::spawn(move || {
         lower_worker_thread_priority();
         let result = stream_omv_video_worker(
@@ -2674,28 +2803,7 @@ fn spawn_omv_stream_state(path: PathBuf) -> Result<OmvStreamState> {
             let _ = tx.send(Err(format!("{:#}", err)));
         }
     });
-    Ok(OmvStreamState {
-        rx,
-        frames: VecDeque::new(),
-        loop_head_frames: VecDeque::new(),
-        loop_head_bytes: 0,
-        width: None,
-        height: None,
-        fps: None,
-        frame_time_ms: None,
-        total_frames_hint: None,
-        total_ms_hint: None,
-        frame_times: None,
-        decoded_frames: 0,
-        done: false,
-        request_frame,
-        worker_wake,
-        last_served_frame_idx: 0,
-        last_effective_timer_ms: 0,
-        held_frame: None,
-        idle_frames: 0,
-        last_polled_at: Instant::now(),
-    })
+    Ok(state)
 }
 
 fn stream_omv_video_worker(
@@ -5979,8 +6087,6 @@ mod mpeg_video_pts_tests {
             audio: None,
             decoded_any_this_poll: false,
             request_frames: Arc::new(AtomicUsize::new(0)),
-            idle_frames: 0,
-            last_polled_at: super::Instant::now(),
         }
     }
 
@@ -6009,7 +6115,17 @@ mod mpeg_video_pts_tests {
         let (tx, rx) = mpsc::channel();
         let mut stream = state(VecDeque::from([frame(9, 27_000)]), 300);
         stream.rx = rx;
-        player.mpeg2_streams.insert(path.clone(), stream);
+        player.global_paths.insert(
+            "test".into(),
+            super::ResolvedMovie {
+                path: path.clone().into(),
+                kind: super::MovieType::Mpg,
+            },
+        );
+        player.streams.insert(
+            super::MovieOwner::Global,
+            super::MovieStream::new(path.clone(), super::MovieDecoder::Mpeg2(stream)),
+        );
         let audio = super::MovieAudio {
             samples: Arc::new(Vec::new()),
             mpeg_stream: None,
@@ -6022,7 +6138,7 @@ mod mpeg_video_pts_tests {
         player.mpeg2_audio_cache.insert(path.clone(), Some(audio));
         let poll = |player: &mut super::MovieManager| {
             player
-                .poll_mpeg2_stream_frame_for_path(path.clone(), 300)
+                .poll_global_movie_frame("test", 300)
                 .unwrap()
                 .unwrap()
                 .total_ms
@@ -6045,11 +6161,44 @@ mod mpeg_video_pts_tests {
         stream.decoded_frames = 0;
         stream.last_video_timeline_ms = None;
         player.mpeg2_audio_cache.insert(path.clone(), None);
-        player.mpeg2_streams.insert(path.clone(), stream);
-        let pending = player.poll_mpeg2_stream_frame_for_path(path.clone(), 0);
+        player.global_paths.insert(
+            "test".into(),
+            super::ResolvedMovie {
+                path: path.clone().into(),
+                kind: super::MovieType::Mpg,
+            },
+        );
+        player.streams.insert(
+            super::MovieOwner::Global,
+            super::MovieStream::new(path.clone(), super::MovieDecoder::Mpeg2(stream)),
+        );
+        let pending = player.poll_global_movie_frame("test", 0);
         assert!(pending.unwrap().is_none());
         tx.send(Ok(Mpeg2StreamEvent::Done)).unwrap();
-        assert!(player.poll_mpeg2_stream_frame_for_path(path, 0).is_err());
+        assert!(player.poll_global_movie_frame("test", 0).is_err());
+    }
+
+    #[test]
+    fn shared_mpeg_audio_survives_until_last_stream_is_evicted() {
+        use super::{MovieDecoder, MovieManager, MovieOwner, MovieStream, NonZeroU64};
+        let path = std::path::PathBuf::from("shared.mpg");
+        let mut manager = MovieManager::new(std::env::temp_dir());
+        manager.mpeg2_audio_cache.insert(path.clone(), None);
+        for owner in [
+            MovieOwner::Global,
+            MovieOwner::Object(NonZeroU64::new(5).unwrap()),
+        ] {
+            let decoder = MovieDecoder::Mpeg2(state(VecDeque::new(), 0));
+            manager
+                .streams
+                .insert(owner, MovieStream::new(path.clone(), decoder));
+        }
+        manager.stop_global();
+        assert!(manager.mpeg2_audio_cache.contains_key(&path));
+        for _ in 0..=super::MOVIE_STREAM_IDLE_FRAMES {
+            manager.evict_idle_streams();
+        }
+        assert!(!manager.mpeg2_audio_cache.contains_key(&path));
     }
 
     #[test]
@@ -6213,8 +6362,6 @@ mod omv_loop_rewind_tests {
             last_served_frame_idx: 100,
             last_effective_timer_ms: 0,
             held_frame: None,
-            idle_frames: 0,
-            last_polled_at: super::Instant::now(),
         }
     }
 
@@ -6420,43 +6567,138 @@ mod eviction_and_cache_tests {
         assert_eq!(manager.preview_cache_bytes, 0);
     }
 
+    fn object(id: u64) -> MovieOwner {
+        MovieOwner::Object(NonZeroU64::new(id).unwrap())
+    }
+
+    fn synthetic_stream(path: &Path, indices: &[usize]) -> MovieStream {
+        let (_tx, rx) = mpsc::channel();
+        let mut state = OmvStreamState::new(rx);
+        state.frame_time_ms = Some(40.0);
+        state.fps = Some(25.0);
+        state.total_ms_hint = Some(10_000);
+        for &idx in indices {
+            let frame = dummy_image(idx as u8, 64);
+            state.frames.push_back((idx, frame));
+            state.decoded_frames = idx + 1;
+        }
+        MovieStream::new(path.to_owned(), MovieDecoder::Omv(state))
+    }
+
+    #[test]
+    fn changing_append_dir_invalidates_both_search_orders() {
+        let mut manager = MovieManager::new(PathBuf::from("."));
+        let asset = ResolvedMovie {
+            path: Path::new("rain.omv").into(),
+            kind: MovieType::Omv,
+        };
+        manager.object_paths.insert("rain".into(), asset.clone());
+        manager.global_paths.insert("rain".into(), asset);
+        manager.set_current_append_dir_ref("");
+        assert_eq!(manager.object_paths.len(), 1);
+        manager.set_current_append_dir("other");
+        assert!(manager.object_paths.is_empty());
+        assert!(manager.global_paths.is_empty());
+    }
+
     #[test]
     fn evict_idle_streams_reclaims_unpolled_omv_streams_after_frame_limit() {
         let mut manager = MovieManager::new(PathBuf::from("."));
-        let (_tx, rx) = mpsc::sync_channel(1);
-        let path = PathBuf::from("ef_idle.omv");
-        manager.omv_streams.insert(
-            path.clone(),
-            OmvStreamState {
-                rx,
-                frames: VecDeque::new(),
-                loop_head_frames: VecDeque::new(),
-                loop_head_bytes: 0,
-                width: Some(16),
-                height: Some(16),
-                fps: Some(30.0),
-                frame_time_ms: Some(33.3),
-                total_frames_hint: Some(10),
-                total_ms_hint: Some(333),
-                frame_times: None,
-                decoded_frames: 0,
-                done: false,
-                request_frame: Arc::new(AtomicUsize::new(0)),
-                worker_wake: Arc::new((Mutex::new(0), Condvar::new())),
-                last_served_frame_idx: 0,
-                last_effective_timer_ms: 0,
-                held_frame: None,
-                idle_frames: 0,
-                last_polled_at: Instant::now(),
-            },
-        );
-
+        let path = Path::new("ef_idle.omv");
+        manager
+            .streams
+            .insert(object(1), synthetic_stream(path, &[]));
         for _ in 0..MOVIE_STREAM_IDLE_FRAMES {
             manager.evict_idle_streams();
-            assert!(manager.omv_streams.contains_key(&path));
+            assert!(manager.streams.contains_key(&object(1)));
         }
         manager.evict_idle_streams();
-        assert!(!manager.omv_streams.contains_key(&path));
+        assert!(!manager.streams.contains_key(&object(1)));
+    }
+
+    #[test]
+    fn separate_object_streams_for_same_omv_keep_independent_timelines() {
+        for early_ms in [40, 1160] {
+            let mut manager = MovieManager::new(PathBuf::from("."));
+            let path = PathBuf::from("ef_wind_dust02.omv");
+            manager.object_paths.insert(
+                "test".into(),
+                ResolvedMovie {
+                    path: path.clone().into(),
+                    kind: MovieType::Omv,
+                },
+            );
+            let early_frame = (early_ms / 40) as usize;
+            for (owner, first) in [
+                (object(11), early_frame),
+                (object(12), 30),
+                (MovieOwner::Global, 0),
+            ] {
+                manager
+                    .streams
+                    .insert(owner, synthetic_stream(&path, &[first, first + 1]));
+            }
+            // Exercise both sides of the 200ms rewind threshold.
+            for (id, ms, expected) in [
+                (12, 1200, 30),
+                (11, early_ms, early_frame),
+                (12, 1240, 31),
+                (11, early_ms + 40, early_frame + 1),
+            ] {
+                let frame = manager
+                    .poll_object_movie_frame_with_loop(
+                        NonZeroU64::new(id).unwrap(),
+                        "test",
+                        ms,
+                        true,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.frame_idx, expected);
+                assert_eq!(frame.frame.rgba[0], expected as u8);
+                let MovieDecoder::Omv(state) = &manager.streams[&object(id)].decoder else {
+                    panic!()
+                };
+                assert_eq!(state.request_frame.load(Ordering::Acquire), expected);
+            }
+            manager.stop_global();
+            assert_eq!(manager.streams.len(), 2);
+            manager.stop_stream(NonZeroU64::new(11).unwrap());
+            assert_eq!(manager.streams.len(), 1);
+            assert!(manager.streams.contains_key(&object(12)));
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "virtual-clock"))]
+    fn nonzero_start_waits_for_requested_frame_even_when_head_arrives_with_metadata() {
+        let (tx, rx) = mpsc::channel();
+        let mut state = OmvStreamState::new(rx);
+        let path = Path::new("copy.omv");
+        tx.send(Ok(OmvStreamEvent::Info {
+            width: 4,
+            height: 4,
+            fps: Some(25.0),
+            frame_time_ms: Some(40.0),
+            total_frames_hint: Some(100),
+            total_ms_hint: Some(4000),
+            frame_times: Arc::new((0..100).map(|i| (i * 40, i * 40 + 39)).collect()),
+        }))
+        .unwrap();
+        let send = |idx| {
+            tx.send(Ok(OmvStreamEvent::Video {
+                frame_idx: idx,
+                frame: dummy_image(idx as u8, 64),
+            }))
+            .unwrap()
+        };
+        send(0);
+        let poll =
+            |s: &mut OmvStreamState| MovieManager::poll_omv_stream(s, path, 1200, true).unwrap();
+        assert!(poll(&mut state).is_none());
+        assert_eq!(state.request_frame.load(Ordering::Acquire), 30);
+        send(30);
+        assert_eq!(poll(&mut state).unwrap().frame_idx, 30);
     }
 
     #[test]
